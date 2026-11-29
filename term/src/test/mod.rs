@@ -1409,6 +1409,14 @@ fn a_program_status_query_is_answered_and_reports_are_kept() {
         Box::new(written.clone()),
     );
     term.advance_bytes(b"\x1b]7501;?\x07");
+    // The terminal writes through a thread of its own, so the answer
+    // arrives shortly after.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while written.0.lock().unwrap().len() < crate::program_status::QUERY_ANSWER.len()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert_eq!(
         written.0.lock().unwrap().as_slice(),
         crate::program_status::QUERY_ANSWER
