@@ -1432,3 +1432,19 @@ fn a_program_status_query_is_answered_and_reports_are_kept() {
     term.advance_bytes(b"\x1b]7501;state=clear\x07");
     assert!(term.program_status().is_none());
 }
+
+/// The OSC 7501 reports agy 1.5.20 wrote to a Wakterm pane after the
+/// terminal answered its query, captured from the live process on
+/// 2026-11-29: a turn starting on "Smart Contract Bug Audit", then idle.
+#[test]
+fn agys_captured_program_status_reports_are_read() {
+    let mut term = TestTerm::new(5, 20, 0);
+    let captured = include_bytes!("../../fixtures/agy-1.5.20-osc7501.bin");
+    let working = captured.iter().position(|&byte| byte == 0x07).unwrap() + 1;
+    term.print(&captured[..working]);
+    let status = term.program_status().cloned().unwrap();
+    assert_eq!(status.state, "working");
+    assert_eq!(status.message.as_deref(), Some("Smart Contract Bug Audit"));
+    term.print(&captured[working..]);
+    assert_eq!(term.program_status().unwrap().state, "idle");
+}
