@@ -9817,7 +9817,9 @@ mod test {
     ) where
         F: FnMut() -> bool,
     {
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        // Generous, since a wait that succeeds returns at once: macOS
+        // delivers file watcher events late on a loaded machine.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !ready() {
             let now = std::time::Instant::now();
             assert!(now < deadline, "timed out waiting for {}", context);
