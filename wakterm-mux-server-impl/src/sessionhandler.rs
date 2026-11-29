@@ -905,6 +905,12 @@ impl SessionHandler {
                             ),
                             Ok(taken) => (taken, prepare_agent_input_box(pane_id).await),
                         };
+                    if result
+                        .as_ref()
+                        .is_ok_and(|prepared| prepared.blocked.is_none())
+                    {
+                        Mux::get().note_agy_input_box_prepared(pane_id);
+                    }
                     // Only a lease this request took is given up, not one the
                     // connection already held for a request still writing.
                     if taken
@@ -923,7 +929,10 @@ impl SessionHandler {
                 spawn_into_main_thread(async move {
                     let result = async {
                         wait_for_redraw(pane_id).await;
-                        if Mux::get().withdraw_typed_input_if_agent_working(pane_id)? {
+                        // A message written while agy was already working is
+                        // a steer, which agy holds for its next turn.
+                        let steer = Mux::get().take_agy_working_when_prepared(pane_id);
+                        if !steer && Mux::get().withdraw_typed_input_if_agent_working(pane_id)? {
                             wait_for_redraw(pane_id).await;
                             // Text left in the box may still be sent later,
                             // so only a box that is empty again means

@@ -266,6 +266,9 @@ pub struct Mux {
     /// The newest size a client asked for each tab that no client showed,
     /// applied when a client shows it.
     hidden_tab_resizes: Mutex<HashMap<TabId, HiddenTabResize>>,
+    /// Panes whose agy was running a turn when a sender prepared its input
+    /// box, until the sender submits.
+    agy_working_when_prepared: Mutex<HashSet<PaneId>>,
     identity: RwLock<Option<Arc<ClientId>>>,
     num_panes_by_workspace: RwLock<HashMap<String, usize>>,
     main_thread_id: std::thread::ThreadId,
@@ -1819,6 +1822,7 @@ impl Mux {
             clients: RwLock::new(HashMap::new()),
             client_views: RwLock::new(HashMap::new()),
             hidden_tab_resizes: Mutex::new(HashMap::new()),
+            agy_working_when_prepared: Mutex::new(HashSet::new()),
             identity: RwLock::new(None),
             num_panes_by_workspace: RwLock::new(HashMap::new()),
             main_thread_id: std::thread::current().id(),
@@ -4538,6 +4542,42 @@ impl Mux {
     /// removed from the box instead, one line at a time: Ctrl+U clears a
     /// line and Backspace joins it to the one above. Returns whether the
     /// text was taken back; an error when it could not be removed.
+    /// Notes whether the agy in the pane was running a turn when a sender
+    /// prepared its input box. A message submitted to an agy already working
+    /// is a steer, which agy holds for its next turn, so it is submitted; a
+    /// turn that starts after the box was prepared is taken back from, as
+    /// `withdraw_typed_input_if_agent_working` describes.
+    pub fn note_agy_input_box_prepared(&self, pane_id: PaneId) {
+        let working = self
+            .agent_runtime_by_pane
+            .read()
+            .get(&pane_id)
+            .is_some_and(|runtime| runtime.harness == AgentHarness::Agy)
+            && self.get_pane(pane_id).is_some_and(|pane| {
+                let dims = pane.get_dimensions();
+                let top = dims.physical_top;
+                let (_, lines) = pane.get_lines(top..top + dims.viewport_rows as isize);
+                crate::harness::agy::input_box(&lines).is_some_and(|state| state.working)
+            });
+        let mut prepared = self.agy_working_when_prepared.lock();
+        if working {
+            prepared.insert(pane_id);
+        } else {
+            prepared.remove(&pane_id);
+        }
+    }
+
+    /// Whether the agy in the pane was running a turn when its input box was
+    /// last prepared, forgetting it: the message then written is a steer.
+    pub fn take_agy_working_when_prepared(&self, pane_id: PaneId) -> bool {
+        self.agy_working_when_prepared.lock().remove(&pane_id)
+    }
+
+    /// Takes a message written into agy's input box back out before Enter
+    /// when agy is running a turn it was not running when the message was
+    /// admitted or its box prepared: agy would hold the message and later
+    /// send it joined with whatever else it holds then, such as the user's
+    /// next question. Returns whether it did.
     pub fn withdraw_typed_input_if_agent_working(&self, pane_id: PaneId) -> anyhow::Result<bool> {
         let is_agy = self
             .agent_runtime_by_pane
@@ -10837,6 +10877,54 @@ mod test {
             AgentInputBox::Blocked("the input box holds text the user is typing".to_string())
         );
         assert_eq!(mux.agent_input_box(fresh.0), AgentInputBox::Ready);
+    }
+
+    #[test]
+    fn a_message_written_while_agy_works_is_a_steer_and_is_not_taken_back() {
+        let _test_lock = TEST_MUX_LOCK.lock();
+        let _executor = promise::spawn::SimpleExecutor::new();
+        let domain = Arc::new(FakeDomain::new());
+        let mux = Arc::new(Mux::new(Some(Arc::clone(&domain) as Arc<dyn Domain>)));
+        Mux::set_mux(&mux);
+        let _guard = TestMuxGuard;
+        let size = TerminalSize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 800,
+            pixel_height: 480,
+            dpi: 96,
+        };
+        let window_id = *mux.new_empty_window(Some(DEFAULT_WORKSPACE.to_string()), None);
+        let mut panes = Vec::new();
+        for (id, title) in [(171, AGY_IDLE_TITLE), (172, AGY_WORKING_TITLE)] {
+            let pane =
+                FakePane::new_detected(id, size, domain.id, title, "/tmp/agy", "agy", &["agy"]);
+            let tab = Arc::new(Tab::new(&size));
+            tab.assign_pane(&pane);
+            mux.add_tab_and_active_pane(&tab).unwrap();
+            mux.add_tab_to_window(&tab, window_id).unwrap();
+            let mut metadata = sample_agent_metadata(title);
+            metadata.launch_cmd = "agy".to_string();
+            mux.set_agent_metadata(pane.pane_id(), metadata).unwrap();
+            mux.notify(MuxNotification::PaneOutput(pane.pane_id()));
+            mux.agent_runtime_by_pane
+                .write()
+                .get_mut(&pane.pane_id())
+                .unwrap()
+                .harness = crate::agent::AgentHarness::Agy;
+            panes.push(pane.pane_id());
+        }
+        let (idle, working) = (panes[0], panes[1]);
+        // A box prepared while agy works holds a steer, submitted once.
+        mux.note_agy_input_box_prepared(working);
+        assert!(mux.take_agy_working_when_prepared(working));
+        assert!(!mux.take_agy_working_when_prepared(working));
+        // A box prepared while agy waits for input does not; if a turn has
+        // started by Enter, the message is taken back.
+        mux.note_agy_input_box_prepared(idle);
+        assert!(!mux.take_agy_working_when_prepared(idle));
+        assert!(!mux.withdraw_typed_input_if_agent_working(idle).unwrap());
+        assert!(mux.withdraw_typed_input_if_agent_working(working).unwrap());
     }
 
     #[test]
