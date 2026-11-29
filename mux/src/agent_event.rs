@@ -1277,6 +1277,49 @@ impl AgentEventWriter {
         self.store.publish_latest_sequence(latest);
         Ok(())
     }
+
+    /// Records agy's tool confirmation prompt, read from the agent's pane,
+    /// as an approval request in the agent's current turn. The same prompt
+    /// read again is the same event.
+    pub(crate) fn record_agy_prompt(
+        &mut self,
+        metadata: &AgentMetadata,
+        shown_at: DateTime<Utc>,
+        prompt: &crate::harness::agy::prompt::AgyPrompt,
+        message: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let _blocking = crate::main_thread_blocking::blocking("writing agent events");
+        let Some(incarnation) = incarnation_id(metadata) else {
+            return Ok(());
+        };
+        let turn_id =
+            match load_projection(&self.conn, &metadata.agent_id)?.and_then(|state| state.cursor) {
+                Some(ProviderCursor::Agy(cursor)) => cursor.current_turn_id,
+                _ => None,
+            };
+        let Some(approval) = crate::harness::agy::prompt::approval_request(
+            prompt,
+            message,
+            metadata,
+            turn_id.as_deref().unwrap_or_default(),
+            shown_at,
+        ) else {
+            return Ok(());
+        };
+        let mut event = PendingEvent::new(
+            format!("agy-permission:{}", approval.request_id),
+            AgentEventKind::ApprovalRequested,
+            shown_at,
+        );
+        event.turn_id = turn_id;
+        event.approval = Some(approval);
+        let tx = self.conn.transaction()?;
+        insert_event(&tx, &metadata.agent_id, &incarnation, event)?;
+        tx.commit()?;
+        let latest = latest_sequence(&self.conn)?;
+        self.store.publish_latest_sequence(latest);
+        Ok(())
+    }
 }
 
 fn provider_runtime_update(events: &[PendingEvent]) -> Option<AgentEventRuntimeUpdate> {

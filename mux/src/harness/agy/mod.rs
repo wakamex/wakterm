@@ -1,6 +1,8 @@
 //! agy's step log: a JSONL transcript of steps, each with a `type`, such as
 //! `USER_INPUT`, `PLANNER_RESPONSE` or `SYSTEM_MESSAGE`, and a `status`.
 
+pub mod prompt;
+
 use crate::agent::{
     home_dir, is_uuid, message_sha256, parse_rfc3339_timestamp, truncate_summary,
     visit_lines_reverse, AgentObservedTurn, AgentObservedTurnOutcome, AgentTurnState,

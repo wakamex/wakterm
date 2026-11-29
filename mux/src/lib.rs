@@ -247,6 +247,8 @@ pub struct Mux {
     claude_menus: Mutex<HashMap<PaneId, (claude_menu::ClaudeMenu, DateTime<Utc>)>>,
     devin_prompts:
         Mutex<HashMap<PaneId, (crate::harness::devin::prompt::DevinPrompt, DateTime<Utc>)>>,
+    /// The agy tool confirmation prompt each pane shows, and when it appeared.
+    agy_prompts: Mutex<HashMap<PaneId, (crate::harness::agy::prompt::AgyPrompt, DateTime<Utc>)>>,
     /// The Claude question each pane last showed, reported once.
     claude_screen_questions: Mutex<HashMap<PaneId, claude_question_screen::ScreenQuestion>>,
     /// When the mux started freezing idle agents, which counts as their
@@ -848,6 +850,12 @@ enum AgentObserverCommand {
         metadata: AgentMetadata,
         shown_at: DateTime<Utc>,
         prompt: crate::harness::devin::prompt::DevinPrompt,
+    },
+    AgyPrompt {
+        metadata: AgentMetadata,
+        shown_at: DateTime<Utc>,
+        prompt: crate::harness::agy::prompt::AgyPrompt,
+        message: Option<String>,
     },
     ClaudeScreenQuestion {
         metadata: AgentMetadata,
@@ -1593,6 +1601,21 @@ fn run_agent_observer_worker(rx: Receiver<AgentObserverCommand>, event_store: Ag
                     }
                 }
             }
+            AgentObserverCommand::AgyPrompt {
+                metadata,
+                shown_at,
+                prompt,
+                message,
+            } => {
+                if let Some(writer) = event_writer.as_mut() {
+                    if let Err(err) =
+                        writer.record_agy_prompt(&metadata, shown_at, &prompt, message.as_deref())
+                    {
+                        log::error!("failed to persist agy's permission prompt: {err:#}");
+                        writer_failed = true;
+                    }
+                }
+            }
             AgentObserverCommand::CodexAppServerNotification {
                 metadata,
                 runtime,
@@ -1807,6 +1830,7 @@ impl Mux {
             agent_thawed_at: Mutex::new(HashMap::new()),
             claude_menus: Mutex::new(HashMap::new()),
             devin_prompts: Mutex::new(HashMap::new()),
+            agy_prompts: Mutex::new(HashMap::new()),
             claude_screen_questions: Mutex::new(HashMap::new()),
             codex_steers: Mutex::new(HashMap::new()),
             agent_freeze_started: Mutex::new(None),
@@ -4156,6 +4180,7 @@ impl Mux {
         self.report_claude_menu(update.pane_id);
         self.report_claude_screen_question(update.pane_id);
         self.report_devin_prompt(update.pane_id);
+        self.report_agy_prompt(update.pane_id);
 
         if schedule_trailing_refresh {
             self.schedule_trailing_agent_observer_refresh(update.pane_id);
@@ -4347,6 +4372,65 @@ impl Mux {
     /// Reports Devin's permission prompt as an approval request when the
     /// agent in the pane is a Devin in a running turn and its screen shows
     /// the prompt. Devin records nothing about the prompt while it is up.
+    /// Reports agy's tool confirmation prompt as an approval request while
+    /// agy reports itself blocked on a permission, reading the prompt's rows
+    /// from its screen, the only place agy shows them.
+    fn report_agy_prompt(&self, pane_id: PaneId) {
+        let is_agy = self
+            .agent_runtime_by_pane
+            .read()
+            .get(&pane_id)
+            .is_some_and(|runtime| runtime.harness == AgentHarness::Agy);
+        let (true, Some(metadata), Some(pane)) = (
+            is_agy,
+            self.get_agent_metadata_for_pane(pane_id),
+            self.get_pane(pane_id),
+        ) else {
+            self.agy_prompts.lock().remove(&pane_id);
+            return;
+        };
+        let Some(status) = pane
+            .program_status()
+            .filter(|status| status.blocked() && status.kind.as_deref() == Some("permission"))
+        else {
+            self.agy_prompts.lock().remove(&pane_id);
+            return;
+        };
+        let Some(prompt) =
+            crate::harness::agy::prompt::parse(&crate::harness::agy::prompt::screen(&pane))
+        else {
+            return;
+        };
+        let shown_at = {
+            let mut prompts = self.agy_prompts.lock();
+            match prompts.get(&pane_id) {
+                Some((shown, shown_at)) if *shown == prompt => *shown_at,
+                _ => {
+                    let now = Utc::now();
+                    prompts.insert(pane_id, (prompt.clone(), now));
+                    now
+                }
+            }
+        };
+        let _ = self
+            .agent_observer_tx
+            .send(AgentObserverCommand::AgyPrompt {
+                metadata: (*metadata).clone(),
+                shown_at,
+                prompt,
+                message: status.message,
+            });
+    }
+
+    /// The agy prompt the pane was last reported showing, and when it
+    /// appeared.
+    pub(crate) fn agy_prompt_shown(
+        &self,
+        pane_id: PaneId,
+    ) -> Option<(crate::harness::agy::prompt::AgyPrompt, DateTime<Utc>)> {
+        self.agy_prompts.lock().get(&pane_id).cloned()
+    }
+
     fn report_devin_prompt(&self, pane_id: PaneId) {
         let running = self
             .agent_runtime_by_pane

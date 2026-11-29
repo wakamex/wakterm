@@ -119,6 +119,9 @@ pub enum AgentApprovalWork {
     /// The key that answers Muse's permission prompt, then a wait for Muse
     /// to log the decision.
     MusePrompt(crate::harness::muse::prompt::PromptKeys),
+    /// The digit that answers agy's tool confirmation prompt, then a wait
+    /// for the prompt to close.
+    AgyPrompt(crate::harness::agy::prompt::PromptKeys),
 }
 
 impl AgentApprovalWork {
@@ -136,6 +139,7 @@ impl AgentApprovalWork {
             Self::ClaudeMenu(keys) => keys.run(),
             Self::DevinPrompt(keys) => keys.run(),
             Self::MusePrompt(keys) => keys.run(),
+            Self::AgyPrompt(keys) => keys.run(),
         }
     }
 }
@@ -278,6 +282,9 @@ impl Mux {
         }
         if request.kind == crate::harness::muse::prompt::PROMPT_KIND {
             return self.resolve_muse_prompt(request, resolution);
+        }
+        if request.kind == crate::harness::agy::prompt::PROMPT_KIND {
+            return self.resolve_agy_prompt(request, resolution);
         }
         anyhow::ensure!(
             matches!(
@@ -506,6 +513,70 @@ impl Mux {
         Ok(AgentApprovalWork::DevinPrompt(
             crate::harness::devin::prompt::PromptKeys {
                 pane,
+                request,
+                choice_id: resolution.choice_id,
+            },
+        ))
+    }
+
+    /// Checks a resolution of agy's tool confirmation prompt against the
+    /// agent and its screen: agy must still report itself blocked on a
+    /// permission, and the screen show the reported prompt.
+    fn resolve_agy_prompt(
+        &self,
+        request: AgentApprovalRequest,
+        resolution: AgentApprovalResolutionRequest,
+    ) -> anyhow::Result<AgentApprovalWork> {
+        anyhow::ensure!(
+            request.agent_id == resolution.agent_id
+                && request.incarnation_id == resolution.incarnation_id,
+            "approval target identity changed"
+        );
+        anyhow::ensure!(
+            resolution.answers.is_empty(),
+            "this approval takes a choice, not answers"
+        );
+        anyhow::ensure!(
+            request
+                .choices
+                .iter()
+                .any(|choice| choice.id == resolution.choice_id),
+            "approval choice is not available"
+        );
+        let (pane_id, metadata) = self
+            .agent_metadata_by_pane
+            .read()
+            .iter()
+            .find(|(_, metadata)| metadata.agent_id == resolution.agent_id)
+            .map(|(pane_id, metadata)| (*pane_id, metadata.clone()))
+            .context("approval target is no longer available")?;
+        anyhow::ensure!(
+            incarnation_id(&metadata).as_deref() == Some(resolution.incarnation_id.as_str()),
+            "approval target incarnation changed"
+        );
+        let pane = self
+            .get_pane(pane_id)
+            .context("approval target pane disappeared")?;
+        anyhow::ensure!(
+            pane.program_status().is_some_and(
+                |status| status.blocked() && status.kind.as_deref() == Some("permission")
+            ),
+            "approval request is no longer pending"
+        );
+        let prompt =
+            crate::harness::agy::prompt::parse(&crate::harness::agy::prompt::screen(&pane))
+                .context("approval request is no longer pending")?;
+        let reported = self.agy_prompt_shown(pane_id);
+        anyhow::ensure!(
+            reported.is_some_and(
+                |(reported, shown_at)| reported == prompt && request.observed_at == shown_at
+            ),
+            "approval request is no longer pending"
+        );
+        Ok(AgentApprovalWork::AgyPrompt(
+            crate::harness::agy::prompt::PromptKeys {
+                pane,
+                prompt,
                 request,
                 choice_id: resolution.choice_id,
             },
