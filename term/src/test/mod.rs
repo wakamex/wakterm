@@ -1423,7 +1423,7 @@ fn a_program_status_query_is_answered_and_reports_are_kept() {
     );
     let message = base64::engine::general_purpose::STANDARD.encode("rm -rf build");
     term.advance_bytes(format!(
-        "\x1b]7501;state=blocked;id=3;kind=permission;msg={message}\x1b\\"
+        "\x1b]7501;state=blocked:kind=permission:app=antigravity:msg={message}\x1b\\"
     ));
     let status = term.program_status().unwrap();
     assert!(status.blocked());

@@ -1,5 +1,7 @@
 //! A program's own report of its state, sent as OSC 7501: `ESC ] 7501 ;`,
-//! then `key=value` pairs joined by `;`, then BEL or ST. The Antigravity CLI
+//! then `key=value` pairs, then BEL or ST. agy 1.5.20 joins the pairs with
+//! `:`, as in `state=working:app=antigravity:msg=...`; `;` is read as a
+//! separator too. The Antigravity CLI
 //! (agy) sends one at each change of state, such as when a turn starts or a
 //! permission prompt opens, once the terminal answers its query
 //! `ESC ] 7501 ; ?` with an OSC 7501 whose payload starts with `?`.
@@ -51,7 +53,11 @@ pub fn parse(params: &[&[u8]]) -> Option<ProgramStatusSequence> {
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
     };
     let mut status = ProgramStatus::default();
-    for param in params {
+    // Values are plain words or base64, neither of which holds a `:`.
+    let pairs = params
+        .iter()
+        .flat_map(|param| param.split(|&byte| byte == b':'));
+    for param in pairs {
         let Some(split) = param.iter().position(|&byte| byte == b'=') else {
             continue;
         };
@@ -102,5 +108,26 @@ mod tests {
             Some(ProgramStatusSequence::Cleared)
         );
         assert_eq!(parse(&[b"progress=3"]), None);
+        // What agy 1.5.20 sends: one parameter, its pairs joined by `:`.
+        assert_eq!(
+            parse(&[b"state=working:app=antigravity:msg=U21hcnQgQ29udHJhY3QgQnVnIEF1ZGl0"]),
+            Some(ProgramStatusSequence::Report(ProgramStatus {
+                state: "working".into(),
+                kind: None,
+                title: None,
+                message: Some("Smart Contract Bug Audit".into()),
+            }))
+        );
+        let blocked = format!(
+            "state=blocked:kind=permission:app=antigravity:msg={}",
+            encode("Approve Bash: ls")
+        );
+        let status = match parse(&[blocked.as_bytes()]) {
+            Some(ProgramStatusSequence::Report(status)) => status,
+            other => panic!("{other:?}"),
+        };
+        assert!(status.blocked());
+        assert_eq!(status.kind.as_deref(), Some("permission"));
+        assert_eq!(status.message.as_deref(), Some("Approve Bash: ls"));
     }
 }
