@@ -24,6 +24,7 @@ use wakterm_dynamic::{FromDynamic, ToDynamic};
 use wakterm_surface::SequenceNo;
 
 pub mod config;
+pub mod program_status;
 pub use config::TerminalConfiguration;
 
 pub mod input;

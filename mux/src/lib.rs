@@ -4497,6 +4497,19 @@ impl Mux {
         if harness == AgentHarness::Agy && crate::harness::agy::feedback_survey(&lines) {
             return AgentInputBox::AgySurvey;
         }
+        // agy reports a dialog that has the keyboard, such as a permission
+        // prompt, which its screen draws where the input box was.
+        if harness == AgentHarness::Agy {
+            if let Some(status) = pane.program_status().filter(|status| status.blocked()) {
+                return AgentInputBox::Blocked(format!(
+                    "agy is waiting for the user: {}",
+                    status
+                        .title
+                        .or(status.kind)
+                        .unwrap_or_else(|| "a dialog".to_string())
+                ));
+            }
+        }
         let Some(reason) = agent::input_box_blocked(&harness, &lines) else {
             return AgentInputBox::Ready;
         };

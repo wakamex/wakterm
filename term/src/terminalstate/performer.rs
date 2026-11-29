@@ -773,6 +773,25 @@ impl<'a> Performer<'a> {
             OperatingSystemCommand::SetHyperlink(link) => {
                 self.set_hyperlink(link);
             }
+            OperatingSystemCommand::Unspecified(unspec)
+                if unspec
+                    .first()
+                    .is_some_and(|code| code.as_slice() == b"7501") =>
+            {
+                use crate::program_status::{parse, ProgramStatusSequence, QUERY_ANSWER};
+                let params = unspec[1..].iter().map(Vec::as_slice).collect::<Vec<_>>();
+                match parse(&params) {
+                    Some(ProgramStatusSequence::Query) => {
+                        self.writer.write_all(QUERY_ANSWER).ok();
+                        self.writer.flush().ok();
+                    }
+                    Some(ProgramStatusSequence::Report(status)) => {
+                        self.program_status = Some(status);
+                    }
+                    Some(ProgramStatusSequence::Cleared) => self.program_status = None,
+                    None => {}
+                }
+            }
             OperatingSystemCommand::Unspecified(unspec) => {
                 if self.config.log_unknown_escape_sequences() {
                     let mut output = String::new();

@@ -333,6 +333,11 @@ pub trait Pane: Downcast + Send + Sync {
     /// In practice this controls whether the gui will perform local
     /// handling of clicks.
     fn is_mouse_grabbed(&self) -> bool;
+    /// The latest state the pane's program reported with OSC 7501, such as
+    /// agy waiting for a permission, until it clears its report.
+    fn program_status(&self) -> Option<wakterm_term::program_status::ProgramStatus> {
+        None
+    }
     fn is_alt_screen_active(&self) -> bool;
 
     fn set_clipboard(&self, _clipboard: &Arc<dyn Clipboard>) {}

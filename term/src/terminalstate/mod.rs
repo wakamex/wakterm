@@ -382,6 +382,9 @@ pub struct TerminalState {
     lost_focus_alerted_seqno: SequenceNo,
     focused: bool,
 
+    /// The latest state the program reported with OSC 7501.
+    program_status: Option<crate::program_status::ProgramStatus>,
+
     /// True if lines should be marked as bidi-enabled, and thus
     /// have the renderer apply the bidi algorithm.
     /// true is equivalent to "implicit" bidi mode as described in
@@ -578,6 +581,7 @@ impl TerminalState {
             lost_focus_seqno: seqno,
             lost_focus_alerted_seqno: seqno,
             focused: true,
+            program_status: None,
             bidi_enabled: None,
             bidi_hint: None,
             progress: Progress::default(),
@@ -748,6 +752,12 @@ impl TerminalState {
     /// supported mouse reporting modes.
     /// This is useful for the hosting GUI application to decide how best
     /// to dispatch mouse events to the terminal.
+    /// The latest state the program in the terminal reported with OSC
+    /// 7501, until it clears its report.
+    pub fn program_status(&self) -> Option<&crate::program_status::ProgramStatus> {
+        self.program_status.as_ref()
+    }
+
     pub fn is_mouse_grabbed(&self) -> bool {
         self.mouse_tracking || self.button_event_mouse || self.any_event_mouse
     }

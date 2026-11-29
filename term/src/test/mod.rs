@@ -1379,3 +1379,48 @@ fn test_hyperlinks() {
         Compare::TEXT | Compare::ATTRS,
     );
 }
+
+#[test]
+fn a_program_status_query_is_answered_and_reports_are_kept() {
+    use base64::Engine;
+    #[derive(Clone, Default)]
+    struct Shared(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Shared {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let written = Shared::default();
+    let mut term = Terminal::new(
+        TerminalSize {
+            rows: 5,
+            cols: 20,
+            pixel_width: 160,
+            pixel_height: 80,
+            dpi: 0,
+        },
+        Arc::new(TestTermConfig { scrollback: 0 }),
+        "wakterm",
+        "O_o",
+        Box::new(written.clone()),
+    );
+    term.advance_bytes(b"\x1b]7501;?\x07");
+    assert_eq!(
+        written.0.lock().unwrap().as_slice(),
+        crate::program_status::QUERY_ANSWER
+    );
+    let message = base64::engine::general_purpose::STANDARD.encode("rm -rf build");
+    term.advance_bytes(format!(
+        "\x1b]7501;state=blocked;id=3;kind=permission;msg={message}\x1b\\"
+    ));
+    let status = term.program_status().unwrap();
+    assert!(status.blocked());
+    assert_eq!(status.kind.as_deref(), Some("permission"));
+    assert_eq!(status.message.as_deref(), Some("rm -rf build"));
+    term.advance_bytes(b"\x1b]7501;state=clear\x07");
+    assert!(term.program_status().is_none());
+}

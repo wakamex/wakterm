@@ -650,6 +650,10 @@ impl Pane for LocalPane {
         self.terminal.lock().has_unseen_output()
     }
 
+    fn program_status(&self) -> Option<wakterm_term::program_status::ProgramStatus> {
+        self.terminal.lock().program_status().cloned()
+    }
+
     fn is_mouse_grabbed(&self) -> bool {
         if self.tmux_domain.lock().is_some() {
             false

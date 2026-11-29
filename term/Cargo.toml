@@ -15,6 +15,7 @@ use_serde = ["termwiz/use_serde", "wakterm-cell/use_serde", "wakterm-escape-pars
 
 [dependencies]
 anyhow.workspace = true
+base64 = {workspace = true, default-features=false, features=["alloc"]}
 bitflags.workspace = true
 csscolorparser.workspace = true
 downcast-rs.workspace = true
