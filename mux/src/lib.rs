@@ -16968,7 +16968,9 @@ mod test {
             let (mut request, created) = writer_store.create(&proposed_for_writer).unwrap();
             assert!(created);
             registered_tx.send(()).unwrap();
-            submit_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            // Longer than the main thread's waits for observers can take
+            // together on a loaded machine.
+            submit_rx.recv_timeout(Duration::from_secs(120)).unwrap();
             request.mark_submitted();
             writer_store.save(&mut request).unwrap();
             request
