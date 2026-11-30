@@ -9817,14 +9817,16 @@ mod test {
     ) where
         F: FnMut() -> bool,
     {
-        // Generous, since a wait that succeeds returns at once: macOS
-        // delivers file watcher events late on a loaded machine.
+        // Generous, since a wait that succeeds returns as soon as it holds:
+        // macOS delivers file watcher events late on a loaded machine.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !ready() {
             let now = std::time::Instant::now();
             assert!(now < deadline, "timed out waiting for {}", context);
+            // A condition another thread sets runs no main-thread task, so
+            // each tick is short enough to see it soon.
             executor
-                .tick_timeout(deadline - now)
+                .tick_timeout((deadline - now).min(Duration::from_millis(50)))
                 .expect("run queued main-thread work");
         }
     }
