@@ -4178,6 +4178,91 @@ pub(crate) fn extract_message_text(content: &Value) -> Option<String> {
 
 /// The text of a Claude user record, or None for a record that carries only
 /// tool results.
+/// How much of a Claude transcript's end is read for the messages Claude
+/// had queued: more than any turn's queue records.
+const CLAUDE_QUEUE_TAIL_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The messages a Claude process had queued but not read when it stopped,
+/// in the order they arrived: input sent while a turn ran, which Claude
+/// holds in memory, so a process that ends drops it. Claude's transcript
+/// records each arrival (`queue-operation` `enqueue`) and each message
+/// taken or dropped (`dequeue`, `remove`, `popAll`, `popOne`); the messages
+/// left after the transcript's last `turn_duration`, among records written
+/// before `before`, were never read. Background task notices are left out,
+/// since the restart that ended the process ended their tasks too.
+pub fn claude_unread_queued_input(
+    transcript: &Path,
+    before: DateTime<Utc>,
+) -> anyhow::Result<Vec<String>> {
+    let mut file = fs::File::open(transcript)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(CLAUDE_QUEUE_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut reader = BufReader::new(file);
+    if start > 0 {
+        // The first line read is cut off.
+        reader.read_until(b'\n', &mut Vec::new())?;
+    }
+    let mut queue: std::collections::VecDeque<(DateTime<Utc>, String)> = Default::default();
+    let mut last_end = None;
+    for line in reader.lines() {
+        let Ok(record) = serde_json::from_str::<Value>(&line?) else {
+            continue;
+        };
+        let Some(at) = parse_record_timestamp(&record) else {
+            continue;
+        };
+        if at >= before {
+            break;
+        }
+        match record.get("type").and_then(Value::as_str) {
+            Some("system")
+                if record.get("subtype").and_then(Value::as_str) == Some("turn_duration") =>
+            {
+                last_end = Some(at);
+            }
+            Some("queue-operation") => {
+                let content = record.get("content").and_then(Value::as_str);
+                match record.get("operation").and_then(Value::as_str) {
+                    Some("enqueue") => {
+                        if let Some(content) = content {
+                            queue.push_back((at, content.to_string()));
+                        }
+                    }
+                    Some("dequeue") => {
+                        queue.pop_front();
+                    }
+                    Some("popOne") => {
+                        queue.pop_back();
+                    }
+                    Some("popAll") => queue.clear(),
+                    Some("remove") => {
+                        let position = content.and_then(|content| {
+                            queue.iter().position(|(_, queued)| queued == content)
+                        });
+                        match position {
+                            Some(position) => {
+                                queue.remove(position);
+                            }
+                            None => {
+                                queue.pop_front();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(queue
+        .into_iter()
+        .filter(|(at, _)| last_end.map_or(true, |end| *at > end))
+        .map(|(_, content)| content)
+        .filter(|content| !content.starts_with("<task-notification>"))
+        .collect())
+}
+
 pub(crate) fn claude_user_text(record: &Value) -> Option<String> {
     match record.get("message")?.get("content")? {
         Value::String(text) => Some(text.clone()),
@@ -5011,6 +5096,56 @@ fn normalize_declared_cwd(cwd: &str) -> String {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn messages_claude_queued_and_never_read_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let record = |at: &str, value: serde_json::Value| {
+            let mut value = value;
+            value["timestamp"] = format!("2026-11-27T17:{at}Z").into();
+            format!("{value}\n")
+        };
+        let queue = |at: &str, operation: &str, content: Option<&str>| {
+            let mut value = serde_json::json!({"type": "queue-operation", "operation": operation});
+            if let Some(content) = content {
+                value["content"] = content.into();
+            }
+            record(at, value)
+        };
+        let end = |at: &str| {
+            record(
+                at,
+                serde_json::json!({"type": "system", "subtype": "turn_duration"}),
+            )
+        };
+        let lines = [
+            // An earlier turn: one message taken in, one read as the next turn.
+            queue("40:00.000", "enqueue", Some("old steer")),
+            queue("40:10.000", "remove", Some("old steer")),
+            queue("40:20.000", "enqueue", Some("next turn")),
+            end("40:30.000"),
+            queue("40:30.100", "dequeue", None),
+            // The interrupted turn: one message taken in, one pulled back into
+            // the box, a task notice, and one never read.
+            queue("45:00.000", "enqueue", Some("absorbed")),
+            queue("45:10.000", "remove", Some("absorbed")),
+            queue("45:20.000", "enqueue", Some("pulled back")),
+            queue("45:21.000", "popOne", None),
+            queue("45:30.000", "enqueue", Some("<task-notification> done")),
+            queue("45:52.000", "enqueue", Some("the revng reply")),
+            // Written by the resumed process.
+            queue("46:30.000", "enqueue", Some("after the restart")),
+        ];
+        std::fs::write(&path, lines.concat()).unwrap();
+        let restart = chrono::DateTime::parse_from_rfc3339("2026-11-27T17:46:11Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            claude_unread_queued_input(&path, restart).unwrap(),
+            ["the revng reply"]
+        );
+    }
     use chrono::{Datelike, TimeZone};
     use rusqlite::{params, Connection};
     use std::collections::HashMap;
