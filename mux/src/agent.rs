@@ -4178,87 +4178,181 @@ pub(crate) fn extract_message_text(content: &Value) -> Option<String> {
 
 /// The text of a Claude user record, or None for a record that carries only
 /// tool results.
-/// How much of a Claude transcript's end is read for the messages Claude
-/// had queued: more than any turn's queue records.
+/// How much of a Claude transcript before its end is read for the messages
+/// Claude had queued: more than any turn's queue records.
 const CLAUDE_QUEUE_TAIL_BYTES: u64 = 8 * 1024 * 1024;
 
-/// The messages a Claude process had queued but not read when it stopped,
+/// Each restored Claude agent's transcript, its length when the restore was
+/// prepared, before the resumed process could write to it, and when the
+/// process the restart stopped had started.
+static CLAUDE_TRANSCRIPT_ENDS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (PathBuf, u64, DateTime<Utc>)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Notes a Claude agent's transcript, `<session_id>.jsonl` in its project's
+/// folder, and its current length, as the restore that resumes the session
+/// is prepared, with when the stopped process started, from its start time
+/// in clock ticks since boot. Nothing is noted when that time is unknown.
+pub fn note_claude_transcript_at_restore(
+    agent_id: &str,
+    cwd: &str,
+    session_id: &str,
+    stopped_process_start_ticks: Option<u64>,
+) {
+    let (Some(root), Some(started)) = (
+        claude_sessions_root(),
+        stopped_process_start_ticks.and_then(started_at_from_boot_ticks),
+    ) else {
+        return;
+    };
+    let path = root
+        .join(claude_project_dir_name(cwd))
+        .join(format!("{session_id}.jsonl"));
+    if let Ok(meta) = fs::metadata(&path) {
+        CLAUDE_TRANSCRIPT_ENDS
+            .lock()
+            .unwrap()
+            .insert(agent_id.to_string(), (path, meta.len(), started));
+    }
+}
+
+/// When a process started, from its start time in clock ticks since boot,
+/// as `/proc/<pid>/stat` gives it; Linux only.
+fn started_at_from_boot_ticks(ticks: u64) -> Option<DateTime<Utc>> {
+    #[cfg(target_os = "linux")]
+    {
+        let uptime = fs::read_to_string("/proc/uptime")
+            .ok()?
+            .split_whitespace()
+            .next()?
+            .parse::<f64>()
+            .ok()?;
+        let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        if ticks_per_second <= 0 {
+            return None;
+        }
+        let booted_at = Utc::now() - chrono::Duration::milliseconds((uptime * 1000.0) as i64);
+        Some(
+            booted_at
+                + chrono::Duration::milliseconds((ticks * 1000 / ticks_per_second as u64) as i64),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ticks;
+        None
+    }
+}
+
+/// The transcript a restored Claude agent's resumed process continues, its
+/// length before that process started, and when the stopped one started.
+pub fn claude_transcript_at_restore(agent_id: &str) -> Option<(PathBuf, u64, DateTime<Utc>)> {
+    CLAUDE_TRANSCRIPT_ENDS
+        .lock()
+        .unwrap()
+        .get(agent_id)
+        .cloned()
+}
+
+/// The messages a Claude process had queued but not used when it stopped,
 /// in the order they arrived: input sent while a turn ran, which Claude
-/// holds in memory, so a process that ends drops it. Claude's transcript
-/// records each arrival (`queue-operation` `enqueue`) and each message
-/// taken or dropped (`dequeue`, `remove`, `popAll`, `popOne`); the messages
-/// left after the transcript's last `turn_duration`, among records written
-/// before `before`, were never read. Background task notices are left out,
-/// since the restart that ended the process ended their tasks too.
+/// holds in memory, so a process that stops drops it. Reads the transcript
+/// up to `end`, its length before the resumed process could write to it,
+/// taking only messages queued once the stopped process had started: a
+/// message lost at an earlier restart was never used either.
+///
+/// Claude records each message's arrival (`queue-operation` `enqueue`, with
+/// its text) and its leaving the queue, by a `remove` carrying its text,
+/// whatever the reason, by a `dequeue` followed by the user record that
+/// starts the next turn with it, or with it and other queued messages
+/// merged, by a `queued_command` attachment when it
+/// is taken into the running turn, or by `popAll` or `popOne` when it is
+/// pulled back into the input box. A message is retired only when such a
+/// record names its text, so a record of a message queued before the part
+/// read changes nothing. Background task notices are left out, since the
+/// restart that stopped the process stopped their tasks too.
 pub fn claude_unread_queued_input(
     transcript: &Path,
-    before: DateTime<Utc>,
+    end: u64,
+    stopped_process_started: DateTime<Utc>,
 ) -> anyhow::Result<Vec<String>> {
     let mut file = fs::File::open(transcript)?;
-    let len = file.metadata()?.len();
-    let start = len.saturating_sub(CLAUDE_QUEUE_TAIL_BYTES);
+    let start = end.saturating_sub(CLAUDE_QUEUE_TAIL_BYTES);
     file.seek(SeekFrom::Start(start))?;
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(file.take(end - start));
     if start > 0 {
         // The first line read is cut off.
         reader.read_until(b'\n', &mut Vec::new())?;
     }
-    let mut queue: std::collections::VecDeque<(DateTime<Utc>, String)> = Default::default();
-    let mut last_end = None;
+    let mut queue: std::collections::VecDeque<String> = Default::default();
+    let mut retire = |queue: &mut std::collections::VecDeque<String>, text: &str| {
+        let text = text.trim();
+        if let Some(position) = queue.iter().position(|queued| queued.trim() == text) {
+            queue.remove(position);
+        }
+    };
+    let mut dequeued = false;
     for line in reader.lines() {
         let Ok(record) = serde_json::from_str::<Value>(&line?) else {
             continue;
         };
-        let Some(at) = parse_record_timestamp(&record) else {
-            continue;
-        };
-        if at >= before {
-            break;
-        }
         match record.get("type").and_then(Value::as_str) {
-            Some("system")
-                if record.get("subtype").and_then(Value::as_str) == Some("turn_duration") =>
-            {
-                last_end = Some(at);
-            }
             Some("queue-operation") => {
                 let content = record.get("content").and_then(Value::as_str);
-                match record.get("operation").and_then(Value::as_str) {
-                    Some("enqueue") => {
-                        if let Some(content) = content {
-                            queue.push_back((at, content.to_string()));
-                        }
+                match (record.get("operation").and_then(Value::as_str), content) {
+                    // A message queued before the stopped process started
+                    // was not in its memory.
+                    (Some("enqueue"), Some(content))
+                        if parse_record_timestamp(&record)
+                            .is_some_and(|at| at >= stopped_process_started) =>
+                    {
+                        queue.push_back(content.to_string())
                     }
-                    Some("dequeue") => {
-                        queue.pop_front();
-                    }
-                    Some("popOne") => {
+                    (Some("remove"), Some(content)) => retire(&mut queue, content),
+                    (Some("dequeue"), _) => dequeued = true,
+                    (Some("popOne"), _) => {
                         queue.pop_back();
                     }
-                    Some("popAll") => queue.clear(),
-                    Some("remove") => {
-                        let position = content.and_then(|content| {
-                            queue.iter().position(|(_, queued)| queued == content)
-                        });
-                        match position {
-                            Some(position) => {
-                                queue.remove(position);
-                            }
-                            None => {
-                                queue.pop_front();
-                            }
-                        }
-                    }
+                    (Some("popAll"), _) => queue.clear(),
                     _ => {}
                 }
+            }
+            Some("attachment") => {
+                let attachment = record.get("attachment");
+                if attachment
+                    .and_then(|a| a.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("queued_command")
+                {
+                    if let Some(prompt) = attachment
+                        .and_then(|a| a.get("prompt"))
+                        .and_then(Value::as_str)
+                    {
+                        retire(&mut queue, prompt);
+                    }
+                }
+            }
+            Some("user") => {
+                let queued = record.get("promptSource").and_then(Value::as_str) == Some("queued");
+                if dequeued || queued {
+                    if let Some(text) = claude_user_text(&record) {
+                        // Claude can send several queued messages as one
+                        // record, which names the others and holds their
+                        // text together.
+                        if record.get("mergedSendUuids").is_some() {
+                            queue.retain(|queued| !text.contains(queued.trim()));
+                        } else {
+                            retire(&mut queue, &text);
+                        }
+                    }
+                }
+                dequeued = false;
             }
             _ => {}
         }
     }
     Ok(queue
         .into_iter()
-        .filter(|(at, _)| last_end.map_or(true, |end| *at > end))
-        .map(|(_, content)| content)
         .filter(|content| !content.starts_with("<task-notification>"))
         .collect())
 }
@@ -5096,56 +5190,6 @@ fn normalize_declared_cwd(cwd: &str) -> String {
 #[cfg(test)]
 mod test {
     use super::*;
-
-    #[test]
-    fn messages_claude_queued_and_never_read_are_found() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("session.jsonl");
-        let record = |at: &str, value: serde_json::Value| {
-            let mut value = value;
-            value["timestamp"] = format!("2026-11-27T17:{at}Z").into();
-            format!("{value}\n")
-        };
-        let queue = |at: &str, operation: &str, content: Option<&str>| {
-            let mut value = serde_json::json!({"type": "queue-operation", "operation": operation});
-            if let Some(content) = content {
-                value["content"] = content.into();
-            }
-            record(at, value)
-        };
-        let end = |at: &str| {
-            record(
-                at,
-                serde_json::json!({"type": "system", "subtype": "turn_duration"}),
-            )
-        };
-        let lines = [
-            // An earlier turn: one message taken in, one read as the next turn.
-            queue("40:00.000", "enqueue", Some("old steer")),
-            queue("40:10.000", "remove", Some("old steer")),
-            queue("40:20.000", "enqueue", Some("next turn")),
-            end("40:30.000"),
-            queue("40:30.100", "dequeue", None),
-            // The interrupted turn: one message taken in, one pulled back into
-            // the box, a task notice, and one never read.
-            queue("45:00.000", "enqueue", Some("absorbed")),
-            queue("45:10.000", "remove", Some("absorbed")),
-            queue("45:20.000", "enqueue", Some("pulled back")),
-            queue("45:21.000", "popOne", None),
-            queue("45:30.000", "enqueue", Some("<task-notification> done")),
-            queue("45:52.000", "enqueue", Some("the revng reply")),
-            // Written by the resumed process.
-            queue("46:30.000", "enqueue", Some("after the restart")),
-        ];
-        std::fs::write(&path, lines.concat()).unwrap();
-        let restart = chrono::DateTime::parse_from_rfc3339("2026-11-27T17:46:11Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        assert_eq!(
-            claude_unread_queued_input(&path, restart).unwrap(),
-            ["the revng reply"]
-        );
-    }
     use chrono::{Datelike, TimeZone};
     use rusqlite::{params, Connection};
     use std::collections::HashMap;
@@ -5153,6 +5197,72 @@ mod test {
     use std::path::PathBuf;
     use std::sync::Mutex;
     use tempfile::TempDir;
+
+    #[test]
+    fn messages_claude_queued_and_never_used_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let line = |value: serde_json::Value| format!("{value}\n");
+        let queue = |operation: &str, content: Option<&str>| {
+            let mut value = serde_json::json!({"type": "queue-operation", "operation": operation,
+                "timestamp": "2026-11-27T17:45:00Z"});
+            if let Some(content) = content {
+                value["content"] = content.into();
+            }
+            line(value)
+        };
+        let user = |text: &str, extra: serde_json::Value| {
+            let mut value = serde_json::json!({"type": "user", "message": {"content": text}});
+            for (key, item) in extra.as_object().unwrap() {
+                value[key] = item.clone();
+            }
+            line(value)
+        };
+        let before = [
+            // A message lost at an earlier restart, before the stopped
+            // process started, is not sent again.
+            line(
+                serde_json::json!({"type": "queue-operation", "operation": "enqueue",
+                "content": "lost at an earlier restart", "timestamp": "2026-11-25T10:00:00Z"}),
+            ),
+            // A message queued before the part read leaves the queue; nothing
+            // in the part read is retired by it.
+            queue("remove", Some("from long ago")),
+            queue("enqueue", Some("absorbed")),
+            queue("remove", Some("absorbed")),
+            queue("enqueue", Some("steer")),
+            line(serde_json::json!({"type": "attachment",
+                "attachment": {"type": "queued_command", "prompt": "steer"}})),
+            queue("enqueue", Some("next turn")),
+            line(serde_json::json!({"type": "system", "subtype": "turn_duration"})),
+            queue("dequeue", None),
+            user("next turn", serde_json::json!({"promptSource": "typed"})),
+            queue("enqueue", Some("merged one")),
+            queue("enqueue", Some("merged two")),
+            queue("dequeue", None),
+            user(
+                "merged one\nmerged two",
+                serde_json::json!({"mergedSendUuids": ["a"]}),
+            ),
+            queue("enqueue", Some("pulled back")),
+            queue("popOne", None),
+            queue("enqueue", Some("<task-notification> done")),
+            queue("enqueue", Some("the revng reply")),
+        ]
+        .concat();
+        std::fs::write(&path, &before).unwrap();
+        // The resumed process writes after the length noted at restore.
+        let end = before.len() as u64;
+        let after = queue("enqueue", Some("after the restart"));
+        std::fs::write(&path, before + &after).unwrap();
+        let started = chrono::DateTime::parse_from_rfc3339("2026-11-27T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(
+            claude_unread_queued_input(&path, end, started).unwrap(),
+            ["the revng reply"]
+        );
+    }
 
     #[test]
     fn the_harness_table_lists_each_harness_once_with_its_own_programs() {

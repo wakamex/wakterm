@@ -32,9 +32,8 @@ pub fn start(agents: Vec<(String, String)>) {
             .join(", ")
     );
     let since = Mux::get().agent_service().event_store().latest_sequence();
-    let restarted_at = server_started_at();
     for (agent_id, name) in agents {
-        let unread = unread_queued_input(&agent_id, restarted_at);
+        let unread = unread_queued_input(&agent_id);
         if !unread.is_empty() {
             log::info!(
                 "{name} had {} queued message(s) it had not read when the restart stopped it; \
@@ -46,37 +45,17 @@ pub fn start(agents: Vec<(String, String)>) {
     }
 }
 
-/// When this mux server started, before which every record in a restored
-/// agent's transcript was written by the process the restart stopped.
-fn server_started_at() -> chrono::DateTime<chrono::Utc> {
-    std::fs::metadata(format!("/proc/{}", std::process::id()))
-        .and_then(|meta| meta.modified())
-        .map(chrono::DateTime::<chrono::Utc>::from)
-        .unwrap_or_else(|_| chrono::Utc::now())
-}
-
 /// Messages sent to a Claude agent while its turn ran that the stopped
-/// process had queued and never read, in the order they arrived.
-fn unread_queued_input(agent_id: &str, restarted_at: chrono::DateTime<chrono::Utc>) -> Vec<String> {
-    let Some(agent) = Mux::get()
-        .list_agents()
-        .into_iter()
-        .find(|agent| agent.metadata.agent_id == agent_id)
-    else {
+/// process had queued and never used, in the order they arrived, read from
+/// its transcript as it stood when its restore was prepared.
+fn unread_queued_input(agent_id: &str) -> Vec<String> {
+    let Some((path, end, started)) = mux::agent::claude_transcript_at_restore(agent_id) else {
         return Vec::new();
     };
-    let (mux::agent::AgentHarness::Claude, Some(path)) = (
-        &agent.runtime.harness,
-        agent.runtime.session_path.as_deref(),
-    ) else {
-        return Vec::new();
-    };
-    mux::agent::claude_unread_queued_input(std::path::Path::new(path), restarted_at).unwrap_or_else(
-        |err| {
-            log::warn!("could not read the messages {agent_id} had queued: {err:#}");
-            Vec::new()
-        },
-    )
+    mux::agent::claude_unread_queued_input(&path, end, started).unwrap_or_else(|err| {
+        log::warn!("could not read the messages {agent_id} had queued: {err:#}");
+        Vec::new()
+    })
 }
 
 /// The prompt that resumes a turn, followed by the messages the stopped
@@ -91,7 +70,8 @@ fn resume_prompt(unread: &[String]) -> String {
     );
     for message in unread {
         prompt.push_str("\n\n");
-        prompt.push_str(message);
+        // The prompt is pasted, so no message may end the paste early.
+        prompt.push_str(&message.replace("\x1b[201~", "").replace('\x1b', ""));
     }
     prompt
 }

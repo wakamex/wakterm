@@ -1333,6 +1333,16 @@ fn prepare_agent_restore(
         .spec()
         .is_some_and(|spec| spec.restore == crate::agent::HarnessRestore::NativeResume)
     {
+        // Messages the stopped Claude had queued are read from its
+        // transcript up to here, before the resumed process writes to it.
+        if harness == crate::agent::AgentHarness::Claude {
+            crate::agent::note_claude_transcript_at_restore(
+                &intent.metadata.agent_id,
+                &intent.metadata.declared_cwd,
+                &intent.session_id,
+                intent.metadata.adopted_start_time,
+            );
+        }
         return Ok(PreparedAgentRestore {
             command: native_resume_command(
                 &harness,
