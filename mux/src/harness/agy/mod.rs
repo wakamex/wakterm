@@ -875,6 +875,104 @@ pub(crate) fn describe_pending(
     }))
 }
 
+/// Each restored agy agent's transcript and its length when the restore
+/// was prepared, before the resumed process could write to it.
+static TRANSCRIPT_ENDS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (PathBuf, u64)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// How much of a transcript before its end is read for an open question:
+/// more than any step.
+const QUESTION_TAIL_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Notes an agy agent's transcript and its current length, as the restore
+/// that resumes conversation `conversation_id` is prepared.
+pub fn note_transcript_at_restore(agent_id: &str, conversation_id: &str) {
+    let Some(root) = root() else {
+        return;
+    };
+    let path = root
+        .join("brain")
+        .join(conversation_id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    if let Ok(meta) = fs::metadata(&path) {
+        TRANSCRIPT_ENDS
+            .lock()
+            .unwrap()
+            .insert(agent_id.to_string(), (path, meta.len()));
+    }
+}
+
+/// The questions a restored agy agent's stopped process had asked with
+/// `ask_question` and not had answered, from its transcript as it stood
+/// when the restore was prepared.
+pub fn unanswered_questions_at_restore(agent_id: &str) -> anyhow::Result<Vec<String>> {
+    let Some((path, end)) = TRANSCRIPT_ENDS.lock().unwrap().get(agent_id).cloned() else {
+        return Ok(Vec::new());
+    };
+    unanswered_questions(&path, end)
+}
+
+/// The questions of an `ask_question` call left open in a transcript up to
+/// `end`. agy records the model's tool calls in a `PLANNER_RESPONSE` step,
+/// with no call IDs, and each call's result as a later step once the call
+/// finishes, an answered question as a `GENERIC` step with the answers. A
+/// question is open when the last `PLANNER_RESPONSE` calls `ask_question`
+/// and fewer steps than its calls follow it.
+fn unanswered_questions(transcript: &Path, end: u64) -> anyhow::Result<Vec<String>> {
+    use std::io::{BufRead, Read, Seek, SeekFrom};
+    let mut file = fs::File::open(transcript)?;
+    let start = end.saturating_sub(QUESTION_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut reader = std::io::BufReader::new(file.take(end - start));
+    if start > 0 {
+        // The first line read is cut off.
+        reader.read_until(b'\n', &mut Vec::new())?;
+    }
+    let mut last_response: Option<(Value, usize)> = None;
+    for line in reader.lines() {
+        let Ok(step) = serde_json::from_str::<Value>(&line?) else {
+            continue;
+        };
+        if step.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE") {
+            last_response = Some((step, 0));
+        } else if let Some((_, after)) = last_response.as_mut() {
+            *after += 1;
+        }
+    }
+    let Some((response, after)) = last_response else {
+        return Ok(Vec::new());
+    };
+    let calls = response
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if after >= calls.len() {
+        return Ok(Vec::new());
+    }
+    Ok(calls
+        .iter()
+        .filter(|call| call.get("name").and_then(Value::as_str) == Some("ask_question"))
+        .flat_map(|call| {
+            // agy passes the questions as a JSON string.
+            let questions = call.pointer("/args/questions").cloned().unwrap_or_default();
+            let questions = match questions {
+                Value::String(text) => serde_json::from_str(&text).unwrap_or_default(),
+                other => other,
+            };
+            questions
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|question| question.get("question")?.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .collect())
+}
+
 pub(crate) fn root() -> Option<PathBuf> {
     std::env::var_os("WAKTERM_AGENT_AGY_DIR")
         .map(PathBuf::from)
@@ -1056,6 +1154,28 @@ pub(crate) fn expire_background_wait(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn a_question_agy_asked_is_open_until_its_answer_is_recorded() {
+        // An ask_question call and its answer, as agy 1.5.20 recorded them.
+        let steps = include_str!("fixtures/agy-1.5.20-ask-question.jsonl");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        std::fs::write(&path, steps).unwrap();
+        let asked: usize = steps.lines().take(3).map(|line| line.len() + 1).sum();
+        assert_eq!(
+            unanswered_questions(&path, asked as u64).unwrap(),
+            ["Which fruit?"]
+        );
+        assert!(unanswered_questions(&path, steps.len() as u64)
+            .unwrap()
+            .is_empty());
+        // A response that calls other tools, or nothing, asks nothing.
+        let first: usize = steps.lines().take(2).map(|line| line.len() + 1).sum();
+        assert!(unanswered_questions(&path, first as u64)
+            .unwrap()
+            .is_empty());
+    }
 
     #[test]
     fn a_cli_log_line_names_the_conversation_agy_has_open() {

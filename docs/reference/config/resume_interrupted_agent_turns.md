@@ -6,7 +6,7 @@ The prompt goes through prompt admission, so it is typed only into an agent that
 
 An agent counts as interrupted when the last session save before the restart saw it working on a turn. A turn that ended before that save is not resumed.
 
-A Claude agent that was waiting for the user to answer a question in an AskUserQuestion dialog comes back with the dialog closed. With this setting, it is sent "Wakterm's mux server restarted while you waited for the user's answer to your question, which closed it unanswered. Ask it again." the same way.
+A Claude or agy agent that was waiting for the user to answer a question it asked, with Claude's AskUserQuestion tool or agy's `ask_question`, comes back with the question closed. With this setting, it is sent "Wakterm's mux server restarted while you waited for the user's answer to your question, which closed it unanswered. Ask it again." the same way.
 
 ```lua
 config.resume_interrupted_agent_turns = true

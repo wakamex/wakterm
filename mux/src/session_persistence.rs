@@ -1343,14 +1343,22 @@ fn prepare_agent_restore(
         .spec()
         .is_some_and(|spec| spec.restore == crate::agent::HarnessRestore::NativeResume)
     {
-        // Messages the stopped Claude had queued are read from its
-        // transcript up to here, before the resumed process writes to it.
+        // Messages the stopped Claude had queued, and a question it had
+        // open, are read from its transcript up to here, before the resumed
+        // process writes to it.
         if harness == crate::agent::AgentHarness::Claude {
             crate::agent::note_claude_transcript_at_restore(
                 &intent.metadata.agent_id,
                 &intent.metadata.declared_cwd,
                 &intent.session_id,
                 intent.metadata.adopted_start_time,
+            );
+        }
+        // As is a question an agy process had open.
+        if harness == crate::agent::AgentHarness::Agy {
+            crate::harness::agy::note_transcript_at_restore(
+                &intent.metadata.agent_id,
+                &intent.session_id,
             );
         }
         return Ok(PreparedAgentRestore {

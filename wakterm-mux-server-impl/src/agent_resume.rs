@@ -1,6 +1,6 @@
 //! Asks the agents whose turns a mux restart interrupted to continue them,
-//! and the Claude agents whose question to the user it closed unanswered to
-//! ask again, once each is restored and waiting for input.
+//! and the Claude and agy agents whose question to the user it closed
+//! unanswered to ask again, once each is restored and waiting for input.
 
 use crate::sessionhandler::admit_agent_prompt;
 use mux::agent_admission::{AgentAdmissionStatus, AgentPromptAdmissionRequest};
@@ -97,14 +97,15 @@ pub fn start(agents: Vec<RestoredAgent>) {
     }
 }
 
-/// The questions a restored Claude agent's stopped process had asked the
-/// user and not had answered, read from its transcript as it stood when its
-/// restore was prepared.
+/// The questions a restored Claude or agy agent's stopped process had
+/// asked the user and not had answered, read from its transcript as it
+/// stood when its restore was prepared.
 fn unanswered_questions(agent_id: &str) -> Vec<String> {
-    let Some((path, end, _)) = mux::agent::claude_transcript_at_restore(agent_id) else {
-        return Vec::new();
+    let questions = match mux::agent::claude_transcript_at_restore(agent_id) {
+        Some((path, end, _)) => mux::agent::claude_unanswered_questions(&path, end),
+        None => mux::harness::agy::unanswered_questions_at_restore(agent_id),
     };
-    mux::agent::claude_unanswered_questions(&path, end).unwrap_or_else(|err| {
+    questions.unwrap_or_else(|err| {
         log::warn!("could not read the questions {agent_id} had asked: {err:#}");
         Vec::new()
     })
