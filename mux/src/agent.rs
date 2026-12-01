@@ -2493,7 +2493,11 @@ pub fn trust_claude_folders<'a>(
     let lock = config.with_file_name(".claude.json.lock");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while let Err(err) = fs::create_dir(&lock) {
-        if err.kind() != std::io::ErrorKind::AlreadyExists || std::time::Instant::now() > deadline {
+        // Windows refuses to create a folder whose removal by the lock's
+        // holder is still pending with access denied, not that it exists.
+        let held = err.kind() == std::io::ErrorKind::AlreadyExists
+            || (cfg!(windows) && err.kind() == std::io::ErrorKind::PermissionDenied);
+        if !held || std::time::Instant::now() > deadline {
             return Err(err).with_context(|| format!("locking {}", config.display()));
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
