@@ -54,7 +54,17 @@ impl Resume {
 pub fn start(agents: Vec<RestoredAgent>) {
     let mut resumes = Vec::new();
     for agent in agents {
-        if agent.turn_interrupted {
+        // A question open at the restart is named whether or not the agent
+        // counted as working: agy's turn runs while its question waits.
+        let questions = unanswered_questions(&agent.agent_id);
+        if !questions.is_empty() {
+            log::info!(
+                "the restart closed {}'s question to the user unanswered: {}",
+                agent.name,
+                questions.join(" / ")
+            );
+            resumes.push((agent, Resume::Question));
+        } else if agent.turn_interrupted {
             let unread = unread_queued_input(&agent.agent_id);
             if !unread.is_empty() {
                 log::info!(
@@ -65,16 +75,6 @@ pub fn start(agents: Vec<RestoredAgent>) {
                 );
             }
             resumes.push((agent, Resume::Turn { unread }));
-        } else {
-            let questions = unanswered_questions(&agent.agent_id);
-            if !questions.is_empty() {
-                log::info!(
-                    "the restart closed {}'s question to the user unanswered: {}",
-                    agent.name,
-                    questions.join(" / ")
-                );
-                resumes.push((agent, Resume::Question));
-            }
         }
     }
     if resumes.is_empty() {
