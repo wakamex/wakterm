@@ -3,6 +3,7 @@
 //! programs and launch command, are in `crate::agent::HarnessSpec`.
 
 pub mod agy;
+pub mod claude;
 pub mod devin;
 pub mod gemini;
 pub mod muse;
