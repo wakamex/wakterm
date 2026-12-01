@@ -233,13 +233,22 @@ pub fn take_resume_request(configured: bool) -> bool {
     configured || requested
 }
 
-/// The agents restored with a turn their restart interrupted, by agent ID
-/// and name, until taken.
-static RESTORED_INTERRUPTED_TURNS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// An agent restored by this server, whose harness's turns end with the
+/// mux.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoredAgent {
+    pub agent_id: String,
+    pub name: String,
+    /// Whether the restart interrupted a turn it was working on.
+    pub turn_interrupted: bool,
+}
 
-/// Takes the agents restored with an interrupted turn.
-pub fn take_restored_interrupted_turns() -> Vec<(String, String)> {
-    std::mem::take(&mut *RESTORED_INTERRUPTED_TURNS.lock().unwrap())
+/// The agents restored, until taken.
+static RESTORED_AGENTS: Mutex<Vec<RestoredAgent>> = Mutex::new(Vec::new());
+
+/// Takes the agents restored.
+pub fn take_restored_agents() -> Vec<RestoredAgent> {
+    std::mem::take(&mut *RESTORED_AGENTS.lock().unwrap())
 }
 
 fn legacy_session_path() -> PathBuf {
@@ -1103,11 +1112,12 @@ fn restore_agent_intent(pane_id: PaneId, intent: &SavedAgentRestoreIntent) -> an
     let mux = Mux::get();
     crate::agent_start_gate::bind(intent.pane_id, pane_id);
     // Such a harness's turns outlive the mux, whatever an earlier build saved.
-    if intent.turn_interrupted && !intent.harness().turns_survive_mux_restart() {
-        RESTORED_INTERRUPTED_TURNS.lock().unwrap().push((
-            intent.metadata.agent_id.clone(),
-            intent.metadata.name.clone(),
-        ));
+    if !intent.harness().turns_survive_mux_restart() {
+        RESTORED_AGENTS.lock().unwrap().push(RestoredAgent {
+            agent_id: intent.metadata.agent_id.clone(),
+            name: intent.metadata.name.clone(),
+            turn_interrupted: intent.turn_interrupted,
+        });
     }
     let harness = intent.harness();
     let result = if intent.fresh_launch {
@@ -3086,9 +3096,9 @@ mod test {
         );
         assert_eq!(restored_mux.pending_agent_restores.read().len(), 1);
         // The busy agent is restored with its interrupted turn to resume.
-        assert!(take_restored_interrupted_turns()
+        assert!(take_restored_agents()
             .iter()
-            .any(|(agent_id, _)| *agent_id == metadata.agent_id));
+            .any(|agent| agent.agent_id == metadata.agent_id && agent.turn_interrupted));
     }
 
     #[test]

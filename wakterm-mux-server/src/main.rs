@@ -519,9 +519,9 @@ async fn async_run(cmd: Option<CommandBuilder>) -> anyhow::Result<()> {
             }
         };
 
-        let interrupted = mux::session_persistence::take_restored_interrupted_turns();
+        let restored_agents = mux::session_persistence::take_restored_agents();
         if mux::session_persistence::take_resume_request(config.resume_interrupted_agent_turns) {
-            wakterm_mux_server_impl::agent_resume::start(interrupted);
+            wakterm_mux_server_impl::agent_resume::start(restored_agents);
         }
 
         if restored == 0 {

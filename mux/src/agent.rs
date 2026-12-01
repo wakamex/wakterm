@@ -4361,6 +4361,59 @@ pub fn claude_unread_queued_input(
         .collect())
 }
 
+/// The questions of the AskUserQuestion calls a Claude process left
+/// unanswered when it stopped, in the order asked: calls in its transcript
+/// up to `end` with no tool result after them. Claude records the answer to
+/// a question as the call's tool result, as it does when the user declines
+/// it, and a resumed process records the result of a call its stopped
+/// process left open, after `end`.
+pub fn claude_unanswered_questions(transcript: &Path, end: u64) -> anyhow::Result<Vec<String>> {
+    let mut file = fs::File::open(transcript)?;
+    let start = end.saturating_sub(CLAUDE_QUEUE_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut reader = BufReader::new(file.take(end - start));
+    if start > 0 {
+        // The first line read is cut off.
+        reader.read_until(b'\n', &mut Vec::new())?;
+    }
+    let mut open: Vec<(String, Vec<String>)> = Vec::new();
+    for line in reader.lines() {
+        let Ok(record) = serde_json::from_str::<Value>(&line?) else {
+            continue;
+        };
+        let Some(content) = record.pointer("/message/content").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in content {
+            match item.get("type").and_then(Value::as_str) {
+                Some("tool_use")
+                    if item.get("name").and_then(Value::as_str) == Some("AskUserQuestion") =>
+                {
+                    let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+                    let questions = item
+                        .pointer("/input/questions")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|question| question.get("question")?.as_str())
+                        .map(str::to_string)
+                        .collect();
+                    open.push((id.to_string(), questions));
+                }
+                Some("tool_result") => {
+                    let id = item.get("tool_use_id").and_then(Value::as_str);
+                    open.retain(|(asked, _)| Some(asked.as_str()) != id);
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(open
+        .into_iter()
+        .flat_map(|(_, questions)| questions)
+        .collect())
+}
+
 pub(crate) fn claude_user_text(record: &Value) -> Option<String> {
     match record.get("message")?.get("content")? {
         Value::String(text) => Some(text.clone()),
@@ -5265,6 +5318,46 @@ mod test {
         assert_eq!(
             claude_unread_queued_input(&path, end, started).unwrap(),
             ["the revng reply"]
+        );
+    }
+
+    #[test]
+    fn questions_claude_left_unanswered_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let ask = |id: &str, question: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "name": "AskUserQuestion", "id": id,
+                     "input": {"questions": [{"question": question, "options": []}]}}]}})
+            )
+        };
+        let result = |id: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": id, "content": "Apple"}]}})
+            )
+        };
+        let before = [
+            ask("a", "Which fruit?"),
+            result("a"),
+            ask("b", "How should I log in?"),
+        ]
+        .concat();
+        std::fs::write(&path, &before).unwrap();
+        // The resumed process records the open call's result after `end`.
+        let end = before.len() as u64;
+        std::fs::write(&path, before.clone() + &result("b")).unwrap();
+        assert_eq!(
+            claude_unanswered_questions(&path, end).unwrap(),
+            ["How should I log in?"]
+        );
+        assert!(
+            claude_unanswered_questions(&path, end + result("b").len() as u64)
+                .unwrap()
+                .is_empty()
         );
     }
 
