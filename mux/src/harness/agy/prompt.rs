@@ -113,7 +113,8 @@ pub fn parse(lines: &[String]) -> Option<AgyPrompt> {
     let preview = lines[rule + 1..title_index]
         .iter()
         .map(|line| line.trim().to_string())
-        .filter(|line| !line.is_empty())
+        // agy labels a command's preview with this line.
+        .filter(|line| !line.is_empty() && line != "Requesting permission for:")
         .collect();
     (rows.len() >= 2).then_some(AgyPrompt {
         title,
@@ -263,10 +264,7 @@ mod tests {
     fn a_prompt_agy_drew_is_read() {
         let prompt = parse(&lines(LIVE)).unwrap();
         assert_eq!(prompt.title, "Run this command?");
-        assert_eq!(
-            prompt.preview,
-            ["Requesting permission for:", "mkdir probe-dir"]
-        );
+        assert_eq!(prompt.preview, ["mkdir probe-dir"]);
         assert_eq!(prompt.rows.len(), 4);
         assert_eq!(prompt.rows[0], ('1', "Yes, run command".to_string()));
         assert_eq!(prompt.digit(ALLOW_ONCE), Some('1'));
