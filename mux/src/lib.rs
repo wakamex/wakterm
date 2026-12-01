@@ -538,6 +538,14 @@ fn normalize_agent_artifact_path(path: &Path) -> PathBuf {
 }
 
 impl AgentArtifactWatcherState {
+    /// Waits until every watch requested so far is in place.
+    #[cfg(test)]
+    fn flush(&self) {
+        for watches in self.discovery.iter().chain(&self.confirmed) {
+            watches.flush();
+        }
+    }
+
     fn new() -> Self {
         let pending_events = Arc::new(Mutex::new(PendingAgentArtifactEvents::default()));
         let worker_pending_events = Arc::clone(&pending_events);
@@ -13415,6 +13423,16 @@ mod test {
             },
             "initial observer refresh before filesystem event",
         );
+        // The watch is set up on the watcher's own thread, and a write made
+        // before it is in place is never reported, as on macOS.
+        {
+            let watcher = mux.agent_artifact_watcher.lock();
+            assert!(watcher
+                .discovery_panes_by_root
+                .values()
+                .any(|panes| panes.contains(&pane_id)));
+            watcher.flush();
+        }
 
         std::fs::write(
             &session,
