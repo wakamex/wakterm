@@ -23,6 +23,11 @@ fn duration(uuid: &str, parent: &str) -> Value {
     json!({"type": "system", "subtype": "turn_duration", "uuid": uuid, "parentUuid": parent})
 }
 
+fn summary(uuid: &str, parent: &str, prevented: bool) -> Value {
+    json!({"type": "system", "subtype": "stop_hook_summary", "uuid": uuid, "parentUuid": parent,
+        "preventedContinuation": prevented})
+}
+
 fn ends(events: &[TurnEvent]) -> Vec<(String, TurnEnd)> {
     events
         .iter()
@@ -44,7 +49,9 @@ fn a_turn_ends_at_its_own_turn_duration_with_its_reply() {
         events.last(),
         Some(&TurnEvent::Ended {
             prompt_id: "p1".into(),
+            opening_uuid: "u1".into(),
             end: TurnEnd::Completed,
+            source: EndSource::TurnDuration,
             text: Some("hi".into())
         })
     );
@@ -75,6 +82,7 @@ fn input_claude_absorbs_mid_turn_steers_it_and_input_it_holds_starts_the_next() 
     assert_eq!(ends(&events), [("p1".to_string(), TurnEnd::Completed)]);
     assert!(events.contains(&TurnEvent::Started {
         prompt_id: "p2".into(),
+        opening_uuid: "u2".into(),
         origin: "human".into(),
         degraded: false
     }));
@@ -232,18 +240,24 @@ fn replay_claude_transcripts() {
 fn the_journal_ends_a_turn_with_its_stop_reply_or_api_error() {
     let mut reader = TurnReader::default();
     reader.record(&prompt("u1", "p1", "root", "hello"));
-    let events = reader.journal(&json!({"hook_event_name": "Stop", "prompt_id": "p1",
-        "last_assistant_message": "hi there"}));
+    // A Stop stands once its run's stop_hook_summary shows no block.
+    assert!(reader
+        .journal(&json!({"hook_event_name": "Stop", "prompt_id": "p1",
+            "last_assistant_message": "hi there"}))
+        .is_empty());
+    let events = reader.record(&summary("s1", "u1", false));
     assert_eq!(
         events,
         [TurnEvent::Ended {
             prompt_id: "p1".into(),
+            opening_uuid: "u1".into(),
             end: TurnEnd::Completed,
+            source: EndSource::StopHook,
             text: Some("hi there".into())
         }]
     );
     // Its turn_duration then changes nothing.
-    assert!(reader.record(&duration("d1", "u1")).is_empty());
+    assert!(reader.record(&duration("d1", "s1")).is_empty());
     reader.record(&prompt("u2", "p2", "d1", "again"));
     let events = reader.journal(&json!({"hook_event_name": "StopFailure", "prompt_id": "p2",
         "error": "rate_limit"}));
@@ -258,4 +272,90 @@ fn the_journal_ends_a_turn_with_its_stop_reply_or_api_error() {
     assert!(reader
         .journal(&json!({"hook_event_name": "Stop", "prompt_id": "p9"}))
         .is_empty());
+}
+
+#[test]
+fn a_blocked_stop_continues_the_turn_and_a_prevented_one_ends_it() {
+    let mut reader = TurnReader::default();
+    reader.record(&prompt("u1", "p1", "root", "work"));
+    let stop = |reply: &str| {
+        json!({"hook_event_name": "Stop", "prompt_id": "p1",
+        "last_assistant_message": reply})
+    };
+    // A stop hook blocks the first stop: Claude writes its feedback, and the
+    // run's summary ends nothing.
+    assert!(reader.journal(&stop("first")).is_empty());
+    let feedback = json!({"type": "user", "uuid": "f1", "parentUuid": "u1", "promptId": "p1",
+        "isMeta": true, "hookText": true,
+        "message": {"content": [{"type": "text", "text": "Stop hook feedback: keep going"}]}});
+    assert!(reader.record(&feedback).is_empty());
+    assert!(reader.record(&summary("s1", "f1", false)).is_empty());
+    assert_eq!(reader.open_turn(), Some("p1"));
+    // The continued turn's stop stands.
+    reader.journal(&stop("second"));
+    let events = reader.record(&summary("s2", "s1", false));
+    assert!(
+        matches!(&events[..], [TurnEvent::Ended { end: TurnEnd::Completed, text: Some(text), .. }]
+        if text == "second")
+    );
+    // A hook that prevents continuation ends the turn.
+    reader.record(&prompt("u2", "p2", "s2", "more"));
+    let events = reader.record(&summary("s3", "u2", true));
+    assert_eq!(ends(&events), [("p2".to_string(), TurnEnd::StoppedByHook)]);
+}
+
+#[test]
+fn a_stop_before_its_turn_is_on_record_waits_and_a_pending_stop_ends_its_turn() {
+    let mut reader = TurnReader::default();
+    // The journal can run ahead of the transcript.
+    assert!(reader
+        .journal(
+            &json!({"hook_event_name": "StopFailure", "prompt_id": "p1", "error": "rate_limit"})
+        )
+        .is_empty());
+    let events = reader.record(&prompt("u1", "p1", "root", "hello"));
+    assert_eq!(
+        ends(&events),
+        [(
+            "p1".to_string(),
+            TurnEnd::ProviderError("rate_limit".into())
+        )]
+    );
+    // Claude can open the next turn before its stop's records: a turn whose
+    // Stop is in ends as completed.
+    reader.record(&prompt("u2", "p2", "u1", "again"));
+    reader.journal(&json!({"hook_event_name": "Stop", "prompt_id": "p2"}));
+    let events = reader.record(&prompt("u3", "p3", "u2", "next"));
+    assert!(matches!(
+        &events[..],
+        [
+            TurnEvent::Ended {
+                end: TurnEnd::Completed,
+                source: EndSource::StopHook,
+                ..
+            },
+            ..
+        ]
+    ));
+}
+
+#[test]
+fn compact_is_no_turn() {
+    let events = read(&[
+        json!({"type": "user", "uuid": "c1", "parentUuid": "root", "promptId": "pc",
+            "message": {"content": "<command-name>/compact</command-name>"}}),
+        json!({"type": "user", "uuid": "c2", "parentUuid": "c1", "promptId": "pc",
+            "isCompactSummary": true, "message": {"content": "This session is being continued"}}),
+        json!({"type": "user", "uuid": "c3", "parentUuid": "c2", "promptId": "pc",
+            "message": {"content": "<local-command-stdout>Compacted</local-command-stdout>"}}),
+    ]);
+    assert!(events.is_empty());
+}
+
+#[test]
+fn versions_compare_by_their_numbers() {
+    assert!(version_at_least("2.1.330", "2.1.330"));
+    assert!(version_at_least("2.1.332", "2.1.330"));
+    assert!(!version_at_least("2.1.33", "2.1.330"));
+    assert!(!version_at_least("2.1.29", "2.1.330"));
 }
