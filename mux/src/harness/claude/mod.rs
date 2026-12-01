@@ -168,6 +168,43 @@ impl TurnReader {
         events
     }
 
+    /// Applies one event from the hook journal Wakterm passes Claude, as
+    /// docs/claude-turn-records.md describes: `Stop` ends its turn as
+    /// completed with the final reply it carries, and `StopFailure` ends it
+    /// with the API error. A turn the transcript has not shown open yet is
+    /// left to the transcript's records.
+    pub fn journal(&mut self, event: &Value) -> Vec<TurnEvent> {
+        let mut events = Vec::new();
+        let Some(prompt_id) = event.get("prompt_id").and_then(Value::as_str) else {
+            return events;
+        };
+        let reply = event
+            .get("last_assistant_message")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        match event.get("hook_event_name").and_then(Value::as_str) {
+            Some("Stop") => {
+                if let (Some(turn), Some(reply)) = (self.open.as_mut(), reply) {
+                    if turn.prompt_id == prompt_id {
+                        turn.last_text = Some(reply);
+                    }
+                }
+                self.end(prompt_id, TurnEnd::Completed, &mut events);
+            }
+            Some("StopFailure") => {
+                let detail = event
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or(reply)
+                    .unwrap_or_else(|| "Claude API error".to_string());
+                self.end(prompt_id, TurnEnd::ProviderError(detail), &mut events);
+            }
+            _ => {}
+        }
+        events
+    }
+
     /// The turn a record belongs to: its own `promptId`, or its parent's.
     fn attribute(&mut self, record: &Value) -> Option<String> {
         let own = record
@@ -351,6 +388,8 @@ impl UserKind {
         Self::Prompt
     }
 }
+
+pub mod shadow;
 
 #[cfg(test)]
 mod tests;

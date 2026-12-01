@@ -227,3 +227,35 @@ fn replay_claude_transcripts() {
     }
     println!("seed checkpoints {checkpoints}, disagreements {seed_disagreements}");
 }
+
+#[test]
+fn the_journal_ends_a_turn_with_its_stop_reply_or_api_error() {
+    let mut reader = TurnReader::default();
+    reader.record(&prompt("u1", "p1", "root", "hello"));
+    let events = reader.journal(&json!({"hook_event_name": "Stop", "prompt_id": "p1",
+        "last_assistant_message": "hi there"}));
+    assert_eq!(
+        events,
+        [TurnEvent::Ended {
+            prompt_id: "p1".into(),
+            end: TurnEnd::Completed,
+            text: Some("hi there".into())
+        }]
+    );
+    // Its turn_duration then changes nothing.
+    assert!(reader.record(&duration("d1", "u1")).is_empty());
+    reader.record(&prompt("u2", "p2", "d1", "again"));
+    let events = reader.journal(&json!({"hook_event_name": "StopFailure", "prompt_id": "p2",
+        "error": "rate_limit"}));
+    assert_eq!(
+        ends(&events),
+        [(
+            "p2".to_string(),
+            TurnEnd::ProviderError("rate_limit".into())
+        )]
+    );
+    // A journal event for a turn the transcript has not shown is left alone.
+    assert!(reader
+        .journal(&json!({"hook_event_name": "Stop", "prompt_id": "p9"}))
+        .is_empty());
+}

@@ -432,10 +432,15 @@ fn run() -> anyhow::Result<()> {
     match std::env::current_exe()
         .and_then(|exe| mux::claude_hooks::install(&exe).map_err(std::io::Error::other))
     {
-        Ok(path) => log::info!(
-            "Claude agents record their hook events with {}",
-            path.display()
-        ),
+        Ok(path) => {
+            log::info!(
+                "Claude agents record their hook events with {}",
+                path.display()
+            );
+            // Reads Claude agents' turns from their records and journal,
+            // beside the current reader, logging what it finds.
+            mux::harness::claude::shadow::start();
+        }
         Err(err) => log::warn!("Claude agents start without the hook journal: {err:#}"),
     }
 
