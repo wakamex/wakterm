@@ -87,17 +87,12 @@ fn follow(mux: &Mux, agents: &mut HashMap<String, AgentShadow>) {
         // The journal first, so that a Stop is in before the transcript's
         // next turn can end its turn without one.
         if let Some(journal) = state.journal.clone() {
-            let session = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or("");
+            let session = session_id(&path);
             for line in new_lines(&journal, &mut state.journal_offset) {
                 let Ok(event) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
-                if event.get("hook_event_name").and_then(Value::as_str) == Some("SessionStart")
-                    && event.get("session_id").and_then(Value::as_str) == Some(session)
-                {
+                if is_session_start(&event, &session) {
                     state.journal_proven = true;
                 }
                 logged.extend(
@@ -131,6 +126,11 @@ fn follow(mux: &Mux, agents: &mut HashMap<String, AgentShadow>) {
 
 impl AgentShadow {
     fn new(transcript: &Path, journal: Option<PathBuf>, start: u64) -> Self {
+        // Claude records its session's start in the journal as it starts,
+        // which can be before the reader first follows the session.
+        let journal_proven = journal
+            .as_deref()
+            .is_some_and(|journal| journal_has_session_start(journal, &session_id(transcript)));
         Self {
             transcript: transcript.to_path_buf(),
             transcript_offset: start,
@@ -138,11 +138,34 @@ impl AgentShadow {
                 std::fs::metadata(path).map_or(0, |meta| meta.len())
             }),
             journal,
-            journal_proven: false,
+            journal_proven,
             version: None,
             reader: TurnReader::default(),
         }
     }
+}
+
+/// A transcript's session ID: its file name, `<session ID>.jsonl`.
+fn session_id(transcript: &Path) -> String {
+    transcript
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn is_session_start(event: &Value, session: &str) -> bool {
+    event.get("hook_event_name").and_then(Value::as_str) == Some("SessionStart")
+        && event.get("session_id").and_then(Value::as_str) == Some(session)
+}
+
+/// Whether the journal holds `SessionStart` for the session.
+fn journal_has_session_start(journal: &Path, session: &str) -> bool {
+    std::fs::read_to_string(journal).is_ok_and(|text| {
+        text.lines().any(|line| {
+            serde_json::from_str::<Value>(line).is_ok_and(|event| is_session_start(&event, session))
+        })
+    })
 }
 
 /// The offset of the last record with `turnOrigin` in the transcript's last
@@ -299,6 +322,22 @@ mod tests {
         assert!(new_lines(&path, &mut offset).is_empty());
         std::fs::write(&path, "new\n").unwrap();
         assert_eq!(new_lines(&path, &mut offset), ["new"]);
+    }
+
+    #[test]
+    fn a_journal_with_the_sessions_start_proves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("pane.jsonl");
+        std::fs::write(
+            &journal,
+            "{\"hook_event_name\":\"SessionStart\",\"session_id\":\"s1\"}\n\
+             {\"hook_event_name\":\"Stop\",\"session_id\":\"s2\"}\n",
+        )
+        .unwrap();
+        let transcript = |session: &str| dir.path().join(format!("{session}.jsonl"));
+        assert!(AgentShadow::new(&transcript("s1"), Some(journal.clone()), 0).journal_proven);
+        assert!(!AgentShadow::new(&transcript("s2"), Some(journal), 0).journal_proven);
+        assert!(!AgentShadow::new(&transcript("s1"), None, 0).journal_proven);
     }
 
     #[test]
