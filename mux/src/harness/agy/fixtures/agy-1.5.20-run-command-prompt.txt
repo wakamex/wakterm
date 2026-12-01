@@ -1,0 +1,18 @@
+> Run the shell command: mkdir probe-dir
+
+● Ran (mkdir probe-dir) (ctrl+o to expand)
+
+Command
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+Requesting permission for:
+   mkdir probe-dir
+
+Run this command?
+> 1. Yes, run command
+  2. Yes, and always allow in this conversation for commands that start with 'mkdir'
+  3. Yes, and always allow for commands that start with 'mkdir' (Persist to settings.json)
+  4. No, cancel
+
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel                                                                                                                                                                                                           Gemini 4 Hydrogen · medium

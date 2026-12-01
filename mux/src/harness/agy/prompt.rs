@@ -71,9 +71,11 @@ impl AgyPrompt {
     }
 }
 
-/// A row's digit and label: two spaces, then "N. label".
+/// A row's digit and label: "N. label", after two spaces, or after "> " on
+/// the selected row.
 fn row(line: &str) -> Option<(char, String)> {
     let text = line.trim();
+    let text = text.strip_prefix("> ").unwrap_or(text);
     let mut chars = text.chars();
     let digit = chars.next().filter(char::is_ascii_digit)?;
     let label = chars.as_str().strip_prefix(". ")?.trim();
@@ -250,13 +252,40 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
+    /// A prompt agy 1.5.20 drew, from its title's line on.
+    const LIVE: &str = include_str!("fixtures/agy-1.5.20-run-command-prompt.txt");
+
+    fn lines(text: &str) -> Vec<String> {
+        text.lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_prompt_agy_drew_is_read() {
+        let prompt = parse(&lines(LIVE)).unwrap();
+        assert_eq!(prompt.title, "Run this command?");
+        assert_eq!(
+            prompt.preview,
+            ["Requesting permission for:", "mkdir probe-dir"]
+        );
+        assert_eq!(prompt.rows.len(), 4);
+        assert_eq!(prompt.rows[0], ('1', "Yes, run command".to_string()));
+        assert_eq!(prompt.digit(ALLOW_ONCE), Some('1'));
+        assert_eq!(prompt.digit(DENY), Some('4'));
+        // Moving the selection changes nothing read.
+        let moved = LIVE
+            .replace("> 1. Yes", "  1. Yes")
+            .replace("  4. No", "> 4. No");
+        assert_eq!(parse(&lines(&moved)), Some(prompt));
+    }
+
+    /// A prompt in a narrow pane, whose long rows wrap.
     fn screen() -> Vec<String> {
         [
             "● Ran (ls)",
             "────────────────────────────────────────",
             "/home/mihai/.local/bin/panetone send --to trading3 \"done\"",
             "Run this command?",
-            "  1. Yes, run command",
+            "> 1. Yes, run command",
             "  2. Yes, and always allow in this conversation for commands that start",
             "     with '/home/mihai/.local/bin/panetone'",
             "  3. Yes, and always allow for commands that start with",
