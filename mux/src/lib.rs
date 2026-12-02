@@ -7403,6 +7403,23 @@ impl Mux {
         tab
     }
 
+    /// Runs `prune_dead_windows` again shortly on the main thread, once,
+    /// however many prunes were skipped meanwhile.
+    fn retry_prune_dead_windows() {
+        static SCHEDULED: AtomicBool = AtomicBool::new(false);
+        if SCHEDULED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        promise::spawn::spawn_into_main_thread(async {
+            smol::Timer::after(Duration::from_millis(20)).await;
+            SCHEDULED.store(false, Ordering::SeqCst);
+            if let Some(mux) = Mux::try_get() {
+                mux.prune_dead_windows();
+            }
+        })
+        .detach();
+    }
+
     pub fn prune_dead_windows(&self) {
         if crate::session_persistence::shutdown_in_progress() {
             log::trace!("prune_dead_windows: shutdown in progress");
@@ -7420,8 +7437,11 @@ impl Mux {
             let mut windows = match self.windows.try_write() {
                 Some(w) => w,
                 None => {
-                    // It's ok if our caller already locked it; we can prune later.
+                    // The caller, or another thread, holds the windows; a
+                    // dead pane must not stay in its tab's layout, so the
+                    // prune runs again once they are free.
                     log::trace!("prune_dead_windows: self.windows already borrowed");
+                    Self::retry_prune_dead_windows();
                     return;
                 }
             };
@@ -9837,6 +9857,33 @@ mod test {
                 .tick_timeout((deadline - now).min(Duration::from_millis(50)))
                 .expect("run queued main-thread work");
         }
+    }
+
+    #[test]
+    fn a_prune_that_finds_the_windows_held_runs_again_once_they_are_free() {
+        let _test_lock = TEST_MUX_LOCK.lock();
+        let executor = promise::spawn::SimpleExecutor::new();
+        let domain = Arc::new(FakeDomain::new());
+        let mux = Arc::new(Mux::new(Some(Arc::clone(&domain) as Arc<dyn Domain>)));
+        Mux::set_mux(&mux);
+        let _guard = TestMuxGuard;
+        // An empty window is dead, as a tab is once its panes are.
+        let window_id = *mux.new_empty_window(Some(DEFAULT_WORKSPACE.to_string()), None);
+        {
+            let _reading = mux.windows.read();
+            mux.prune_dead_windows();
+            // Prunes already queued, such as one the window's creation
+            // queues, run while the windows are held, and skip too.
+            for _ in 0..10 {
+                let _ = executor.tick_timeout(Duration::from_millis(5));
+            }
+        }
+        assert!(mux.get_window(window_id).is_some());
+        wait_for_main_thread_work(
+            &executor,
+            || mux.get_window(window_id).is_none(),
+            "the skipped prune to run again",
+        );
     }
 
     #[test]
