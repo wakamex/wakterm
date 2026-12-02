@@ -151,6 +151,9 @@ pub struct ClientInfo {
     pub last_input: DateTime<Utc>,
     /// The currently-focused pane
     pub focused_pane_id: Option<PaneId>,
+    /// Whether the client draws the tabs it mirrors, as a GUI does, so that
+    /// the tabs its view shows count as shown.
+    pub shows_tabs: bool,
 }
 
 impl ClientInfo {
@@ -162,6 +165,7 @@ impl ClientInfo {
             active_workspace: None,
             last_input: Utc::now(),
             focused_pane_id: None,
+            shows_tabs: false,
         }
     }
 

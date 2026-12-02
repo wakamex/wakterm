@@ -64,7 +64,7 @@ General change: for viewport, font and zoom resizes, the client reports only the
 
 Check first: after `30ca3f1ab` is deployed, read the server's refused-resize log over several days of use with more than one client. If refusals and size fights stop, the existing fixes suffice.
 
-Status: `unverified`
+Status: `in progress`. Window and font resizes now report only the outer size: the GUI sends one `SizeTabs` request per server with the size and every tab it mirrors in the window, and the server lays out each tab from its own split tree. Divider drags and zoom still send pane sizes through `ResizeTab`, and the client-side pane-size collection, the retry and the refit remain for them.
 
 ## 5. One main thread serializes every client, agent and background job
 
@@ -76,7 +76,7 @@ End state: three planes. Each pane is an actor that owns its terminal on a small
 
 Steps, each gated on a measurement:
 
-1. Stop doing work for tabs nobody sees and protect the server's memory: the GUI resizes only the tab it shows, the server keeps the newest size requested for a tab connected clients show another tab in place of and applies it when one shows it, session saves wait for 3 seconds without changes, and the server claims 2 GB of memory protection (`MemoryLow=` on the service and `memory.low` on its `wakterm-server` cgroup). Gate: a window resize with about 100 tabs, under host memory pressure, answers keystrokes and render requests within 50 ms in 99 cases out of 100.
+1. Keep resizes of tabs nobody sees off the interactive path, and protect the server's memory: the server sizes a tab a client shows at once and the others in the background, one tab per pass of the main thread with other work between them, keeping only the newest size of each and sizing a queued tab at once when a client shows it; only clients that draw tabs count as showing one, so the CLI's views do not; session saves wait for 3 seconds without changes, and the server claims 2 GB of memory protection (`MemoryLow=` on the service and `memory.low` on its `wakterm-server` cgroup). Gate: a window resize and two font size steps with about 100 tabs, under host memory pressure, answer keystrokes and render requests within 50 ms in 99 cases out of 100, no rewrap uses 50 ms of processor time, and the background queue empties within about 3 seconds. If the gate fails, hidden tabs wait to be shown again until step 3.
 2. The layout snapshot: listings, the agent catalog, request routing and session saves read it instead of locking the mux. Gate: the save's "reading the mux" share falls from up to 1,940 ms to under 5 ms, and concurrent saves, resizes and client attaches show no lock-order inversion under stress.
 3. Pane actors and the background pool, replacing the per-request hop to the main thread one request type at a time; the mux crate is shared by the GUI and the server, so each move covers both. Gate: with one pane's output flooding and the disk stalled for 2 seconds, another visible pane answers keystrokes and renders within 10 ms in 99 cases out of 100.
 
@@ -84,7 +84,7 @@ Deferred until measured: rewrapping only the visible rows on resize, since proce
 
 Stop: moving one call at a time off the main thread, and the lock-order checker, since step 2 removes the locks it would check. `mux/src/main_thread_blocking.rs` and the slow-request logs stay until step 3 lands, as the gates are measured with them.
 
-Status: `in progress`. Step 1 is built, except that its gate has not been measured live.
+Status: `in progress`. Step 1 is built, with hidden tabs sized in the background since `SizeTabs`; its gate has not been measured live. Steps 2 and 3 follow in order. Until step 2, a prune of closed panes that finds the window list held runs again 20 ms later.
 
 ## 6. Freezing idle agents fights prompt delivery
 

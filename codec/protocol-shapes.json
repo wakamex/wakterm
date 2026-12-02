@@ -1,5 +1,5 @@
 {
-  "codec_version": 75,
+  "codec_version": 76,
   "shapes": {
     "AcknowledgeAgentAttention": {
       "STRUCT": [
@@ -1409,6 +1409,9 @@
           "focused_pane_id": {
             "OPTION": "U64"
           }
+        },
+        {
+          "shows_tabs": "BOOL"
         }
       ]
     },
@@ -3346,6 +3349,20 @@
         },
         {
           "workspace": "STR"
+        }
+      ]
+    },
+    "SizeTabs": {
+      "STRUCT": [
+        {
+          "size": {
+            "TYPENAME": "TerminalSize"
+          }
+        },
+        {
+          "tab_ids": {
+            "SEQ": "U64"
+          }
         }
       ]
     },

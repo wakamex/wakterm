@@ -2,7 +2,9 @@ use crate::client::Client;
 use crate::pane::ClientPane;
 use anyhow::{anyhow, bail, ensure};
 use async_trait::async_trait;
-use codec::{ListPanesResponse, ResizeTab, SetParkedTabs, SetTabOrder, SpawnV2, SplitPane};
+use codec::{
+    ListPanesResponse, ResizeTab, SetParkedTabs, SetTabOrder, SizeTabs, SpawnV2, SplitPane,
+};
 use config::keyassignment::SpawnTabDomain;
 use config::{configuration, SshDomain, TlsDomainClient, UnixDomain};
 use mux::agent::{AgentMetadata, AgentTabBadgeState};
@@ -31,6 +33,7 @@ pub struct ClientInner {
     remote_to_local_pane: Mutex<HashMap<PaneId, PaneId>>,
     tab_order_outbox: Mutex<TabOrderOutbox>,
     resize_tab_outbox: Mutex<ResizeTabOutbox>,
+    size_tabs_outbox: Mutex<SizeTabsOutbox>,
     parked_tabs_outbox: Mutex<ParkedTabsOutbox>,
     active_tab_outbox: Mutex<ActiveTabOutbox>,
     pub focused_remote_pane_id: Mutex<Option<PaneId>>,
@@ -145,6 +148,29 @@ impl ActiveTabOutbox {
 struct TabOrderSendState {
     in_flight: bool,
     pending: Option<Vec<TabId>>,
+}
+
+/// The newest window size not yet sent, with the remote tabs it sizes, one
+/// request in flight at a time. While a window is dragged only the latest
+/// size matters.
+#[derive(Default)]
+struct SizeTabsOutbox {
+    in_flight: bool,
+    pending: Option<SizeTabs>,
+}
+
+impl SizeTabsOutbox {
+    /// Records the newest request, returning whether a sender must start.
+    fn queue(&mut self, request: SizeTabs) -> bool {
+        self.pending = Some(request);
+        !std::mem::replace(&mut self.in_flight, true)
+    }
+
+    fn take_next_or_finish(&mut self) -> Option<SizeTabs> {
+        let next = self.pending.take();
+        self.in_flight = next.is_some();
+        next
+    }
 }
 
 #[derive(Default)]
@@ -668,6 +694,30 @@ impl ClientInner {
         }
     }
 
+    /// Sizes remote tabs to a window's outer size, keeping only the newest
+    /// request while one is in flight.
+    fn queue_size_tabs(self: &Arc<Self>, request: SizeTabs) {
+        if !self.size_tabs_outbox.lock().unwrap().queue(request) {
+            return;
+        }
+        let inner = Arc::clone(self);
+        promise::spawn::spawn(async move {
+            loop {
+                let Some(request) = inner.size_tabs_outbox.lock().unwrap().take_next_or_finish()
+                else {
+                    return;
+                };
+                if let Err(err) = inner.client.size_tabs(request).await {
+                    // The server changed nothing; its layout replaces the
+                    // mirror's.
+                    log::error!("failed to size remote tabs: {err:#}");
+                    inner.request_resync();
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Sends a remote tab's pane sizes, keeping only the newest sizes while
     /// a resize of that tab is in flight.
     pub(crate) fn queue_resize_tab(
@@ -1000,6 +1050,7 @@ impl ClientInner {
             remote_to_local_pane: Mutex::new(HashMap::new()),
             tab_order_outbox: Mutex::new(TabOrderOutbox::default()),
             resize_tab_outbox: Mutex::new(ResizeTabOutbox::default()),
+            size_tabs_outbox: Mutex::new(SizeTabsOutbox::default()),
             parked_tabs_outbox: Mutex::new(ParkedTabsOutbox::default()),
             active_tab_outbox: Mutex::new(ActiveTabOutbox::default()),
             focused_remote_pane_id: Mutex::new(None),
@@ -1153,6 +1204,21 @@ impl ClientDomain {
     pub fn local_to_remote_tab_id(&self, local_tab_id: TabId) -> Option<TabId> {
         let inner = self.inner()?;
         inner.local_to_remote_tab(local_tab_id)
+    }
+
+    /// Asks the server to size the remote tabs these local tabs mirror to a
+    /// window's outer size. The local copies are sized by the caller.
+    pub fn size_tabs(&self, size: TerminalSize, local_tab_ids: &[TabId]) {
+        let Some(inner) = self.inner() else {
+            return;
+        };
+        let tab_ids = local_tab_ids
+            .iter()
+            .filter_map(|tab_id| inner.local_to_remote_tab(*tab_id))
+            .collect::<Vec<_>>();
+        if !tab_ids.is_empty() {
+            inner.queue_size_tabs(SizeTabs { size, tab_ids });
+        }
     }
 
     fn spawn_target_for_window(
@@ -3658,6 +3724,30 @@ mod test {
         mux.get_tab(tab_id).unwrap().resize(size(70, 30));
         let sent = serve_resizes(&executor, &requests, &mut 1);
         assert_eq!(cells(&sent), [vec![(70, 30)], vec![(70, 30)]]);
+    }
+
+    #[test]
+    fn size_tabs_outbox_keeps_only_the_newest_request_while_one_is_in_flight() {
+        let request = |cols: usize| SizeTabs {
+            size: TerminalSize {
+                rows: 40,
+                cols,
+                pixel_width: cols * 8,
+                pixel_height: 720,
+                dpi: 96,
+            },
+            tab_ids: vec![1, 2],
+        };
+        let mut outbox = SizeTabsOutbox::default();
+        assert!(outbox.queue(request(80)));
+        assert_eq!(outbox.take_next_or_finish(), Some(request(80)));
+        // While that request is in flight, only the newest is kept.
+        assert!(!outbox.queue(request(90)));
+        assert!(!outbox.queue(request(100)));
+        assert_eq!(outbox.take_next_or_finish(), Some(request(100)));
+        assert_eq!(outbox.take_next_or_finish(), None);
+        // Once nothing is in flight, the next request starts a sender.
+        assert!(outbox.queue(request(110)));
     }
 
     #[test]

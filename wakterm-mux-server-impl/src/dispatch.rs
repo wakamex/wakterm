@@ -689,6 +689,7 @@ mod tests {
             view_id: ClientViewId::persistent(),
             is_proxy: true,
             client_version_string: Some(config::wakterm_version().to_owned()),
+            shows_tabs: false,
         });
         pdu.encode(&mut client_stream, 1).unwrap();
 

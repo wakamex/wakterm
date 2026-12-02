@@ -1582,6 +1582,9 @@ impl Client {
                         view_id: self.view_id.clone(),
                         is_proxy: false,
                         client_version_string: Some(config::wakterm_version().to_owned()),
+                        // A client that mirrors into a local domain draws
+                        // the tabs it mirrors; the CLI mirrors nothing.
+                        shows_tabs: self.local_domain_id.is_some(),
                     }),
                 )
                 .await?;
@@ -1854,6 +1857,7 @@ impl Client {
     rpc!(mouse_event, SendMouseEvent, UnitResponse);
     rpc!(resize, Resize, UnitResponse);
     rpc!(resize_tab, ResizeTab, UnitResponse);
+    rpc!(size_tabs, SizeTabs, UnitResponse);
     rpc!(set_tab_order, SetTabOrder, UnitResponse);
     rpc!(set_parked_tabs, SetParkedTabs, UnitResponse);
     rpc!(rotate_panes, RotatePanes, UnitResponse);

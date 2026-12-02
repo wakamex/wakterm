@@ -531,7 +531,7 @@ macro_rules! pdu {
 /// The overall version of the codec.
 /// This must be bumped when backwards incompatible changes
 /// are made to the types and protocol.
-pub const CODEC_VERSION: usize = 75;
+pub const CODEC_VERSION: usize = 76;
 
 /// Maximum size of a single PDU in bytes (64 MiB).
 /// Rejects PDUs with a length field larger than this before allocating,
@@ -647,6 +647,7 @@ pdu! {
     PrepareAgentInputBox: 110,
     PrepareAgentInputBoxResponse: 111,
     SubmitTypedInputResponse: 112,
+    SizeTabs: 113,
 }
 
 impl Pdu {
@@ -660,6 +661,7 @@ impl Pdu {
             | Self::SendMouseEvent(_)
             | Self::SendPaste(_)
             | Self::Resize(_)
+            | Self::SizeTabs(_)
             | Self::SetClipboard(_)
             | Self::SetPaneZoomed(_)
             | Self::SetTabOrder(_)
@@ -1336,6 +1338,9 @@ pub struct SetClientId {
     pub view_id: ClientViewId,
     pub is_proxy: bool,
     pub client_version_string: Option<String>,
+    /// Whether the client draws the tabs it mirrors, as a GUI does, so that
+    /// the tabs its view shows count as shown.
+    pub shows_tabs: bool,
 }
 
 impl<'de> Deserialize<'de> for SetClientId {
@@ -1365,18 +1370,21 @@ impl<'de> Deserialize<'de> for SetClientId {
                 let is_proxy = seq
                     .next_element()?
                     .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
-                let client_version_string = seq.next_element()?.unwrap_or_default();
+                // Fields an older client does not send end its payload early.
+                let client_version_string = seq.next_element().ok().flatten().unwrap_or_default();
+                let shows_tabs = seq.next_element().ok().flatten().unwrap_or_default();
 
                 Ok(SetClientId {
                     client_id,
                     view_id,
                     is_proxy,
                     client_version_string,
+                    shows_tabs,
                 })
             }
         }
 
-        deserializer.deserialize_tuple(3, SetClientIdVisitor)
+        deserializer.deserialize_tuple(5, SetClientIdVisitor)
     }
 }
 
@@ -1404,6 +1412,16 @@ pub struct Resize {
     pub containing_tab_id: TabId,
     pub pane_id: PaneId,
     pub size: TerminalSize,
+}
+
+/// Sizes each tab to the outer size of the window that shows it, as after a
+/// window resize or a font size change. The server lays out each tab's
+/// panes from its own split tree. Tabs no client shows are sized in the
+/// background, ahead of anything else when a client shows one.
+#[derive(Deserialize, Serialize, PartialEq, Debug)]
+pub struct SizeTabs {
+    pub size: TerminalSize,
+    pub tab_ids: Vec<TabId>,
 }
 
 /// Atomic batch resize: all pane sizes for a tab in one PDU.
@@ -2667,6 +2685,7 @@ mod test {
                 view_id: ClientViewId("client-view".to_string()),
                 is_proxy: false,
                 client_version_string: None,
+                shows_tabs: false,
             }
         );
     }
@@ -2678,6 +2697,7 @@ mod test {
             view_id: ClientViewId("client-view".to_string()),
             is_proxy: false,
             client_version_string: Some("wakterm 20260320".to_string()),
+            shows_tabs: true,
         };
         let (data, is_compressed) = serialize(&current).unwrap();
         let decoded: LegacySetClientId = deserialize(data.as_slice(), is_compressed).unwrap();
@@ -2690,6 +2710,41 @@ mod test {
                 is_proxy: false,
             }
         );
+    }
+
+    #[test]
+    fn set_client_id_and_size_tabs_round_trip() {
+        let size = TerminalSize {
+            rows: 66,
+            cols: 235,
+            pixel_width: 2350,
+            pixel_height: 1320,
+            dpi: 96,
+        };
+        for pdu in [
+            Pdu::SetClientId(SetClientId {
+                client_id: test_client_id(),
+                view_id: ClientViewId("client-view".to_string()),
+                is_proxy: false,
+                client_version_string: Some("wakterm 20261202".to_string()),
+                shows_tabs: true,
+            }),
+            Pdu::SizeTabs(SizeTabs {
+                size,
+                tab_ids: vec![],
+            }),
+            Pdu::SizeTabs(SizeTabs {
+                size,
+                tab_ids: vec![3, 5],
+            }),
+        ] {
+            let mut encoded = Vec::new();
+            pdu.encode(&mut encoded, 42).unwrap();
+            assert_eq!(
+                Pdu::decode(encoded.as_slice()).unwrap(),
+                DecodedPdu { serial: 42, pdu }
+            );
+        }
     }
 
     #[test]

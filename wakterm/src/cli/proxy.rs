@@ -35,6 +35,7 @@ impl ProxyCommand {
             view_id: ClientViewId::persistent(),
             is_proxy: true,
             client_version_string: Some(config::wakterm_version().to_owned()),
+            shows_tabs: false,
         });
         let serial = 1;
         pdu.encode(&mut stream, serial)?;

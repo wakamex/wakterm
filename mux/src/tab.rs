@@ -914,6 +914,12 @@ impl Tab {
         self.inner.lock().resize(size)
     }
 
+    /// Lays out the tab's panes for `size` without asking anyone else to
+    /// resize, for a client's copy of a tab whose server lays out its own.
+    pub fn resize_without_request(&self, size: TerminalSize) {
+        self.inner.lock().resize_impl(size, false)
+    }
+
     pub fn debug_size_snapshot(&self) -> String {
         self.inner.lock().debug_size_snapshot()
     }

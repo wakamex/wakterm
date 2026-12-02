@@ -4007,13 +4007,53 @@ impl TermWindow {
         }
     }
 
-    /// Sizes the shown tab to the window. The window's other tabs are sized
-    /// when they are shown, by `fit_newly_shown_tab`, so that a resize or a
-    /// font size change rewraps one tab's panes rather than every tab's.
+    /// Sizes the window's tabs to the window. A tab mirrored from a mux
+    /// server has its copy laid out here and is sized by its server, which
+    /// sizes the tabs no client shows in the background; one request per
+    /// server covers all of its tabs. Any other tab is sized only when shown,
+    /// here or by `fit_newly_shown_tab`, since resizing it rewraps its
+    /// scrollback on this thread.
     fn resize_shown_tab(&mut self) {
-        if let Some(tab) = self.get_active_mux_tab() {
-            tab.resize(self.terminal_size);
-            self.last_shown_tab = Some(tab.tab_id());
+        let size = self.terminal_size;
+        let mux = Mux::get();
+        let shown = self.get_active_mux_tab();
+        let tabs = mux
+            .get_window(self.mux_window_id)
+            .map(|window| window.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let mut mirrored: HashMap<mux::domain::DomainId, Vec<TabId>> = HashMap::new();
+        for tab in &tabs {
+            let domain_id = tab.get_active_pane().map(|pane| pane.domain_id());
+            let mirror = domain_id.and_then(|domain_id| {
+                let domain = mux.get_domain(domain_id)?;
+                let client = domain.downcast_ref::<wakterm_client::domain::ClientDomain>()?;
+                client.local_to_remote_tab_id(tab.tab_id())?;
+                Some(domain_id)
+            });
+            match mirror {
+                Some(domain_id) => {
+                    tab.resize_without_request(size);
+                    mirrored.entry(domain_id).or_default().push(tab.tab_id());
+                }
+                None if shown
+                    .as_ref()
+                    .is_some_and(|shown| shown.tab_id() == tab.tab_id()) =>
+                {
+                    tab.resize(size)
+                }
+                None => {}
+            }
+        }
+        for (domain_id, tab_ids) in mirrored {
+            if let Some(domain) = mux.get_domain(domain_id) {
+                if let Some(client) = domain.downcast_ref::<wakterm_client::domain::ClientDomain>()
+                {
+                    client.size_tabs(size, &tab_ids);
+                }
+            }
+        }
+        if let Some(shown) = shown {
+            self.last_shown_tab = Some(shown.tab_id());
         }
     }
 
