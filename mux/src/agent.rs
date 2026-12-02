@@ -4083,6 +4083,10 @@ fn codex_session_owned_by_process(
     Ok(None)
 }
 
+/// The plain rollouts under `root`. Codex compresses a rollout untouched
+/// for a week into `rollout-*.jsonl.zst`, and decompresses it back to its
+/// plain path before a resumed session writes to it, so a session Wakterm
+/// follows is always a plain `.jsonl`.
 fn collect_codex_rollout_sessions(root: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
     if !root.is_dir() {
         return Ok(());
@@ -7108,7 +7112,7 @@ mod test {
     }
 
     /// `harnesses.toml` from [agent-spec-sheet](https://github.com/wakamex/agent-spec-sheet)
-    /// at commit 69be93c, byte for byte. Replace it with a newer commit's copy when the
+    /// at commit 1d70bea, byte for byte. Replace it with a newer commit's copy when the
     /// spec changes; this test then fails until Wakterm's path resolvers agree.
     #[cfg(target_os = "linux")]
     const HARNESS_SPEC: &str = include_str!("../tests/harnesses.toml");
