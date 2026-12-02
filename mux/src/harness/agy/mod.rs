@@ -1162,19 +1162,24 @@ mod test {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("transcript.jsonl");
         std::fs::write(&path, steps).unwrap();
-        let asked: usize = steps.lines().take(3).map(|line| line.len() + 1).sum();
+        // The end of each step's line, whatever line ending the checkout
+        // gave the fixture.
+        let end_of = |steps_read: usize| -> u64 {
+            steps
+                .split_inclusive('\n')
+                .take(steps_read)
+                .map(|line| line.len() as u64)
+                .sum()
+        };
         assert_eq!(
-            unanswered_questions(&path, asked as u64).unwrap(),
+            unanswered_questions(&path, end_of(3)).unwrap(),
             ["Which fruit?"]
         );
         assert!(unanswered_questions(&path, steps.len() as u64)
             .unwrap()
             .is_empty());
         // A response that calls other tools, or nothing, asks nothing.
-        let first: usize = steps.lines().take(2).map(|line| line.len() + 1).sum();
-        assert!(unanswered_questions(&path, first as u64)
-            .unwrap()
-            .is_empty());
+        assert!(unanswered_questions(&path, end_of(2)).unwrap().is_empty());
     }
 
     #[test]
