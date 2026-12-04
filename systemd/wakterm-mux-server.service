@@ -15,6 +15,9 @@ Delegate=yes
 # Shields the mux server's memory from reclaim while other programs press on
 # the host's memory; the server claims this share for itself, not its panes.
 MemoryLow=2G
+# Runs the service ahead of batch jobs when the host's cores are all busy;
+# within it, the server takes the highest weight, ahead of its panes.
+CPUWeight=1000
 Restart=on-failure
 RestartSec=2
 

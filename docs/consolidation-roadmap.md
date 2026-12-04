@@ -84,7 +84,7 @@ Deferred until measured: rewrapping only the visible rows on resize, since proce
 
 Stop: moving one call at a time off the main thread, and the lock-order checker, since step 2 removes the locks it would check. `mux/src/main_thread_blocking.rs` and the slow-request logs stay until step 3 lands, as the gates are measured with them.
 
-Status: `in progress`. Step 1 is built, with hidden tabs sized in the background since `SizeTabs`; its gate has not been measured live. Steps 2 and 3 follow in order. Until step 2, a prune of closed panes that finds the window list held runs again 20 ms later.
+Status: `in progress`. Step 1 is built, with hidden tabs sized in the background since `SizeTabs`. Its first live measurement, with the host's 32 cores at a load average of 75, found rewraps of at most 14 ms of processor time but a main-thread task 531 ms late and a 383 ms pane list request, so the server's cgroup now takes the highest processor weight, ahead of its panes, and the service runs at `CPUWeight=1000`; clients no longer fetch the pane list after each tab switch. The gate is to be measured again. Steps 2 and 3 follow in order. Until step 2, a prune of closed panes that finds the window list held runs again 20 ms later.
 
 ## 6. Freezing idle agents fights prompt delivery
 

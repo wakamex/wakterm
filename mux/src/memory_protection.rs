@@ -15,9 +15,16 @@
 //! itself, since under recursive memory protection a share nobody claims is
 //! divided by usage, which hands most of it to the panes.
 //!
+//! The processor is shared the same way: with the host's cores all busy, a
+//! server weighted like its own panes waits for a core behind them and every
+//! batch job, and each client request it serves waits too. The server's
+//! cgroup takes the highest processor weight, so it runs ahead of its panes
+//! whenever both want a core; the unit's `CPUWeight=` sets the service's
+//! share against other programs.
+//!
 //! ```text
-//! wakterm-mux-server.service/   memory controller enabled for its children
-//!     wakterm-server/           the server; memory.swap.max = 0, memory.low
+//! wakterm-mux-server.service/   memory and cpu controllers enabled for its children
+//!     wakterm-server/           the server; memory.swap.max = 0, memory.low, cpu.weight
 //!     wakterm-panes/            panes, helpers, and frozen agents' cgroups
 //! ```
 
@@ -74,6 +81,8 @@ mod imp {
     /// The memory the server keeps from reclaim: its heap and scrollback
     /// with room to grow, matching the unit's `MemoryLow=`.
     const SERVER_MEMORY_LOW: &str = "2G";
+    /// The highest processor weight, against the panes' default of 100.
+    const SERVER_CPU_WEIGHT: &str = "10000";
     pub(super) const PANES: &str = "wakterm-panes";
 
     fn own_cgroup() -> anyhow::Result<PathBuf> {
@@ -121,6 +130,13 @@ mod imp {
         move_processes(&unit, &server, &panes)?;
         fs::write(unit.join("cgroup.subtree_control"), "+memory")
             .with_context(|| format!("enabling memory control under {}", unit.display()))?;
+        // Processor weight is a priority on top of the memory protection, so
+        // a host that does not delegate the cpu controller keeps the rest.
+        let cpu = fs::write(unit.join("cgroup.subtree_control"), "+cpu")
+            .and_then(|()| fs::write(server.join("cpu.weight"), SERVER_CPU_WEIGHT));
+        if let Err(err) = &cpu {
+            log::warn!("the mux server runs without processor priority: {err}");
+        }
         fs::write(server.join("memory.swap.max"), "0")
             .with_context(|| format!("keeping {} out of swap", server.display()))?;
         fs::write(server.join("memory.low"), SERVER_MEMORY_LOW)
