@@ -45,6 +45,9 @@ struct ActiveTabIntent {
     tab_id: TabId,
     pane_id: PaneId,
     acknowledged: bool,
+    /// The number of pane list snapshots requested when the server
+    /// acknowledged the intent; any requested later reflect it.
+    acknowledged_after_snapshot: u64,
 }
 
 #[derive(Default)]
@@ -57,13 +60,16 @@ struct ActiveTabSendState {
 #[derive(Default)]
 struct ActiveTabOutbox {
     generation: u64,
+    /// Pane list snapshots requested from the server so far.
+    snapshots: u64,
     windows: HashMap<WindowId, ActiveTabSendState>,
 }
 
 impl ActiveTabOutbox {
     // ListPanes snapshots can race with active-tab RPCs. Keep the newest local
-    // intent until the server acknowledges it and a later snapshot confirms
-    // the same tab and pane.
+    // intent until the server acknowledges it and a snapshot requested after
+    // the acknowledgement arrives, or an earlier one shows the same tab and
+    // pane; a switch needs no snapshot of its own.
     fn queue(&mut self, window_id: WindowId, tab_id: TabId, pane_id: PaneId) -> bool {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
@@ -73,6 +79,7 @@ impl ActiveTabOutbox {
             tab_id,
             pane_id,
             acknowledged: false,
+            acknowledged_after_snapshot: 0,
         };
         state.pending = Some(intent);
         state.desired = Some(intent);
@@ -107,14 +114,24 @@ impl ActiveTabOutbox {
             return false;
         }
         desired.acknowledged = true;
+        desired.acknowledged_after_snapshot = self.snapshots;
         true
     }
 
+    /// Numbers a pane list snapshot as it is requested.
+    fn snapshot_requested(&mut self) -> u64 {
+        self.snapshots += 1;
+        self.snapshots
+    }
+
+    /// The active tab and pane to apply from `snapshot`, the number of the
+    /// pane list snapshot that observed them.
     fn reconcile(
         &mut self,
         window_id: WindowId,
         observed_tab_id: TabId,
         observed_pane_id: Option<PaneId>,
+        snapshot: u64,
     ) -> (TabId, Option<PaneId>) {
         let Some(state) = self.windows.get_mut(&window_id) else {
             return (observed_tab_id, observed_pane_id);
@@ -123,9 +140,10 @@ impl ActiveTabOutbox {
             return (observed_tab_id, observed_pane_id);
         };
 
+        let current = snapshot > desired.acknowledged_after_snapshot;
         if desired.acknowledged
-            && desired.tab_id == observed_tab_id
-            && observed_pane_id == Some(desired.pane_id)
+            && (current
+                || (desired.tab_id == observed_tab_id && observed_pane_id == Some(desired.pane_id)))
         {
             state.desired = None;
             if !state.in_flight && state.pending.is_none() {
@@ -645,7 +663,9 @@ impl ClientInner {
                     let domain = domain.downcast_ref::<ClientDomain>().ok_or_else(|| {
                         anyhow!("domain {} is not a ClientDomain", local_domain_id)
                     })?;
-                    domain.resync_coalesced().await
+                    domain
+                        .resync_coalesced("the server refused the parked tabs")
+                        .await
                 })
                 .detach();
                 return;
@@ -686,7 +706,9 @@ impl ClientInner {
                     let domain = domain.downcast_ref::<ClientDomain>().ok_or_else(|| {
                         anyhow!("domain {} is not a ClientDomain", local_domain_id)
                     })?;
-                    domain.resync_coalesced().await
+                    domain
+                        .resync_coalesced("the server refused the tab order")
+                        .await
                 })
                 .detach();
                 return;
@@ -711,7 +733,7 @@ impl ClientInner {
                     // The server changed nothing; its layout replaces the
                     // mirror's.
                     log::error!("failed to size remote tabs: {err:#}");
-                    inner.request_resync();
+                    inner.request_resync("the server refused a window size");
                 }
             }
         })
@@ -765,7 +787,7 @@ impl ClientInner {
                 };
                 match local_tab_id {
                     Some(local_tab_id) => self.resync_then_refit(remote_tab_id, local_tab_id),
-                    None => self.request_resync(),
+                    None => self.request_resync("the server refused a tab resize"),
                 }
                 return;
             }
@@ -821,7 +843,7 @@ impl ClientInner {
     }
 
     /// Reconciles this domain's mirror from the server.
-    pub(crate) fn request_resync(&self) {
+    pub(crate) fn request_resync(&self, reason: &'static str) {
         let local_domain_id = self.local_domain_id;
         promise::spawn::spawn_into_main_thread(async move {
             let mux = Mux::try_get().ok_or_else(|| anyhow!("no more mux"))?;
@@ -831,7 +853,7 @@ impl ClientInner {
             let domain = domain
                 .downcast_ref::<ClientDomain>()
                 .ok_or_else(|| anyhow!("domain {} is not a ClientDomain", local_domain_id))?;
-            domain.resync_coalesced().await
+            domain.resync_coalesced(reason).await
         })
         .detach();
     }
@@ -900,18 +922,14 @@ impl ClientInner {
                     err
                 );
                 self.abort_active_tab_intent(remote_window_id);
-                self.schedule_resync();
+                self.schedule_resync("the server refused an active tab");
                 return;
             }
 
-            if self
-                .active_tab_outbox
+            self.active_tab_outbox
                 .lock()
                 .unwrap()
-                .acknowledge(remote_window_id, intent.generation)
-            {
-                self.schedule_resync();
-            }
+                .acknowledge(remote_window_id, intent.generation);
         }
     }
 
@@ -927,7 +945,7 @@ impl ClientInner {
         }
     }
 
-    fn schedule_resync(&self) {
+    fn schedule_resync(&self, reason: &'static str) {
         let local_domain_id = self.local_domain_id;
         promise::spawn::spawn_into_main_thread(async move {
             let mux = Mux::try_get().ok_or_else(|| anyhow!("no more mux"))?;
@@ -937,7 +955,7 @@ impl ClientInner {
             let domain = domain
                 .downcast_ref::<ClientDomain>()
                 .ok_or_else(|| anyhow!("domain {} is not a ClientDomain", local_domain_id))?;
-            domain.resync_coalesced().await
+            domain.resync_coalesced(reason).await
         })
         .detach();
     }
@@ -1111,7 +1129,9 @@ fn mux_notify_client_domain(local_domain_id: DomainId, notif: MuxNotification) -
                                 domain.downcast_ref::<ClientDomain>().ok_or_else(|| {
                                     anyhow!("domain {} is not a ClientDomain", local_domain_id)
                                 })?;
-                            domain.resync_coalesced().await
+                            domain
+                                .resync_coalesced("a tab order this client could not translate")
+                                .await
                         })
                         .detach();
                     }
@@ -1143,7 +1163,9 @@ fn mux_notify_client_domain(local_domain_id: DomainId, notif: MuxNotification) -
                                 domain.downcast_ref::<ClientDomain>().ok_or_else(|| {
                                     anyhow!("domain {} is not a ClientDomain", local_domain_id)
                                 })?;
-                            domain.resync_coalesced().await
+                            domain
+                                .resync_coalesced("parked tabs this client could not translate")
+                                .await
                         })
                         .detach();
                     }
@@ -1265,8 +1287,9 @@ impl ClientDomain {
     pub async fn reattach(domain_id: DomainId, ui: ConnectionUI) -> anyhow::Result<()> {
         let inner = Self::get_client_inner_for_domain(domain_id)?;
 
+        let snapshot = inner.active_tab_outbox.lock().unwrap().snapshot_requested();
         let panes = inner.client.list_panes().await?;
-        Self::process_pane_list(Arc::clone(&inner), panes, None)?;
+        Self::process_pane_list(Arc::clone(&inner), panes, snapshot, None)?;
         let status = inner.client.get_pane_status().await?;
         Self::process_remote_status(inner.as_ref(), status);
 
@@ -1276,8 +1299,9 @@ impl ClientDomain {
 
     pub async fn resync(&self) -> anyhow::Result<()> {
         if let Some(inner) = self.inner() {
+            let snapshot = inner.active_tab_outbox.lock().unwrap().snapshot_requested();
             let panes = inner.client.list_panes().await?;
-            Self::process_pane_list(Arc::clone(&inner), panes, None)?;
+            Self::process_pane_list(Arc::clone(&inner), panes, snapshot, None)?;
             let status = inner.client.get_pane_status().await?;
             Self::process_remote_status(inner.as_ref(), status);
         }
@@ -1378,7 +1402,10 @@ impl ClientDomain {
     /// progress, mark a pending flag instead of dropping the request.
     /// When the current resync finishes, it checks the flag and runs
     /// one more to pick up any changes that arrived during the first.
-    pub async fn resync_coalesced(&self) -> anyhow::Result<()> {
+    /// Reconciles the mirror from the server's pane list, `reason` saying
+    /// what made it necessary. A resync asked for while one runs runs once
+    /// after it.
+    pub async fn resync_coalesced(&self, reason: &str) -> anyhow::Result<()> {
         if self.resync_in_progress.swap(true, Ordering::AcqRel) {
             // A resync is running — mark that another is needed when it finishes
             self.resync_pending.store(true, Ordering::Release);
@@ -1389,6 +1416,10 @@ impl ClientDomain {
             return Ok(());
         }
 
+        log::info!(
+            "domain {} resyncing from the server: {reason}",
+            self.local_domain_id
+        );
         loop {
             self.resync_pending.store(false, Ordering::Release);
             let result = self.resync().await;
@@ -1621,9 +1652,12 @@ impl ClientDomain {
         None
     }
 
+    /// Applies a pane list snapshot, numbered by
+    /// `ActiveTabOutbox::snapshot_requested` as it was requested.
     fn process_pane_list(
         inner: Arc<ClientInner>,
         panes: ListPanesResponse,
+        snapshot: u64,
         mut primary_window_id: Option<WindowId>,
     ) -> anyhow::Result<()> {
         let mux = Mux::get();
@@ -1793,7 +1827,7 @@ impl ClientDomain {
                     pane
                 });
                 for (pane_id, metadata) in pending_agent_metadata {
-                    log::info!(
+                    log::debug!(
                         "process_pane_list mirroring pane_id={} metadata_present={} launch_cmd={:?}",
                         pane_id,
                         metadata.is_some(),
@@ -1923,11 +1957,13 @@ impl ClientDomain {
                 .tabs
                 .get(&observed_tab_id)
                 .and_then(|tab_state| tab_state.active_pane_id);
-            let (mut remote_tab_id, mut remote_active_pane_id) = inner
-                .active_tab_outbox
-                .lock()
-                .unwrap()
-                .reconcile(remote_window_id, observed_tab_id, observed_pane_id);
+            let (mut remote_tab_id, mut remote_active_pane_id) =
+                inner.active_tab_outbox.lock().unwrap().reconcile(
+                    remote_window_id,
+                    observed_tab_id,
+                    observed_pane_id,
+                    snapshot,
+                );
             if remote_tabs_to_forget.contains(&remote_tab_id)
                 || remote_active_pane_id
                     .is_some_and(|pane_id| remote_panes_to_forget.contains(&pane_id))
@@ -2187,7 +2223,8 @@ impl ClientDomain {
             "finish_attach processing pane list for domain {}",
             domain_id
         );
-        Self::process_pane_list(Arc::clone(&inner), panes, primary_window_id)?;
+        // A new connection has no active tab intent for a snapshot to settle.
+        Self::process_pane_list(Arc::clone(&inner), panes, 0, primary_window_id)?;
         let status = inner.client.get_pane_status().await?;
         Self::process_remote_status(inner.as_ref(), status);
         log::debug!("finish_attach complete for domain {}", domain_id);
@@ -2820,7 +2857,7 @@ mod test {
         panes: ListPanesResponse,
     ) {
         let _identity = mux.with_identity(Some(client_id));
-        ClientDomain::process_pane_list(inner, panes, None).unwrap();
+        ClientDomain::process_pane_list(inner, panes, 0, None).unwrap();
     }
 
     fn apply_panes_without_identity(
@@ -2829,7 +2866,7 @@ mod test {
         panes: ListPanesResponse,
     ) {
         let _ = mux;
-        ClientDomain::process_pane_list(inner, panes, None).unwrap();
+        ClientDomain::process_pane_list(inner, panes, 0, None).unwrap();
     }
 
     #[test]
@@ -3977,6 +4014,32 @@ mod test {
     }
 
     #[test]
+    fn a_snapshot_requested_after_the_acknowledgement_settles_the_active_tab() {
+        let mut outbox = ActiveTabOutbox::default();
+        let before = outbox.snapshot_requested();
+        assert!(outbox.queue(7, 102, 1002));
+        let intent = outbox.take_next_or_finish(7).unwrap();
+        assert!(outbox.acknowledge(7, intent.generation));
+        assert_eq!(outbox.take_next_or_finish(7), None);
+        // An older snapshot still shows the tab before the switch.
+        assert_eq!(
+            outbox.reconcile(7, 101, Some(1001), before),
+            (102, Some(1002))
+        );
+        // A later one reflects the switch, and anything since, such as a
+        // tab another client of this view activated.
+        let after = outbox.snapshot_requested();
+        assert_eq!(
+            outbox.reconcile(7, 103, Some(1003), after),
+            (103, Some(1003))
+        );
+        assert_eq!(
+            outbox.reconcile(7, 101, Some(1001), before),
+            (101, Some(1001))
+        );
+    }
+
+    #[test]
     fn active_tab_outbox_keeps_latest_intent_until_fresh_snapshot_confirms_it() {
         let mut outbox = ActiveTabOutbox::default();
         assert!(outbox.queue(7, 101, 1001));
@@ -3989,8 +4052,10 @@ mod test {
         assert!(outbox.acknowledge(7, latest.generation));
         assert_eq!(outbox.take_next_or_finish(7), None);
 
-        assert_eq!(outbox.reconcile(7, 101, Some(1001)), (102, Some(1002)));
-        assert_eq!(outbox.reconcile(7, 102, Some(1002)), (102, Some(1002)));
+        // A snapshot requested before the acknowledgement may predate the
+        // switch; the one that shows it settles the intent.
+        assert_eq!(outbox.reconcile(7, 101, Some(1001), 0), (102, Some(1002)));
+        assert_eq!(outbox.reconcile(7, 102, Some(1002), 0), (102, Some(1002)));
         assert!(outbox.queue(7, 103, 1003));
         let aborted = outbox.abort(7).unwrap();
         assert_eq!((aborted.tab_id, aborted.pane_id), (103, 1003));
@@ -4017,6 +4082,7 @@ mod test {
         ClientDomain::process_pane_list(
             inner.clone(),
             panes_response(vec![tab_a, tab_b], 102, 1002),
+            0,
             None,
         )
         .unwrap();

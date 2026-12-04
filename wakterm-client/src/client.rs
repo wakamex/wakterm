@@ -296,7 +296,9 @@ async fn process_unilateral_inner_async(
         Some(p) => p,
         None => {
             log::debug!("got {decoded:?}, pane not found locally, resync");
-            client_domain.resync_coalesced().await?;
+            client_domain
+                .resync_coalesced("output for a pane this client does not know")
+                .await?;
             client_domain
                 .remote_to_local_pane_id(pane_id)
                 .ok_or_else(|| {
@@ -309,7 +311,9 @@ async fn process_unilateral_inner_async(
         Some(p) => p,
         None => {
             log::debug!("got {decoded:?}, but local pane {local_pane_id} no longer exists; resync");
-            client_domain.resync_coalesced().await?;
+            client_domain
+                .resync_coalesced("output for a pane this client removed")
+                .await?;
 
             let local_pane_id =
                 client_domain
@@ -471,7 +475,7 @@ fn process_unilateral(
                 if client_domain.process_remote_agent_metadata_change(pane_id, metadata.as_ref()) {
                     Ok(())
                 } else {
-                    client_domain.resync_coalesced().await
+                    client_domain.resync_coalesced("AgentMetadataChanged").await
                 }
             })
             .detach();
@@ -491,7 +495,7 @@ fn process_unilateral(
                             anyhow!("domain {} is not a ClientDomain instance", local_domain_id)
                         })?;
 
-                client_domain.resync_coalesced().await
+                client_domain.resync_coalesced("TabAddedToWindow").await
             })
             .detach();
 
@@ -514,7 +518,7 @@ fn process_unilateral(
                             anyhow!("domain {} is not a ClientDomain instance", local_domain_id)
                         })?;
 
-                client_domain.resync_coalesced().await
+                client_domain.resync_coalesced("TabResized").await
             })
             .detach();
 
@@ -541,7 +545,7 @@ fn process_unilateral(
                         window_id,
                         err
                     );
-                    client_domain.resync_coalesced().await?;
+                    client_domain.resync_coalesced("TabOrderChanged").await?;
                 }
                 anyhow::Result::<()>::Ok(())
             })
@@ -576,7 +580,7 @@ fn process_unilateral(
                         window_id,
                         err
                     );
-                    client_domain.resync_coalesced().await?;
+                    client_domain.resync_coalesced("ParkedTabsChanged").await?;
                 }
                 anyhow::Result::<()>::Ok(())
             })
