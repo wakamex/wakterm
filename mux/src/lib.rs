@@ -7682,6 +7682,7 @@ impl Mux {
                 return;
             }
             queue.draining = true;
+            queue.drain_started = Some((Instant::now(), 0));
         }
         promise::spawn::spawn_into_main_thread(async {
             loop {
@@ -7692,6 +7693,18 @@ impl Mux {
                     let mut queue = mux.tab_sizes_to_apply.lock();
                     let next = queue.sizes.pop_first();
                     queue.draining = next.is_some();
+                    match (&next, queue.drain_started.as_mut()) {
+                        (Some(_), Some((_, sized))) => *sized += 1,
+                        (None, _) => {
+                            if let Some((started, sized)) = queue.drain_started.take() {
+                                log::info!(
+                                    "sized {sized} tabs in the background in {} ms",
+                                    started.elapsed().as_millis()
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
                     next
                 };
                 let Some((tab_id, (size, origin))) = next else {
@@ -8335,6 +8348,8 @@ struct TabSizeQueue {
     sizes: BTreeMap<TabId, (TerminalSize, Option<Arc<ClientId>>)>,
     /// Whether a drain is running.
     draining: bool,
+    /// When the running drain started, and how many tabs it has sized.
+    drain_started: Option<(Instant, usize)>,
 }
 
 /// Checks a resize of `tab` before any pane changes; see
