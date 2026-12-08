@@ -2371,7 +2371,20 @@ pub(crate) async fn admit_agent_prompt(
         return_request = Some(stored);
     }
 
-    if let Some(receipt) = Mux::get().agent_service().validate_admission(&candidate) {
+    // agy records a turn's end before its screen stops showing the turn; a
+    // prompt typed meanwhile would be taken back at Enter, and no later idle
+    // event would tell the sender to try again. So the screen is given time
+    // to catch up before anything is written.
+    let refusal = if wait_while_agy_screen_shows_turn(candidate.pane_id).await {
+        Some(AgentAdmissionReceipt::rejected(
+            &request,
+            AgentAdmissionStatus::Busy,
+            "agy's screen still shows a turn running; nothing was written",
+        ))
+    } else {
+        Mux::get().agent_service().validate_admission(&candidate)
+    };
+    if let Some(receipt) = refusal {
         if let Err(err) =
             release_unwritten_claim(&request, request_store.clone(), admission_store.clone()).await
         {
@@ -2683,6 +2696,32 @@ async fn claude_box_after_pressing_end(
             other => return Ok(other),
         }
     }
+}
+
+/// How long agy's screen has to stop showing a turn its records show ended.
+const AGY_SCREEN_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Waits while the pane's agy shows a turn on its screen, up to
+/// `AGY_SCREEN_CATCH_UP`, returning whether it still does.
+async fn wait_while_agy_screen_shows_turn(pane_id: mux::pane::PaneId) -> bool {
+    wait_while(
+        || Mux::get().agy_screen_shows_turn(pane_id),
+        AGY_SCREEN_CATCH_UP,
+    )
+    .await
+}
+
+/// Checks `holds` every 50 ms while it holds, up to `limit`, returning
+/// whether it still holds.
+async fn wait_while(mut holds: impl FnMut() -> bool, limit: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    while holds() {
+        if std::time::Instant::now() >= deadline {
+            return true;
+        }
+        smol::Timer::after(std::time::Duration::from_millis(50)).await;
+    }
+    false
 }
 
 /// How long Claude has to move its caret when End is pressed.
@@ -3967,6 +4006,28 @@ mod test {
         assert_eq!(observed[0].3.as_ref(), Some(&client_a));
         assert!(observed[1].2.is_empty());
         assert_eq!(observed[1].3.as_ref(), Some(&client_b));
+    }
+
+    #[test]
+    fn a_condition_is_waited_out_or_reported_still_holding_at_the_limit() {
+        // agy's screen catching up three checks after its records.
+        let mut checks = 0;
+        let caught_up = smol::block_on(wait_while(
+            || {
+                checks += 1;
+                checks <= 3
+            },
+            Duration::from_secs(5),
+        ));
+        assert!(!caught_up);
+        assert_eq!(checks, 4);
+        // A screen that keeps showing a turn is reported at the limit.
+        let started = Instant::now();
+        assert!(smol::block_on(wait_while(
+            || true,
+            Duration::from_millis(120)
+        )));
+        assert!(started.elapsed() >= Duration::from_millis(120));
     }
 
     #[test]

@@ -4652,9 +4652,12 @@ impl Mux {
     /// is a steer, which agy holds for its next turn, so it is submitted; a
     /// turn that starts after the box was prepared is taken back from, as
     /// `withdraw_typed_input_if_agent_working` describes.
-    pub fn note_agy_input_box_prepared(&self, pane_id: PaneId) {
-        let working = self
-            .agent_runtime_by_pane
+    /// Whether the pane's agy shows a turn running on its screen, by the
+    /// "esc to cancel" hint under its input box. agy records a turn's end
+    /// before it redraws that hint, so for a moment after a turn its records
+    /// show it idle while its screen still shows the turn.
+    pub fn agy_screen_shows_turn(&self, pane_id: PaneId) -> bool {
+        self.agent_runtime_by_pane
             .read()
             .get(&pane_id)
             .is_some_and(|runtime| runtime.harness == AgentHarness::Agy)
@@ -4663,7 +4666,11 @@ impl Mux {
                 let top = dims.physical_top;
                 let (_, lines) = pane.get_lines(top..top + dims.viewport_rows as isize);
                 crate::harness::agy::input_box(&lines).is_some_and(|state| state.working)
-            });
+            })
+    }
+
+    pub fn note_agy_input_box_prepared(&self, pane_id: PaneId) {
+        let working = self.agy_screen_shows_turn(pane_id);
         let mut prepared = self.agy_working_when_prepared.lock();
         if working {
             prepared.insert(pane_id);
@@ -11168,6 +11175,8 @@ mod test {
             panes.push(pane.pane_id());
         }
         let (idle, working) = (panes[0], panes[1]);
+        assert!(mux.agy_screen_shows_turn(working));
+        assert!(!mux.agy_screen_shows_turn(idle));
         // A box prepared while agy works holds a steer, submitted once.
         mux.note_agy_input_box_prepared(working);
         assert!(mux.take_agy_working_when_prepared(working));
