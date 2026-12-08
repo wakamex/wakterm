@@ -567,13 +567,15 @@ impl Mux {
                 format!("target pane {} disappeared", candidate.pane_id),
             ));
         };
+        self.record_agent_input_generation(candidate.pane_id, "prompt");
         pane.send_prompt(&candidate.request.prompt, candidate.request.paste)?;
-        self.record_agent_prompt_submission(candidate.pane_id);
         Ok(())
     }
 
     /// Presses Enter for an admitted prompt that was typed, while the
-    /// admitted process is still the target.
+    /// admitted process is still the target, and records the prompt as the
+    /// agent's latest input. A prompt typed and then taken back out of the
+    /// input box was never submitted, so the agent stays waiting for input.
     pub(crate) fn submit_admitted_prompt(
         &self,
         candidate: &AgentAdmissionCandidate,
@@ -591,6 +593,7 @@ impl Mux {
             .get_pane(candidate.pane_id)
             .with_context(|| format!("target pane {} disappeared", candidate.pane_id))?;
         pane.writer().write_all(b"\r")?;
+        self.mark_agent_prompt_submitted(candidate.pane_id);
         Ok(())
     }
 

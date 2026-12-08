@@ -4311,6 +4311,12 @@ impl Mux {
     /// choose a resume target, or navigate the TUI without starting a turn.
     pub fn record_agent_prompt_submission(&self, pane_id: PaneId) {
         self.record_agent_input_generation(pane_id, "prompt");
+        self.mark_agent_prompt_submitted(pane_id);
+    }
+
+    /// Records a submitted prompt as the agent's latest input, which shows it
+    /// working until its provider records the turn's end.
+    pub(crate) fn mark_agent_prompt_submitted(&self, pane_id: PaneId) {
         self.refresh_agent_runtime_for_pane_with_update(
             pane_id,
             true,
@@ -14168,6 +14174,15 @@ mod test {
         };
         assert!(mux.validate_agent_admission(&candidate).is_none());
         mux.write_admitted_prompt(&candidate).unwrap();
+        // Typed is not submitted: a prompt taken back out of the box before
+        // Enter leaves the agent waiting for input.
+        assert!(mux.agent_runtime_by_pane.read()[&pane_id]
+            .last_input_at
+            .is_none());
+        mux.submit_admitted_prompt(&candidate).unwrap();
+        assert!(mux.agent_runtime_by_pane.read()[&pane_id]
+            .last_input_at
+            .is_some());
         let baseline = mux.agent_event_store.latest_sequence();
         append(user_record("after", Utc::now()));
         wait_for_main_thread_work(
