@@ -5395,7 +5395,14 @@ mod test {
                  --add-dir .git --model opus",
                 "/code/wakterm"
             ),
-            ["/home/mihai", "/code", "/code/wakterm/.git"]
+            [
+                "/home/mihai".to_string(),
+                "/code".to_string(),
+                Path::new("/code/wakterm")
+                    .join(".git")
+                    .to_string_lossy()
+                    .into_owned()
+            ]
         );
         assert!(claude_added_dirs("claude --resume abc", "/code").is_empty());
     }
