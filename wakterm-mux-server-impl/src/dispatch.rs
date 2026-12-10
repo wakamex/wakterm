@@ -112,6 +112,23 @@ fn notification_key(notification: &MuxNotification) -> Option<NotificationKey> {
     }
 }
 
+/// The notification that replaces a pending one with its key: the newer
+/// one, except that a tab whose layout changed while a resize was pending
+/// is still read back whole.
+fn merge_pending(pending: &MuxNotification, newer: MuxNotification) -> MuxNotification {
+    match (pending, newer) {
+        (
+            MuxNotification::TabResized { size: None, .. },
+            MuxNotification::TabResized { tab_id, origin, .. },
+        ) => MuxNotification::TabResized {
+            tab_id,
+            origin,
+            size: None,
+        },
+        (_, newer) => newer,
+    }
+}
+
 fn notification_is_forwarded(notification: &MuxNotification) -> bool {
     !matches!(
         notification,
@@ -193,7 +210,7 @@ impl NotificationQueue {
                     .iter_mut()
                     .find(|pending| notification_key(pending).as_ref() == Some(key))
                 {
-                    *pending = notification;
+                    *pending = merge_pending(pending, notification);
                 }
                 metrics::counter!("mux_server.notification.coalesced_state").increment(1);
                 return true;
@@ -412,9 +429,13 @@ where
                 .await?;
             stream.flush().await.context("flushing PDU to client")?;
         }
-        MuxNotification::TabResized { tab_id, origin } => {
+        MuxNotification::TabResized {
+            tab_id,
+            origin,
+            size,
+        } => {
             if !handler.notification_originates_here(origin.as_ref()) {
-                Pdu::TabResized(codec::TabResized { tab_id })
+                Pdu::TabResized(codec::TabResized { tab_id, size })
                     .encode_async(stream, 0)
                     .await?;
                 stream.flush().await.context("flushing PDU to client")?;
@@ -698,6 +719,37 @@ mod tests {
 
         drop(client_stream);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_queued_layout_change_survives_a_newer_size_for_its_tab() {
+        let size = |cols| wakterm_term::TerminalSize {
+            rows: 40,
+            cols,
+            pixel_width: cols * 8,
+            pixel_height: 720,
+            dpi: 96,
+        };
+        let resized = |size| MuxNotification::TabResized {
+            tab_id: 5,
+            origin: None,
+            size,
+        };
+        let queue = NotificationQueue::new();
+        // The newest size replaces an older one.
+        assert!(queue.push(resized(Some(size(80)))));
+        assert!(queue.push(resized(Some(size(100)))));
+        assert!(matches!(
+            queue.try_pop(),
+            Some(MuxNotification::TabResized { size: Some(size), .. }) if size.cols == 100
+        ));
+        // A layout change still queued is read back whole after any size.
+        assert!(queue.push(resized(None)));
+        assert!(queue.push(resized(Some(size(100)))));
+        assert!(matches!(
+            queue.try_pop(),
+            Some(MuxNotification::TabResized { size: None, .. })
+        ));
     }
 
     #[test]

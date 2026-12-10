@@ -64,7 +64,7 @@ General change: for viewport, font and zoom resizes, the client reports only the
 
 Check first: after `30ca3f1ab` is deployed, read the server's refused-resize log over several days of use with more than one client. If refusals and size fights stop, the existing fixes suffice.
 
-Status: `in progress`. Window and font resizes now report only the outer size: the GUI sends one `SizeTabs` request per server with the size and every tab it mirrors in the window, and the server lays out each tab from its own split tree. Divider drags and zoom still send pane sizes through `ResizeTab`, and the client-side pane-size collection, the retry and the refit remain for them.
+Status: `in progress`. Window and font resizes now report only the outer size: each GUI sends `SetWindowSize` with its window's size for each server window it shows, on attach, on a window or font change and when its window gains focus, and the server decides each tab's size and lays it out from its own split tree. A tab takes the size of the client that shows it; when several show it, of the one that most recently had input, so the client in use wins and an idle one never resizes a tab by itself; a tab none shows takes the size of the most recent client in the background. The server decides again when a size, the most recent client, a shown tab or the set of clients changes, and tells every client a tab's new size in `TabResized`, which clients apply to their copy without reading the pane list back. Divider drags and zoom still send pane sizes through `ResizeTab`, and their `TabResized` carries no size, so clients read that layout back.
 
 ## 5. One main thread serializes every client, agent and background job
 

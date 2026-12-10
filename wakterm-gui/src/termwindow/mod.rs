@@ -1271,6 +1271,11 @@ impl TermWindow {
                 Ok(true)
             }
             WindowEvent::FocusChanged(focused) => {
+                // Turning to this window makes it the client in use, whose
+                // size the tabs it shares with another client take.
+                if focused {
+                    self.report_window_size();
+                }
                 self.focus_changed(focused, window);
                 Ok(true)
             }
@@ -3990,7 +3995,10 @@ impl TermWindow {
     /// tab, do not resize it back and forth. The first tab a window shows is
     /// sized by the window's own setup.
     pub(crate) fn fit_newly_shown_tab(&mut self) {
-        let Some(tab) = self.get_active_mux_tab() else {
+        let Some(tab) = self
+            .get_active_mux_tab()
+            .filter(|tab| !Self::is_mirrored(tab))
+        else {
             return;
         };
         let (size, window) = (tab.get_size(), self.terminal_size);
@@ -4007,54 +4015,59 @@ impl TermWindow {
         }
     }
 
-    /// Sizes the window's tabs to the window. A tab mirrored from a mux
-    /// server has its copy laid out here and is sized by its server, which
-    /// sizes the tabs no client shows in the background; one request per
-    /// server covers all of its tabs. Any other tab is sized only when shown,
-    /// here or by `fit_newly_shown_tab`, since resizing it rewraps its
-    /// scrollback on this thread.
+    /// Sizes the window's tabs to the window. A mux server decides the
+    /// size of the tabs it owns, from the sizes of the windows its clients
+    /// show them in, and sends each tab's size back, so the window only
+    /// reports its size to each server whose tabs it holds. Any other tab is
+    /// sized here when shown, here or by `fit_newly_shown_tab`, since
+    /// resizing it rewraps its scrollback on this thread.
     fn resize_shown_tab(&mut self) {
-        let size = self.terminal_size;
-        let mux = Mux::get();
-        let shown = self.get_active_mux_tab();
-        let tabs = mux
-            .get_window(self.mux_window_id)
-            .map(|window| window.iter().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
-        let mut mirrored: HashMap<mux::domain::DomainId, Vec<TabId>> = HashMap::new();
-        for tab in &tabs {
-            let domain_id = tab.get_active_pane().map(|pane| pane.domain_id());
-            let mirror = domain_id.and_then(|domain_id| {
-                let domain = mux.get_domain(domain_id)?;
-                let client = domain.downcast_ref::<wakterm_client::domain::ClientDomain>()?;
-                client.local_to_remote_tab_id(tab.tab_id())?;
-                Some(domain_id)
-            });
-            match mirror {
-                Some(domain_id) => {
-                    tab.resize_without_request(size);
-                    mirrored.entry(domain_id).or_default().push(tab.tab_id());
-                }
-                None if shown
-                    .as_ref()
-                    .is_some_and(|shown| shown.tab_id() == tab.tab_id()) =>
-                {
-                    tab.resize(size)
-                }
-                None => {}
+        self.report_window_size();
+        if let Some(tab) = self.get_active_mux_tab() {
+            if !Self::is_mirrored(&tab) {
+                tab.resize(self.terminal_size);
             }
+            self.last_shown_tab = Some(tab.tab_id());
         }
-        for (domain_id, tab_ids) in mirrored {
+    }
+
+    /// Tells each mux server whose tabs this window holds the window's size.
+    /// Doing so also marks this client as the one in use.
+    fn report_window_size(&self) {
+        let size = self.terminal_size;
+        if size.rows == 0 || size.cols == 0 {
+            return;
+        }
+        let mux = Mux::get();
+        let Some(window) = mux.get_window(self.mux_window_id) else {
+            return;
+        };
+        let domains = window
+            .iter()
+            .filter_map(|tab| tab.get_active_pane())
+            .map(|pane| pane.domain_id())
+            .collect::<std::collections::BTreeSet<_>>();
+        drop(window);
+        for domain_id in domains {
             if let Some(domain) = mux.get_domain(domain_id) {
                 if let Some(client) = domain.downcast_ref::<wakterm_client::domain::ClientDomain>()
                 {
-                    client.size_tabs(size, &tab_ids);
+                    client.set_window_size(self.mux_window_id, size);
                 }
             }
         }
-        if let Some(shown) = shown {
-            self.last_shown_tab = Some(shown.tab_id());
-        }
+    }
+
+    /// Whether the tab mirrors a mux server's tab, which that server sizes.
+    fn is_mirrored(tab: &Tab) -> bool {
+        let mux = Mux::get();
+        tab.get_active_pane()
+            .and_then(|pane| mux.get_domain(pane.domain_id()))
+            .is_some_and(|domain| {
+                domain
+                    .downcast_ref::<wakterm_client::domain::ClientDomain>()
+                    .is_some_and(|client| client.local_to_remote_tab_id(tab.tab_id()).is_some())
+            })
     }
 
     fn get_active_mux_tab(&self) -> Option<Arc<Tab>> {

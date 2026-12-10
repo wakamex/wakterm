@@ -1536,16 +1536,14 @@ impl SessionHandler {
                 .detach();
             }
 
-            Pdu::SizeTabs(SizeTabs { size, tab_ids }) => {
+            Pdu::SetWindowSize(SetWindowSize { window_id, size }) => {
                 let client_id = self.client_id.clone();
                 spawn_into_main_thread(async move {
                     catch(
                         move || {
                             let mux = Mux::get();
                             let _identity = mux.with_identity(client_id);
-                            // The client reconciles from the server when the
-                            // request is refused.
-                            mux.size_tabs_for_client(size, &tab_ids)?;
+                            mux.set_client_window_size(window_id, size)?;
                             Ok(Pdu::UnitResponse(UnitResponse {}))
                         },
                         send_response,
@@ -4031,7 +4029,7 @@ mod test {
     }
 
     #[test]
-    fn tabs_no_client_shows_are_sized_in_the_background_and_first_when_shown() {
+    fn each_tab_takes_the_size_of_the_client_showing_it_or_the_one_in_use() {
         let _test_lock = TEST_MUX_LOCK.lock();
         let executor = SimpleExecutor::new();
         let mux = test_mux();
@@ -4048,28 +4046,30 @@ mod test {
                 mux.add_pane(&pos.pane).unwrap();
             }
         }
-        let (client_a, view_a, _handler_a) = register_test_client(&mux, "background-size-a");
-        let (client_b, view_b, _handler_b) = register_test_client(&mux, "background-size-b");
+        let (desktop, desktop_view, _desktop_handler) = register_test_client(&mux, "desktop");
+        let (laptop, laptop_view, _laptop_handler) = register_test_client(&mux, "laptop");
         // A CLI client draws no tabs, so the tab its view shows is not shown.
-        let (_cli, cli_view, _handler_cli) = register_test_client(&mux, "background-size-cli");
-        for client in [&client_a, &client_b] {
+        let (_cli, cli_view, _cli_handler) = register_test_client(&mux, "cli");
+        for client in [&desktop, &laptop] {
             mux.set_client_shows_tabs(client, true);
         }
-        for view in [&view_a, &view_b] {
-            mux.set_active_tab_for_client_view(view.as_ref(), layout.window_id, layout.left_tab_id)
-                .unwrap();
-        }
-        mux.set_active_tab_for_client_view(
-            cli_view.as_ref(),
-            layout.window_id,
-            layout.right_tab_id,
-        )
-        .unwrap();
+        let show = |view: &Arc<ClientViewId>, tab_id| {
+            mux.set_active_tab_for_client_view(view.as_ref(), layout.window_id, tab_id)
+                .unwrap()
+        };
+        show(&desktop_view, layout.left_tab_id);
+        show(&laptop_view, layout.right_tab_id);
+        show(&cli_view, layout.split_tab_id);
         let resized = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&resized);
         mux.subscribe(move |notification| {
-            if let MuxNotification::TabResized { tab_id, origin } = notification {
-                seen.lock().unwrap().push((tab_id, origin));
+            if let MuxNotification::TabResized {
+                tab_id,
+                origin,
+                size,
+            } = notification
+            {
+                seen.lock().unwrap().push((tab_id, origin, size));
             }
             true
         });
@@ -4085,9 +4085,16 @@ mod test {
                 .get_dimensions()
                 .cols
         };
-        let size_tabs = |cols| {
-            let _identity = mux.with_identity(Some(client_a.clone()));
-            mux.size_tabs_for_client(size(cols, 40), &all_tabs)
+        let split_cols =
+            || pane_cols(layout.split_left_pane_id) + 1 + pane_cols(layout.split_right_pane_id);
+        let window_size = |client: &Arc<ClientId>, cols| {
+            let _identity = mux.with_identity(Some(client.clone()));
+            mux.set_client_window_size(layout.window_id, size(cols, 40))
+        };
+        let input = |client: &Arc<ClientId>| {
+            // Input times must differ to order the clients.
+            std::thread::sleep(Duration::from_millis(5));
+            mux.client_had_input(client);
         };
         let drain = || {
             for _ in 0..20 {
@@ -4095,60 +4102,68 @@ mod test {
             }
         };
 
-        // Client A's window is resized: the tab it shows is sized at once,
-        // the others wait for the main thread to be free, keeping only the
-        // newest size, and then take it.
-        size_tabs(90).unwrap();
-        size_tabs(100).unwrap();
+        // Each tab a client shows takes that client's size at once; the
+        // hidden tab takes the size of the client in use, in the background.
+        input(&desktop);
+        window_size(&desktop, 100).unwrap();
+        input(&laptop);
+        window_size(&laptop, 80).unwrap();
         assert_eq!(pane_cols(layout.left_pane_id), 100);
-        assert_eq!(pane_cols(layout.right_pane_id), 120);
+        assert_eq!(pane_cols(layout.right_pane_id), 80);
+        assert_eq!(split_cols(), 120);
         drain();
-        assert_eq!(pane_cols(layout.right_pane_id), 100);
-        // The server lays out a split tab's panes from its own tree.
-        assert_eq!(
-            pane_cols(layout.split_left_pane_id) + 1 + pane_cols(layout.split_right_pane_id),
-            100
-        );
+        assert_eq!(split_cols(), 80);
+        // Every client is told the new size, the one it fits included.
         assert!(resized
             .lock()
             .unwrap()
             .iter()
-            .all(|(_, origin)| origin.as_ref() == Some(&client_a)));
+            .all(|(_, origin, size)| origin.is_none() && size.is_some()));
 
-        // A tab a client shows before its turn is sized at once.
-        size_tabs(110).unwrap();
-        mux.set_active_tab_for_client_view(view_b.as_ref(), layout.window_id, layout.right_tab_id)
-            .unwrap();
-        assert_eq!(pane_cols(layout.right_pane_id), 110);
+        // Both show one tab: it takes the size of the client in use, and
+        // the other takes it back when the user turns to it.
+        show(&laptop_view, layout.left_tab_id);
+        assert_eq!(pane_cols(layout.left_pane_id), 80);
+        input(&desktop);
         drain();
-        assert_eq!(
-            pane_cols(layout.split_left_pane_id) + 1 + pane_cols(layout.split_right_pane_id),
-            110
-        );
+        assert_eq!(pane_cols(layout.left_pane_id), 100);
+        // The tab no client shows now follows the client in use.
+        assert_eq!(split_cols(), 100);
+        assert_eq!(pane_cols(layout.right_pane_id), 100);
 
-        // An unknown tab refuses the whole request and changes nothing.
-        let _identity = mux.with_identity(Some(client_a.clone()));
-        assert!(mux
-            .size_tabs_for_client(size(80, 40), &[layout.left_tab_id, 9999])
-            .is_err());
+        // Once the desktop leaves, the laptop's tabs take its size.
+        mux.unregister_client(&desktop);
         drain();
-        assert_eq!(pane_cols(layout.left_pane_id), 110);
+        assert_eq!(pane_cols(layout.left_pane_id), 80);
+        assert_eq!(split_cols(), 80);
 
-        // A divider drag's pane sizes apply at once, even to a hidden tab,
-        // and replace a queued size.
-        mux.size_tabs_for_client(size(70, 40), &[layout.split_tab_id])
-            .unwrap();
+        // A size a terminal cannot take, or for an unknown window, is
+        // refused and changes nothing.
+        assert!(window_size(&laptop, 0).is_err());
+        {
+            let _identity = mux.with_identity(Some(laptop.clone()));
+            assert!(mux.set_client_window_size(9999, size(70, 40)).is_err());
+        }
+        drain();
+        assert_eq!(pane_cols(layout.left_pane_id), 80);
+
+        // A divider drag sets pane sizes at once, and tells clients to read
+        // the layout back.
+        resized.lock().unwrap().clear();
         mux.resize_tab_for_client(
             layout.split_tab_id,
             vec![
                 (layout.split_left_pane_id, size(30, 40)),
-                (layout.split_right_pane_id, size(79, 40)),
+                (layout.split_right_pane_id, size(49, 40)),
             ],
         )
         .unwrap();
-        drain();
         assert_eq!(pane_cols(layout.split_left_pane_id), 30);
-        assert_eq!(pane_cols(layout.split_right_pane_id), 79);
+        assert!(resized
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(tab_id, _, size)| *tab_id == layout.split_tab_id && size.is_none()));
     }
 
     struct TestLayout {

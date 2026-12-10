@@ -531,7 +531,7 @@ macro_rules! pdu {
 /// The overall version of the codec.
 /// This must be bumped when backwards incompatible changes
 /// are made to the types and protocol.
-pub const CODEC_VERSION: usize = 76;
+pub const CODEC_VERSION: usize = 77;
 
 /// Maximum size of a single PDU in bytes (64 MiB).
 /// Rejects PDUs with a length field larger than this before allocating,
@@ -647,7 +647,7 @@ pdu! {
     PrepareAgentInputBox: 110,
     PrepareAgentInputBoxResponse: 111,
     SubmitTypedInputResponse: 112,
-    SizeTabs: 113,
+    SetWindowSize: 113,
 }
 
 impl Pdu {
@@ -661,7 +661,7 @@ impl Pdu {
             | Self::SendMouseEvent(_)
             | Self::SendPaste(_)
             | Self::Resize(_)
-            | Self::SizeTabs(_)
+            | Self::SetWindowSize(_)
             | Self::SetClipboard(_)
             | Self::SetPaneZoomed(_)
             | Self::SetTabOrder(_)
@@ -1268,6 +1268,11 @@ pub struct AgentMetadataChanged {
 #[derive(Deserialize, Serialize, PartialEq, Debug)]
 pub struct TabResized {
     pub tab_id: TabId,
+    /// The tab's new outer size, when the server laid its panes out from
+    /// their splits for it, as a client laying out its copy would; None when
+    /// the panes were sized one by one, as by a divider drag, so the client
+    /// must read the layout back.
+    pub size: Option<TerminalSize>,
 }
 
 #[derive(Serialize, PartialEq, Debug)]
@@ -1414,14 +1419,15 @@ pub struct Resize {
     pub size: TerminalSize,
 }
 
-/// Sizes each tab to the outer size of the window that shows it, as after a
-/// window resize or a font size change. The server lays out each tab's
-/// panes from its own split tree. Tabs no client shows are sized in the
-/// background, ahead of anything else when a client shows one.
+/// The outer size of the client's window that shows the server's window
+/// `window_id`, as on attach, after a window resize or a font size change,
+/// and when the window gains focus. The server sizes each tab of the window
+/// to the window of the client showing it, or, when several show it, of the
+/// one that most recently had input; it counts as input.
 #[derive(Deserialize, Serialize, PartialEq, Debug)]
-pub struct SizeTabs {
+pub struct SetWindowSize {
+    pub window_id: WindowId,
     pub size: TerminalSize,
-    pub tab_ids: Vec<TabId>,
 }
 
 /// Atomic batch resize: all pane sizes for a tab in one PDU.
@@ -2713,7 +2719,7 @@ mod test {
     }
 
     #[test]
-    fn set_client_id_and_size_tabs_round_trip() {
+    fn set_client_id_and_sizing_round_trip() {
         let size = TerminalSize {
             rows: 66,
             cols: 235,
@@ -2729,13 +2735,14 @@ mod test {
                 client_version_string: Some("wakterm 20261202".to_string()),
                 shows_tabs: true,
             }),
-            Pdu::SizeTabs(SizeTabs {
-                size,
-                tab_ids: vec![],
+            Pdu::SetWindowSize(SetWindowSize { window_id: 3, size }),
+            Pdu::TabResized(TabResized {
+                tab_id: 5,
+                size: None,
             }),
-            Pdu::SizeTabs(SizeTabs {
-                size,
-                tab_ids: vec![3, 5],
+            Pdu::TabResized(TabResized {
+                tab_id: 5,
+                size: Some(size),
             }),
         ] {
             let mut encoded = Vec::new();

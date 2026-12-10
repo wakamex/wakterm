@@ -144,6 +144,9 @@ pub enum MuxNotification {
     TabResized {
         tab_id: TabId,
         origin: Option<Arc<ClientId>>,
+        /// The tab's new outer size when its panes were laid out from their
+        /// splits for it; None when the layout itself changed.
+        size: Option<TerminalSize>,
     },
     TabOrderChanged {
         window_id: WindowId,
@@ -268,6 +271,9 @@ pub struct Mux {
     /// Tabs to size to their window in the background, with the newest
     /// size asked for each.
     tab_sizes_to_apply: Mutex<TabSizeQueue>,
+    /// The outer size of each client's window, by the server's window it
+    /// shows.
+    client_window_sizes: RwLock<HashMap<ClientId, HashMap<WindowId, TerminalSize>>>,
     /// Panes whose agy was running a turn when a sender prepared its input
     /// box, until the sender submits.
     agy_working_when_prepared: Mutex<HashSet<PaneId>>,
@@ -1854,6 +1860,7 @@ impl Mux {
             clients: RwLock::new(HashMap::new()),
             client_views: RwLock::new(HashMap::new()),
             tab_sizes_to_apply: Mutex::new(TabSizeQueue::default()),
+            client_window_sizes: RwLock::new(HashMap::new()),
             agy_working_when_prepared: Mutex::new(HashSet::new()),
             identity: RwLock::new(None),
             num_panes_by_workspace: RwLock::new(HashMap::new()),
@@ -2198,8 +2205,26 @@ impl Mux {
     }
 
     pub fn client_had_input(&self, client_id: &ClientId) {
-        if let Some(info) = self.clients.write().get_mut(client_id) {
-            info.update_last_input();
+        let became_newest = {
+            let mut clients = self.clients.write();
+            let newest = clients
+                .values()
+                .filter(|client| client.shows_tabs)
+                .max_by_key(|client| client.last_input)
+                .map(|client| client.client_id.clone());
+            clients.get_mut(client_id).is_some_and(|info| {
+                info.update_last_input();
+                info.shows_tabs && newest.as_deref() != Some(client_id)
+            })
+        };
+        // The client in use wins the tabs it shares with another client.
+        if became_newest && self.client_window_sizes.read().contains_key(client_id) {
+            promise::spawn::spawn_into_main_thread(async {
+                if let Some(mux) = Mux::try_get() {
+                    mux.resolve_tab_sizes();
+                }
+            })
+            .detach();
         }
         if let Some(agent) = &self.agent {
             agent.update_target();
@@ -6705,7 +6730,7 @@ impl Mux {
         window_state.set_active_tab(tab_id);
         Self::seed_view_state_for_tab(window_state, &tab);
         drop(client_views);
-        self.apply_shown_tab_resizes();
+        self.resolve_tab_sizes();
 
         if notify {
             self.notify(MuxNotification::WindowInvalidated(window_id));
@@ -6775,7 +6800,7 @@ impl Mux {
         window_state.set_active_pane(tab_id, pane_id);
         Self::seed_view_state_for_tab(window_state, &tab);
         drop(client_views);
-        self.apply_shown_tab_resizes();
+        self.resolve_tab_sizes();
 
         if notify {
             self.notify(MuxNotification::WindowInvalidated(window_id));
@@ -6837,7 +6862,7 @@ impl Mux {
         info.active_workspace.replace(workspace);
         info.focused_pane_id = focused_pane_id;
         self.clients.write().insert(client_key, info);
-        self.apply_shown_tab_resizes();
+        self.resolve_tab_sizes();
     }
 
     pub fn iter_clients(&self) -> Vec<ClientInfo> {
@@ -6957,6 +6982,10 @@ impl Mux {
 
     pub fn unregister_client(&self, client_id: &ClientId) {
         self.clients.write().remove(client_id);
+        // A client still showing a tab it fitted to another takes it back.
+        if self.client_window_sizes.write().remove(client_id).is_some() {
+            self.resolve_tab_sizes();
+        }
     }
 
     pub fn subscribe<F>(&self, subscriber: F)
@@ -7020,11 +7049,24 @@ impl Mux {
         subscribers.retain(|_, notify| notify(notification.clone()));
     }
 
+    /// Tells clients a tab's layout changed, as by a split, a zoom or a
+    /// divider drag, which they read back from the server.
     #[track_caller]
     pub fn notify_tab_resized(&self, tab_id: TabId) {
         self.notify(MuxNotification::TabResized {
             tab_id,
             origin: self.active_identity(),
+            size: None,
+        });
+    }
+
+    /// Tells clients a tab was laid out from its splits for a new outer
+    /// size, which they can apply to their copy the same way.
+    pub fn notify_tab_sized(&self, tab_id: TabId, size: TerminalSize) {
+        self.notify(MuxNotification::TabResized {
+            tab_id,
+            origin: self.active_identity(),
+            size: Some(size),
         });
     }
 
@@ -7614,7 +7656,7 @@ impl Mux {
             }
         }
         self.tab_sizes_to_apply.lock().sizes.remove(&removed_tab_id);
-        self.apply_shown_tab_resizes();
+        self.resolve_tab_sizes();
     }
 
     /// Resizes a tab's panes to the sizes a client asked for, each pane of
@@ -7634,15 +7676,13 @@ impl Mux {
         self.apply_tab_resize(&tab, &pane_sizes, self.active_identity())
     }
 
-    /// Sizes tabs to the outer size of the window a client shows them in,
-    /// laying out each tab's panes from its split tree. A tab a client shows
-    /// is sized at once; the others are sized in the background, one at a
-    /// time between other work, so that rewrapping their scrollback never
-    /// holds up a client. An unknown tab refuses the whole request.
-    pub fn size_tabs_for_client(
+    /// Records the outer size of the current client's window that shows
+    /// the server's window `window_id`, then sizes that window's tabs by
+    /// `resolve_tab_sizes`.
+    pub fn set_client_window_size(
         &self,
+        window_id: WindowId,
         size: TerminalSize,
-        tab_ids: &[TabId],
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             size.rows > 0
@@ -7653,36 +7693,105 @@ impl Mux {
             size.cols,
             size.rows
         );
-        let tabs = tab_ids
-            .iter()
-            .map(|tab_id| {
-                self.get_tab(*tab_id)
-                    .ok_or_else(|| anyhow!("no such tab {}", tab_id))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let origin = self.active_identity();
-        for tab in tabs {
-            if self.tab_is_hidden(tab.tab_id()) {
-                self.tab_sizes_to_apply
-                    .lock()
-                    .sizes
-                    .insert(tab.tab_id(), (size, origin.clone()));
-            } else {
-                self.tab_sizes_to_apply.lock().sizes.remove(&tab.tab_id());
-                self.apply_tab_size(&tab, size, origin.clone());
-            }
-        }
-        self.drain_tab_sizes();
+        anyhow::ensure!(
+            self.get_window(window_id).is_some(),
+            "no such window {window_id}"
+        );
+        let client = self
+            .active_identity()
+            .context("a window size needs an identified client")?;
+        self.client_window_sizes
+            .write()
+            .entry((*client).clone())
+            .or_default()
+            .insert(window_id, size);
+        self.resolve_tab_sizes();
         Ok(())
     }
 
-    /// Sizes a tab to `size` as the client that asked for it, which already
-    /// laid out its own copy, so that the notification skips that client.
-    fn apply_tab_size(&self, tab: &Tab, size: TerminalSize, origin: Option<Arc<ClientId>>) {
+    /// Sizes every tab to the window of the client it should fit, among
+    /// the clients that draw tabs and reported a size for its window: the
+    /// one that shows it, or, when several do, the one that most recently
+    /// had input. A tab no such client shows takes the size of the one that
+    /// most recently had input; it is sized in the background, one tab per
+    /// pass of the main thread with other work between them, so rewrapping
+    /// its scrollback never holds up a client, and at once if a client shows
+    /// it first. Runs again whenever a size, the most recent client, a shown
+    /// tab or the set of clients changes.
+    fn resolve_tab_sizes(&self) {
+        let sizes = self.client_window_sizes.read().clone();
+        if sizes.is_empty() {
+            return;
+        }
+        let mut clients = self
+            .clients
+            .read()
+            .values()
+            .filter(|client| client.shows_tabs && sizes.contains_key(&client.client_id))
+            .map(|client| {
+                (
+                    client.client_id.clone(),
+                    client.view_id.clone(),
+                    client.last_input,
+                )
+            })
+            .collect::<Vec<_>>();
+        // Most recent input first.
+        clients.sort_by(|a, b| b.2.cmp(&a.2));
+        let windows = self
+            .windows
+            .read()
+            .iter()
+            .map(|(window_id, window)| (*window_id, window.iter().cloned().collect::<Vec<_>>()))
+            .collect::<Vec<_>>();
+        let mut shown_now = Vec::new();
+        {
+            let views = self.client_views.read();
+            let mut queue = self.tab_sizes_to_apply.lock();
+            for (window_id, tabs) in windows {
+                let candidates = clients
+                    .iter()
+                    .filter_map(|(client, view, _)| {
+                        let size = *sizes.get(client.as_ref())?.get(&window_id)?;
+                        let shown = views
+                            .get(view.as_ref())
+                            .and_then(|view| view.windows.get(&window_id))
+                            .and_then(|window| window.active_tab_id);
+                        Some((size, shown))
+                    })
+                    .collect::<Vec<_>>();
+                let Some((newest, _)) = candidates.first() else {
+                    continue;
+                };
+                for tab in tabs {
+                    let viewer = candidates
+                        .iter()
+                        .find(|(_, shown)| *shown == Some(tab.tab_id()));
+                    let size = viewer.map_or(*newest, |(size, _)| *size);
+                    if tab.get_size() == size {
+                        queue.sizes.remove(&tab.tab_id());
+                    } else if viewer.is_some() {
+                        queue.sizes.remove(&tab.tab_id());
+                        shown_now.push((tab, size));
+                    } else {
+                        queue.sizes.insert(tab.tab_id(), size);
+                    }
+                }
+            }
+        }
+        for (tab, size) in shown_now {
+            self.apply_tab_size(&tab, size);
+        }
+        self.drain_tab_sizes();
+    }
+
+    /// Lays a tab out for `size` from its splits. Every client is told the
+    /// size, including the one it fits, which applies it to its copy.
+    fn apply_tab_size(&self, tab: &Tab, size: TerminalSize) {
         if tab.get_size() == size {
             return;
         }
-        let _identity = self.with_identity(origin);
+        let _identity = self.with_identity(None);
         tab.resize(size);
     }
 
@@ -7720,11 +7829,11 @@ impl Mux {
                     }
                     next
                 };
-                let Some((tab_id, (size, origin))) = next else {
+                let Some((tab_id, size)) = next else {
                     return;
                 };
                 if let Some(tab) = mux.get_tab(tab_id) {
-                    mux.apply_tab_size(&tab, size, origin);
+                    mux.apply_tab_size(&tab, size);
                 }
                 drop(mux);
                 smol::future::yield_now().await;
@@ -7733,56 +7842,12 @@ impl Mux {
         .detach();
     }
 
-    /// Whether clients that draw tabs show the tab's window with another tab
-    /// in front, and none of them shows this tab. Clients that draw no tabs,
-    /// such as the CLI, show nothing.
-    fn tab_is_hidden(&self, tab_id: TabId) -> bool {
-        let Some(window_id) = self.window_containing_tab(tab_id) else {
-            return false;
-        };
-        let views = self
-            .clients
-            .read()
-            .values()
-            .filter(|client| client.shows_tabs)
-            .map(|client| client.view_id.clone())
-            .collect::<Vec<_>>();
-        let client_views = self.client_views.read();
-        let shown = views
-            .iter()
-            .filter_map(|view_id| client_views.get(view_id.as_ref())?.windows.get(&window_id))
-            .filter_map(|window| window.active_tab_id)
-            .collect::<Vec<_>>();
-        !shown.is_empty() && !shown.contains(&tab_id)
-    }
-
-    /// Sizes at once the queued tabs a client now shows, ahead of the rest.
-    fn apply_shown_tab_resizes(&self) {
-        let shown = {
-            let mut queue = self.tab_sizes_to_apply.lock();
-            if queue.sizes.is_empty() {
-                return;
-            }
-            let tab_ids = queue.sizes.keys().copied().collect::<Vec<_>>();
-            tab_ids
-                .into_iter()
-                .filter(|tab_id| !self.tab_is_hidden(*tab_id))
-                .filter_map(|tab_id| Some((tab_id, queue.sizes.remove(&tab_id)?)))
-                .collect::<Vec<_>>()
-        };
-        for (tab_id, (size, origin)) in shown {
-            if let Some(tab) = self.get_tab(tab_id) {
-                self.apply_tab_size(&tab, size, origin);
-            }
-        }
-    }
-
     /// Records whether a connected client draws the tabs it mirrors.
     pub fn set_client_shows_tabs(&self, client_id: &ClientId, shows_tabs: bool) {
         if let Some(info) = self.clients.write().get_mut(client_id) {
             info.shows_tabs = shows_tabs;
         }
-        self.apply_shown_tab_resizes();
+        self.resolve_tab_sizes();
     }
 
     fn apply_tab_resize(
@@ -7823,6 +7888,7 @@ impl Mux {
                     self.notify(MuxNotification::TabResized {
                         tab_id: tab.tab_id(),
                         origin,
+                        size: None,
                     });
                 }
                 return Ok(());
@@ -7850,6 +7916,7 @@ impl Mux {
             self.notify(MuxNotification::TabResized {
                 tab_id: tab.tab_id(),
                 origin,
+                size: None,
             });
         }
         Ok(())
@@ -8354,11 +8421,10 @@ impl wakterm_term::DownloadHandler for MuxDownloader {
     }
 }
 
-/// The tabs to size in the background: the newest size asked for each, with
-/// the client that asked, which already has it.
+/// The tabs to size in the background, with the newest size for each.
 #[derive(Default)]
 struct TabSizeQueue {
-    sizes: BTreeMap<TabId, (TerminalSize, Option<Arc<ClientId>>)>,
+    sizes: BTreeMap<TabId, TerminalSize>,
     /// Whether a drain is running.
     draining: bool,
     /// When the running drain started, and how many tabs it has sized.
@@ -17903,6 +17969,7 @@ mod test {
             &MuxNotification::TabResized {
                 tab_id: 1,
                 origin: None,
+                size: None,
             }
         ));
         assert!(notification_changes_saved_session(

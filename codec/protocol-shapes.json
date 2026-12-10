@@ -1,5 +1,5 @@
 {
-  "codec_version": 76,
+  "codec_version": 77,
   "shapes": {
     "AcknowledgeAgentAttention": {
       "STRUCT": [
@@ -3342,6 +3342,18 @@
         }
       ]
     },
+    "SetWindowSize": {
+      "STRUCT": [
+        {
+          "window_id": "U64"
+        },
+        {
+          "size": {
+            "TYPENAME": "TerminalSize"
+          }
+        }
+      ]
+    },
     "SetWindowWorkspace": {
       "STRUCT": [
         {
@@ -3349,20 +3361,6 @@
         },
         {
           "workspace": "STR"
-        }
-      ]
-    },
-    "SizeTabs": {
-      "STRUCT": [
-        {
-          "size": {
-            "TYPENAME": "TerminalSize"
-          }
-        },
-        {
-          "tab_ids": {
-            "SEQ": "U64"
-          }
         }
       ]
     },
@@ -3633,6 +3631,13 @@
       "STRUCT": [
         {
           "tab_id": "U64"
+        },
+        {
+          "size": {
+            "OPTION": {
+              "TYPENAME": "TerminalSize"
+            }
+          }
         }
       ]
     },

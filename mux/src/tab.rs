@@ -1604,7 +1604,8 @@ impl TabInner {
         }
 
         if send_resize {
-            Mux::try_get().map(|mux| mux.notify_tab_resized(self.id));
+            let size = self.size;
+            Mux::try_get().map(|mux| mux.notify_tab_sized(self.id, size));
         }
     }
 

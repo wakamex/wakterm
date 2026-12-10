@@ -501,11 +501,10 @@ fn process_unilateral(
 
             return Ok(());
         }
-        Pdu::TabResized(_) => {
-            // Resync to pick up size changes from other clients.
-            // The server suppresses self-echo TabResized notifications,
-            // so this only fires for resizes from OTHER sessions.
-            log::trace!("resync due to {:?}", decoded.pdu);
+        Pdu::TabResized(TabResized { tab_id, size }) => {
+            // A tab laid out for a new outer size is laid out the same way
+            // here; any other change of its layout is read back.
+            let (remote_tab_id, size) = (*tab_id, *size);
             promise::spawn::spawn_into_main_thread(async move {
                 let mux = Mux::try_get().ok_or_else(|| anyhow!("no more mux"))?;
                 let client_domain = mux
@@ -518,7 +517,14 @@ fn process_unilateral(
                             anyhow!("domain {} is not a ClientDomain instance", local_domain_id)
                         })?;
 
-                client_domain.resync_coalesced("TabResized").await
+                if let Some(size) = size {
+                    if client_domain.apply_remote_tab_size(remote_tab_id, size) {
+                        return Ok(());
+                    }
+                }
+                client_domain
+                    .resync_coalesced("a tab's layout changed")
+                    .await
             })
             .detach();
 
@@ -1861,7 +1867,7 @@ impl Client {
     rpc!(mouse_event, SendMouseEvent, UnitResponse);
     rpc!(resize, Resize, UnitResponse);
     rpc!(resize_tab, ResizeTab, UnitResponse);
-    rpc!(size_tabs, SizeTabs, UnitResponse);
+    rpc!(set_window_size, SetWindowSize, UnitResponse);
     rpc!(set_tab_order, SetTabOrder, UnitResponse);
     rpc!(set_parked_tabs, SetParkedTabs, UnitResponse);
     rpc!(rotate_panes, RotatePanes, UnitResponse);
