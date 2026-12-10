@@ -1271,16 +1271,10 @@ impl TermWindow {
                 Ok(true)
             }
             WindowEvent::FocusChanged(focused) => {
-                if focused {
-                    self.reclaim_tab_size();
-                }
                 self.focus_changed(focused, window);
                 Ok(true)
             }
             WindowEvent::MouseEvent(event) => {
-                if matches!(event.kind, ::window::MouseEventKind::Press(_)) {
-                    self.reclaim_tab_size();
-                }
                 self.mouse_event_impl(event, window);
                 Ok(true)
             }
@@ -1316,7 +1310,6 @@ impl TermWindow {
                 Ok(true)
             }
             WindowEvent::RawKeyEvent(event) => {
-                self.reclaim_tab_size();
                 self.raw_key_event_impl(event, window);
                 Ok(true)
             }
@@ -4014,30 +4007,6 @@ impl TermWindow {
         }
     }
 
-    /// Sizes the window's tabs to this window when the shown tab has another
-    /// size, as after another client showing it resized it, such as the same
-    /// workspace opened on a laptop. Called when the user turns to this
-    /// window, by focus, a key or a click, so that the client in use wins,
-    /// while two clients showing a tab do not resize it back and forth by
-    /// themselves.
-    fn reclaim_tab_size(&mut self) {
-        let Some(tab) = self.get_active_mux_tab() else {
-            return;
-        };
-        let (size, window) = (tab.get_size(), self.terminal_size);
-        if tab_differs_from_window(size, window) {
-            log::info!(
-                "tab {} is {}x{}, sized elsewhere; resizing this {}x{} window's tabs to it",
-                tab.tab_id(),
-                size.cols,
-                size.rows,
-                window.cols,
-                window.rows
-            );
-            self.resize_shown_tab();
-        }
-    }
-
     /// Sizes the window's tabs to the window. A tab mirrored from a mux
     /// server has its copy laid out here and is sized by its server, which
     /// sizes the tabs no client shows in the background; one request per
@@ -4651,11 +4620,6 @@ fn shown_tab_needs_fitting(
     {
         return false;
     }
-    tab_differs_from_window(tab, window)
-}
-
-/// Whether a tab's size differs from a window that has been sized.
-fn tab_differs_from_window(tab: TerminalSize, window: TerminalSize) -> bool {
     let cells = |size: TerminalSize| (size.rows, size.cols, size.pixel_width, size.pixel_height);
     window.rows > 0 && window.cols > 0 && cells(tab) != cells(window)
 }
@@ -4702,10 +4666,6 @@ mod shown_tab_test {
             window
         ));
         assert!(!shown_tab_needs_fitting(&mut last_shown, 3, window, window));
-        // Turning back to a window whose tab another client resized refits
-        // it, whatever was shown before.
-        assert!(tab_differs_from_window(size(180, 50), window));
-        assert!(!tab_differs_from_window(window, window));
         // A window not sized yet resizes nothing.
         assert!(!shown_tab_needs_fitting(
             &mut last_shown,
