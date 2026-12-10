@@ -2428,6 +2428,28 @@ pub fn records_input_events(harness: &AgentHarness) -> bool {
     )
 }
 
+/// The folders a Claude launch command adds with `--add-dir`, a relative
+/// one resolved against `cwd`. Claude asks before using an added folder that
+/// has no saved trust, so a restored agent would stop at that question.
+pub fn claude_added_dirs(launch_cmd: &str, cwd: &str) -> Vec<String> {
+    let Ok(argv) = shell_words::split(launch_cmd) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    let mut args = argv.iter();
+    while let Some(arg) = args.next() {
+        let dir = match arg.strip_prefix("--add-dir=") {
+            Some(dir) => Some(dir.to_string()),
+            None if arg == "--add-dir" => args.next().cloned(),
+            None => None,
+        };
+        if let Some(dir) = dir {
+            dirs.push(Path::new(cwd).join(dir).to_string_lossy().into_owned());
+        }
+    }
+    dirs
+}
+
 /// Records in Claude's config that the folders of Claude agents are trusted,
 /// so that Claude resumes there without its folder trust prompt. Claude
 /// keys trust by the folder's git root, or the folder outside a repository,
@@ -5363,6 +5385,19 @@ mod test {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn the_folders_a_claude_launch_adds_are_read_from_its_command() {
+        assert_eq!(
+            claude_added_dirs(
+                "claude --dangerously-skip-permissions --add-dir /home/mihai --add-dir=/code \\
+                 --add-dir .git --model opus",
+                "/code/wakterm"
+            ),
+            ["/home/mihai", "/code", "/code/wakterm/.git"]
+        );
+        assert!(claude_added_dirs("claude --resume abc", "/code").is_empty());
     }
 
     #[test]

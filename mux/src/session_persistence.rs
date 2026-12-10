@@ -762,7 +762,15 @@ pub async fn restore_session(domain: &Arc<dyn crate::domain::Domain>) -> anyhow:
         .iter()
         .filter_map(|pane_id| restore_intents.get(pane_id))
         .filter(|intent| intent.harness() == AgentHarness::Claude)
-        .map(|intent| intent.metadata.declared_cwd.clone())
+        // Its own folder and the folders its launch adds, which Claude would
+        // otherwise ask about as it resumes.
+        .flat_map(|intent| {
+            let cwd = &intent.metadata.declared_cwd;
+            std::iter::once(cwd.clone()).chain(crate::agent::claude_added_dirs(
+                &intent.metadata.launch_cmd,
+                cwd,
+            ))
+        })
         .collect::<Vec<_>>();
     let restore_started = Instant::now();
     crate::spawn_cost::take();
