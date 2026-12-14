@@ -1433,6 +1433,32 @@ fn a_program_status_query_is_answered_and_reports_are_kept() {
     assert!(term.program_status().is_none());
 }
 
+#[test]
+fn a_resume_report_is_kept_as_written() {
+    let mut term = Terminal::new(
+        TerminalSize {
+            rows: 5,
+            cols: 20,
+            pixel_width: 160,
+            pixel_height: 80,
+            dpi: 0,
+        },
+        Arc::new(TestTermConfig { scrollback: 0 }),
+        "wakterm",
+        "O_o",
+        Box::new(Vec::new()),
+    );
+    assert!(term.resume_report().is_none());
+    // As Codex writes it, ended by ST.
+    term.advance_bytes(b"\x1b]7577;pid=7:time=1:clear=1:thread=a-b:mac=00ff\x1b\\");
+    assert_eq!(
+        term.resume_report(),
+        Some("pid=7:time=1:clear=1:thread=a-b:mac=00ff")
+    );
+    term.advance_bytes(b"\x1b]7577;pid=7:time=2:clear=1:mac=11\x1b\\");
+    assert_eq!(term.resume_report(), Some("pid=7:time=2:clear=1:mac=11"));
+}
+
 /// The OSC 7501 reports agy 1.5.20 wrote to a Wakterm pane after the
 /// terminal answered its query, captured from the live process on
 /// 2026-11-29: a turn starting on "Smart Contract Bug Audit", then idle.

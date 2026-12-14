@@ -654,6 +654,10 @@ impl Pane for LocalPane {
         self.terminal.lock().program_status().cloned()
     }
 
+    fn resume_report(&self) -> Option<String> {
+        self.terminal.lock().resume_report().map(str::to_string)
+    }
+
     fn is_mouse_grabbed(&self) -> bool {
         if self.tmux_domain.lock().is_some() {
             false

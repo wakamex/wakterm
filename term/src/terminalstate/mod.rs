@@ -384,6 +384,9 @@ pub struct TerminalState {
 
     /// The latest state the program reported with OSC 7501.
     program_status: Option<crate::program_status::ProgramStatus>,
+    /// The latest OSC 7577 report, the session a program says it shows,
+    /// as written: its signature is checked by whoever holds the token.
+    resume_report: Option<String>,
 
     /// True if lines should be marked as bidi-enabled, and thus
     /// have the renderer apply the bidi algorithm.
@@ -582,6 +585,7 @@ impl TerminalState {
             lost_focus_alerted_seqno: seqno,
             focused: true,
             program_status: None,
+            resume_report: None,
             bidi_enabled: None,
             bidi_hint: None,
             progress: Progress::default(),
@@ -756,6 +760,11 @@ impl TerminalState {
     /// 7501, until it clears its report.
     pub fn program_status(&self) -> Option<&crate::program_status::ProgramStatus> {
         self.program_status.as_ref()
+    }
+
+    /// The latest OSC 7577 report a program wrote, after `7577;`, unverified.
+    pub fn resume_report(&self) -> Option<&str> {
+        self.resume_report.as_deref()
     }
 
     pub fn is_mouse_grabbed(&self) -> bool {

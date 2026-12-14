@@ -2428,6 +2428,14 @@ pub fn records_input_events(harness: &AgentHarness) -> bool {
     )
 }
 
+/// Whether a folder is a git repository's root, as git reads it: its `.git`
+/// is a worktree's pointer file, or a folder with a `HEAD`. A stray empty
+/// `.git` folder makes no repository.
+fn is_git_root(dir: &Path) -> bool {
+    let git = dir.join(".git");
+    git.is_file() || git.join("HEAD").is_file()
+}
+
 /// The folders a Claude launch command adds with `--add-dir`, a relative
 /// one resolved against `cwd`. Claude asks before using an added folder that
 /// has no saved trust, so a restored agent would stop at that question.
@@ -2481,7 +2489,7 @@ pub fn trust_claude_folders<'a>(
             let folder = PathBuf::from(normalize_declared_cwd(cwd));
             folder
                 .ancestors()
-                .find(|dir| dir.join(".git").exists())
+                .find(|dir| is_git_root(dir))
                 .unwrap_or(&folder)
                 .to_string_lossy()
                 .into_owned()
@@ -3337,8 +3345,21 @@ fn observe_codex(
         expected_session_id,
     )? {
         Some(path) => Some((path, true)),
-        None => remote_codex_tui_session(process_id, process_start_time, expected_session_id)?
-            .map(|path| (path, false)),
+        None => {
+            match remote_codex_tui_session(process_id, process_start_time, expected_session_id)? {
+                Some(remote) => remote.map(|path| (path, false)),
+                // A Codex that holds no rollout open, such as a client of its
+                // app-server daemon, is followed by the thread it reports it
+                // shows, or the one Wakterm resumed in it.
+                None if process_id.is_some() => match expected_session_id {
+                    Some(thread_id) => {
+                        codex_rollout_for_thread(process_id, thread_id)?.map(|path| (path, false))
+                    }
+                    None => None,
+                },
+                None => None,
+            }
+        }
     };
     if let Some((process_session, owned_by_process)) = process_session {
         let modified = fs::metadata(&process_session)?.modified()?;
@@ -4046,12 +4067,14 @@ fn codex_session_owned_by_process(
 
 /// A remote Codex TUI's rollout is held open by its app-server, not by the
 /// TUI, so the confirmed process's own `resume <thread>` names its session.
+/// None when the process is no remote TUI; Some with no rollout when it is
+/// one whose thread is not the expected one or has no rollout.
 #[cfg(target_os = "linux")]
 fn remote_codex_tui_session(
     process_id: Option<u32>,
     process_start_time: Option<u64>,
     expected_session_id: Option<&str>,
-) -> anyhow::Result<Option<PathBuf>> {
+) -> anyhow::Result<Option<Option<PathBuf>>> {
     let (Some(process_id), Some(process_start_time)) = (process_id, process_start_time) else {
         return Ok(None);
     };
@@ -4064,12 +4087,21 @@ fn remote_codex_tui_session(
         return Ok(None);
     };
     if expected_session_id.is_some_and(|expected| expected != remote.thread_id) {
-        return Ok(None);
+        return Ok(Some(None));
     }
-    let Some(root) = codex_sessions_root_for(Some(process_id)) else {
+    codex_rollout_for_thread(Some(process_id), &remote.thread_id).map(Some)
+}
+
+/// The rollout of the Codex thread `thread_id`, under the sessions folder of
+/// the Codex process `process_id`.
+fn codex_rollout_for_thread(
+    process_id: Option<u32>,
+    thread_id: &str,
+) -> anyhow::Result<Option<PathBuf>> {
+    let Some(root) = codex_sessions_root_for(process_id) else {
         return Ok(None);
     };
-    let suffix = format!("-{}.jsonl", remote.thread_id);
+    let suffix = format!("-{thread_id}.jsonl");
     let mut candidates = Vec::new();
     collect_codex_rollout_sessions(&root, &mut candidates)?;
     for path in candidates {
@@ -4077,7 +4109,7 @@ fn remote_codex_tui_session(
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.ends_with(&suffix))
-            && codex_session_id(&path)?.as_deref() == Some(remote.thread_id.as_str())
+            && codex_session_id(&path)?.as_deref() == Some(thread_id)
         {
             return Ok(Some(path));
         }
@@ -4090,7 +4122,7 @@ fn remote_codex_tui_session(
     _process_id: Option<u32>,
     _process_start_time: Option<u64>,
     _expected_session_id: Option<&str>,
-) -> anyhow::Result<Option<PathBuf>> {
+) -> anyhow::Result<Option<Option<PathBuf>>> {
     Ok(None)
 }
 
@@ -6931,6 +6963,12 @@ mod test {
         let home = tempfile::tempdir().unwrap();
         let repo = home.path().join("code").join("endchat");
         fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        // An empty `.git` folder, like a stray one in /tmp, makes no repository.
+        let stray = home.path().join("stray");
+        fs::create_dir_all(stray.join(".git")).unwrap();
+        assert!(!is_git_root(&stray));
+        assert!(is_git_root(&repo));
         fs::create_dir_all(repo.join("src")).unwrap();
         let config = home.path().join(".claude.json");
         fs::write(
@@ -9379,6 +9417,64 @@ mod test {
         );
         assert_eq!(observed.progress_summary.as_deref(), Some("live"));
         assert!(mismatched_incarnation.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn observe_codex_follows_the_thread_a_process_holding_no_rollout_reports() {
+        let _env_lock = env_lock();
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("sessions");
+        fs::create_dir_all(root.join("2026/12/13")).unwrap();
+        let thread_id = "01a27244-7044-7823-86ef-6b09929cf664";
+        let other = root.join(
+            "2026/12/13/rollout-2026-12-13T20-50-00-01a27244-0000-7000-8000-000000000001.jsonl",
+        );
+        let reported = root.join(format!(
+            "2026/12/13/rollout-2026-12-13T20-56-57-{thread_id}.jsonl"
+        ));
+        let rollout = |id: &str, text: &str| {
+            format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":\"/tmp/daemon-client\"}}}}\n\
+                 {{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text}\"}}]}}}}\n"
+            )
+        };
+        fs::write(&reported, rollout(thread_id, "reported")).unwrap();
+        // A newer rollout in the same folder, which a folder scan would take.
+        fs::write(
+            &other,
+            rollout("01a27244-0000-7000-8000-000000000001", "other"),
+        )
+        .unwrap();
+        set_env_path("WAKTERM_AGENT_CODEX_DIR", &root);
+        // This process holds neither rollout open, as a daemon's client.
+        let process_id = std::process::id();
+        let process = LocalProcessInfo::with_root_pid(process_id).unwrap();
+        let observe = |expected: Option<&str>| {
+            observe_codex(
+                "/tmp/daemon-client",
+                Some(other.to_string_lossy().as_ref()),
+                None,
+                Some(process_id),
+                Some(process.start_time),
+                expected,
+            )
+            .unwrap()
+        };
+        let followed = observe(Some(thread_id)).unwrap();
+        let unreported = observe(None);
+        let missing = observe(Some("01a27244-ffff-7000-8000-00000000ffff"));
+        remove_env_var("WAKTERM_AGENT_CODEX_DIR");
+
+        assert_eq!(
+            followed.session_path.as_deref(),
+            Some(reported.to_string_lossy().as_ref())
+        );
+        assert_eq!(followed.progress_summary.as_deref(), Some("reported"));
+        // With no report, a confirmed process is never given a session from
+        // its folder.
+        assert!(unreported.is_none());
+        assert!(missing.is_none());
     }
 
     #[cfg(target_os = "linux")]

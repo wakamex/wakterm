@@ -792,6 +792,20 @@ impl<'a> Performer<'a> {
                     None => {}
                 }
             }
+            OperatingSystemCommand::Unspecified(unspec)
+                if unspec
+                    .first()
+                    .is_some_and(|code| code.as_slice() == b"7577") =>
+            {
+                // A program's signed report of the session it shows, which
+                // Codex writes when its terminal gives it a token.
+                let report = unspec[1..]
+                    .iter()
+                    .map(|part| String::from_utf8_lossy(part))
+                    .collect::<Vec<_>>()
+                    .join(";");
+                self.resume_report = Some(report);
+            }
             OperatingSystemCommand::Unspecified(unspec) => {
                 if self.config.log_unknown_escape_sequences() {
                     let mut output = String::new();

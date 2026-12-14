@@ -85,6 +85,7 @@ pub mod ssh;
 pub mod ssh_agent;
 pub mod startup_output;
 pub mod tab;
+pub mod terminal_resume;
 pub mod termwiztermtab;
 pub mod tmux;
 pub mod tmux_commands;
@@ -288,6 +289,9 @@ pub struct Mux {
     /// Durable logical pane identity exported as `WAKTERM_PANE_TOKEN`.
     /// Unlike the numeric pane ID, it survives session restore.
     pane_tokens: RwLock<HashMap<PaneId, String>>,
+    /// The OSC 7577 token each pane's process was started with, a secret
+    /// that signs the session a program there reports it shows.
+    resume_tokens: RwLock<HashMap<PaneId, String>>,
     agent: Option<AgentProxy>,
 }
 
@@ -1870,6 +1874,7 @@ impl Mux {
             _agent_artifact_poll,
             codex_app_server: codex_app_server::CodexAppServer::new(instance_id),
             pane_tokens: RwLock::new(HashMap::new()),
+            resume_tokens: RwLock::new(HashMap::new()),
             agent,
         }
     }
@@ -1897,6 +1902,21 @@ impl Mux {
             .or_insert_with(|| restored.unwrap_or_else(uuid::Uuid::new_v4).to_string())
             .clone();
         cmd.env(PANE_TOKEN_ENV, token);
+        // A secret for this process only, unlike the durable pane token,
+        // which hooks and children read.
+        let resume_token = terminal_resume::new_token();
+        cmd.env(terminal_resume::TOKEN_ENV, &resume_token);
+        self.resume_tokens.write().insert(pane_id, resume_token);
+    }
+
+    /// The thread the pane's program `pid` reports it shows with OSC 7577,
+    /// when the report verifies with the pane's token and came from `pid`.
+    pub fn reported_thread(&self, pane_id: PaneId, pid: u32) -> Option<String> {
+        let token = self.resume_tokens.read().get(&pane_id).cloned()?;
+        let payload = self.get_pane(pane_id)?.resume_report()?;
+        terminal_resume::verify(&payload, &token)
+            .filter(|report| report.pid == pid)
+            .and_then(|report| report.thread().map(str::to_string))
     }
 
     pub fn prepare_codex_app_server_launch(
@@ -4044,12 +4064,25 @@ impl Mux {
                     requested_at: Instant::now(),
                     metadata: metadata.clone(),
                     runtime: runtime.clone(),
-                    expected_session: self.pending_agent_restores.read().get(&pane_id).map(
-                        |pending| ExpectedAgentSession {
+                    expected_session: self
+                        .pending_agent_restores
+                        .read()
+                        .get(&pane_id)
+                        .map(|pending| ExpectedAgentSession {
                             harness: pending.harness.clone(),
                             session_id: pending.session_id.clone(),
-                        },
-                    ),
+                        })
+                        // A Codex reports the thread it shows with OSC 7577.
+                        .or_else(|| {
+                            let pid = metadata.adopted_pid?;
+                            (runtime.harness == AgentHarness::Codex)
+                                .then(|| self.reported_thread(pane_id, pid))
+                                .flatten()
+                                .map(|session_id| ExpectedAgentSession {
+                                    harness: AgentHarness::Codex,
+                                    session_id,
+                                })
+                        }),
                     adopted,
                     schedule_trailing_refresh: schedule_trailing_refresh
                         && requires_lossless_observation,
@@ -7325,6 +7358,7 @@ impl Mux {
     fn remove_pane_internal(&self, pane_id: PaneId) {
         log::debug!("removing pane {}", pane_id);
         self.pane_tokens.write().remove(&pane_id);
+        self.resume_tokens.write().remove(&pane_id);
         let mut changed = false;
         let pane_location = self.resolve_pane_id(pane_id);
         self.invalidate_tab_resource_status();

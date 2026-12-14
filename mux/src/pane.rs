@@ -338,6 +338,10 @@ pub trait Pane: Downcast + Send + Sync {
     fn program_status(&self) -> Option<wakterm_term::program_status::ProgramStatus> {
         None
     }
+    /// The latest OSC 7577 report the pane's program wrote, unverified.
+    fn resume_report(&self) -> Option<String> {
+        None
+    }
     fn is_alt_screen_active(&self) -> bool;
 
     fn set_clipboard(&self, _clipboard: &Arc<dyn Clipboard>) {}
