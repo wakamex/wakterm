@@ -1400,6 +1400,9 @@ fn prepare_agent_restore(
             let mut argv = shell_words::split(&intent.metadata.launch_cmd)
                 .context("parsing adopted Codex launch command")?;
             anyhow::ensure!(!argv.is_empty(), "Codex launch command must not be empty");
+            // Without the thread it resumed and the proxy of the server that
+            // launched it; the restore names the thread itself.
+            crate::agent::remove_native_resume_selector(&AgentHarness::Codex, &mut argv);
             argv.remove(0);
             Ok::<_, anyhow::Error>(argv)
         })?;

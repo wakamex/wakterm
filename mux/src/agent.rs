@@ -1276,7 +1276,10 @@ fn normalize_agy_argv(argv: &mut Vec<String>) {
     }
 }
 
-fn remove_native_resume_selector(harness: &AgentHarness, argv: &mut Vec<String>) -> bool {
+pub(crate) fn remove_native_resume_selector(
+    harness: &AgentHarness,
+    argv: &mut Vec<String>,
+) -> bool {
     match harness {
         AgentHarness::Agy => normalize_agy_argv(argv),
         AgentHarness::Claude => normalize_claude_argv(argv),
@@ -1284,6 +1287,7 @@ fn remove_native_resume_selector(harness: &AgentHarness, argv: &mut Vec<String>)
             if let Some(resume) = argv.iter().position(|arg| arg == "resume") {
                 argv.truncate(resume);
             }
+            drop_wakterm_codex_proxy(argv);
         }
         AgentHarness::Zcode => normalize_zcode_argv(argv),
         AgentHarness::Opencode => return normalize_opencode_argv(argv),
@@ -1293,6 +1297,35 @@ fn remove_native_resume_selector(harness: &AgentHarness, argv: &mut Vec<String>)
         AgentHarness::Endchat | AgentHarness::Unknown => return false,
     }
     true
+}
+
+/// Removes `--remote` naming the socket through which a Wakterm server let a
+/// Codex TUI reach its app-server. The socket goes with the server, so a
+/// command that still names it cannot start.
+fn drop_wakterm_codex_proxy(argv: &mut Vec<String>) {
+    let is_proxy = |endpoint: &str| {
+        endpoint.strip_prefix("unix://").is_some_and(|path| {
+            let path = Path::new(path);
+            path.parent() == Some(config::RUNTIME_DIR.as_path())
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("codex-tui-") && name.ends_with(".sock"))
+        })
+    };
+    let mut index = 1;
+    while index < argv.len() {
+        if let Some(endpoint) = argv[index].strip_prefix("--remote=") {
+            if is_proxy(endpoint) {
+                argv.remove(index);
+                continue;
+            }
+        } else if argv[index] == "--remote" && argv.get(index + 1).is_some_and(|e| is_proxy(e)) {
+            argv.drain(index..index + 2);
+            continue;
+        }
+        index += 1;
+    }
 }
 
 pub fn native_restore_launch_command(
@@ -5417,6 +5450,39 @@ mod test {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_codex_restore_drops_the_proxy_socket_of_the_server_that_launched_it() {
+        let proxy = config::RUNTIME_DIR.join("codex-tui-2098241-2.sock");
+        let launch = format!(
+            "codex -a never --remote unix://{} resume 01a265ab-b8cd-7fd0-a757-a9635b29a8b7 --cd /code/switcher",
+            proxy.display()
+        );
+        let command = native_resume_command(
+            &AgentHarness::Codex,
+            &launch,
+            "01a265ab-b8cd-7fd0-a757-a9635b29a8b7",
+        )
+        .unwrap();
+        let argv = command
+            .get_argv()
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(!argv.iter().any(|arg| arg.starts_with("--remote")));
+        assert_eq!(
+            argv[argv.len() - 2..],
+            ["resume", "01a265ab-b8cd-7fd0-a757-a9635b29a8b7"]
+        );
+        // A remote endpoint of the user's own is kept.
+        let mut own = vec![
+            "codex".to_string(),
+            "--remote".to_string(),
+            "unix:///tmp/my.sock".to_string(),
+        ];
+        drop_wakterm_codex_proxy(&mut own);
+        assert_eq!(own.len(), 3);
     }
 
     #[test]
