@@ -531,7 +531,7 @@ macro_rules! pdu {
 /// The overall version of the codec.
 /// This must be bumped when backwards incompatible changes
 /// are made to the types and protocol.
-pub const CODEC_VERSION: usize = 77;
+pub const CODEC_VERSION: usize = 78;
 
 /// Maximum size of a single PDU in bytes (64 MiB).
 /// Rejects PDUs with a length field larger than this before allocating,
@@ -661,7 +661,7 @@ impl Pdu {
             | Self::SendMouseEvent(_)
             | Self::SendPaste(_)
             | Self::Resize(_)
-            | Self::SetWindowSize(_)
+            | Self::SetWindowSize(SetWindowSize { in_use: true, .. })
             | Self::SetClipboard(_)
             | Self::SetPaneZoomed(_)
             | Self::SetTabOrder(_)
@@ -1423,11 +1423,15 @@ pub struct Resize {
 /// `window_id`, as on attach, after a window resize or a font size change,
 /// and when the window gains focus. The server sizes each tab of the window
 /// to the window of the client showing it, or, when several show it, of the
-/// one that most recently had input; it counts as input.
+/// one that most recently had input. With `in_use`, sent when the window
+/// gains focus or the user resizes it, it counts as input; without it, as
+/// when a window first shows the server's tabs or reconnects, it only
+/// records the size.
 #[derive(Deserialize, Serialize, PartialEq, Debug)]
 pub struct SetWindowSize {
     pub window_id: WindowId,
     pub size: TerminalSize,
+    pub in_use: bool,
 }
 
 /// Atomic batch resize: all pane sizes for a tab in one PDU.
@@ -2719,6 +2723,26 @@ mod test {
     }
 
     #[test]
+    fn only_a_window_size_sent_in_use_counts_as_input() {
+        let size = TerminalSize {
+            rows: 40,
+            cols: 120,
+            pixel_width: 960,
+            pixel_height: 720,
+            dpi: 96,
+        };
+        let report = |in_use| {
+            Pdu::SetWindowSize(SetWindowSize {
+                window_id: 3,
+                size,
+                in_use,
+            })
+        };
+        assert!(report(true).is_user_input());
+        assert!(!report(false).is_user_input());
+    }
+
+    #[test]
     fn set_client_id_and_sizing_round_trip() {
         let size = TerminalSize {
             rows: 66,
@@ -2735,7 +2759,16 @@ mod test {
                 client_version_string: Some("wakterm 20261202".to_string()),
                 shows_tabs: true,
             }),
-            Pdu::SetWindowSize(SetWindowSize { window_id: 3, size }),
+            Pdu::SetWindowSize(SetWindowSize {
+                window_id: 3,
+                size,
+                in_use: false,
+            }),
+            Pdu::SetWindowSize(SetWindowSize {
+                window_id: 3,
+                size,
+                in_use: true,
+            }),
             Pdu::TabResized(TabResized {
                 tab_id: 5,
                 size: None,

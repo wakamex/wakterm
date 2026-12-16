@@ -1,5 +1,5 @@
 {
-  "codec_version": 77,
+  "codec_version": 78,
   "shapes": {
     "AcknowledgeAgentAttention": {
       "STRUCT": [
@@ -3351,6 +3351,9 @@
           "size": {
             "TYPENAME": "TerminalSize"
           }
+        },
+        {
+          "in_use": "BOOL"
         }
       ]
     },

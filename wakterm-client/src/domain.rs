@@ -34,6 +34,9 @@ pub struct ClientInner {
     tab_order_outbox: Mutex<TabOrderOutbox>,
     resize_tab_outbox: Mutex<ResizeTabOutbox>,
     window_size_outbox: Mutex<WindowSizeOutbox>,
+    /// The last size each local window reported, to report again to a
+    /// server that has not had it, as after a reconnect.
+    local_window_sizes: Mutex<HashMap<WindowId, TerminalSize>>,
     parked_tabs_outbox: Mutex<ParkedTabsOutbox>,
     active_tab_outbox: Mutex<ActiveTabOutbox>,
     pub focused_remote_pane_id: Mutex<Option<PaneId>>,
@@ -170,26 +173,47 @@ struct TabOrderSendState {
 
 /// The newest size of each remote window not yet sent, one request in
 /// flight per window. While a window is dragged only the latest size
-/// matters.
+/// matters, and a report that the window is in use is kept until sent.
 #[derive(Default)]
 struct WindowSizeOutbox {
-    windows: HashMap<WindowId, (bool, Option<TerminalSize>)>,
+    windows: HashMap<WindowId, WindowSizeSendState>,
+}
+
+#[derive(Default)]
+struct WindowSizeSendState {
+    in_flight: bool,
+    /// The size to send, and whether to say the window is in use.
+    pending: Option<(TerminalSize, bool)>,
+    /// The last size sent or being sent.
+    sent: Option<TerminalSize>,
 }
 
 impl WindowSizeOutbox {
-    /// Records the newest size, returning whether a sender must start.
-    fn queue(&mut self, window_id: WindowId, size: TerminalSize) -> bool {
-        let (in_flight, pending) = self.windows.entry(window_id).or_default();
-        *pending = Some(size);
-        !std::mem::replace(in_flight, true)
+    /// Records the newest size, returning whether a sender must start. A
+    /// report of the size last sent that does not say the window is in use
+    /// tells the server nothing new, and is dropped.
+    fn queue(&mut self, window_id: WindowId, size: TerminalSize, in_use: bool) -> bool {
+        let state = self.windows.entry(window_id).or_default();
+        let in_use = in_use || state.pending.is_some_and(|(_, in_use)| in_use);
+        if !in_use && state.pending.is_none() && state.sent == Some(size) {
+            return false;
+        }
+        state.pending = Some((size, in_use));
+        !std::mem::replace(&mut state.in_flight, true)
     }
 
-    fn take_next_or_finish(&mut self, window_id: WindowId) -> Option<TerminalSize> {
-        let (in_flight, pending) = self.windows.get_mut(&window_id)?;
-        let next = pending.take();
-        *in_flight = next.is_some();
-        if next.is_none() {
-            self.windows.remove(&window_id);
+    fn forget_sent(&mut self) {
+        for state in self.windows.values_mut() {
+            state.sent = None;
+        }
+    }
+
+    fn take_next_or_finish(&mut self, window_id: WindowId) -> Option<(TerminalSize, bool)> {
+        let state = self.windows.get_mut(&window_id)?;
+        let next = state.pending.take();
+        state.in_flight = next.is_some();
+        if let Some((size, _)) = next {
+            state.sent = Some(size);
         }
         next
     }
@@ -722,19 +746,32 @@ impl ClientInner {
 
     /// Tells the server the outer size of the window showing a remote
     /// window, keeping only the newest size while one is in flight.
-    fn queue_window_size(self: &Arc<Self>, window_id: WindowId, size: TerminalSize) {
+    /// Reports the known size of each local window that shows one of the
+    /// server's windows, without saying it is in use. A size the server
+    /// already has is not sent again.
+    fn report_known_window_sizes(self: &Arc<Self>) {
+        let sizes = self.local_window_sizes.lock().unwrap().clone();
+        let mapped = self.remote_to_local_window.lock().unwrap().clone();
+        for (remote_window_id, local_window_id) in mapped {
+            if let Some(size) = sizes.get(&local_window_id) {
+                self.queue_window_size(remote_window_id, *size, false);
+            }
+        }
+    }
+
+    fn queue_window_size(self: &Arc<Self>, window_id: WindowId, size: TerminalSize, in_use: bool) {
         if !self
             .window_size_outbox
             .lock()
             .unwrap()
-            .queue(window_id, size)
+            .queue(window_id, size, in_use)
         {
             return;
         }
         let inner = Arc::clone(self);
         promise::spawn::spawn(async move {
             loop {
-                let Some(size) = inner
+                let Some((size, in_use)) = inner
                     .window_size_outbox
                     .lock()
                     .unwrap()
@@ -744,7 +781,11 @@ impl ClientInner {
                 };
                 if let Err(err) = inner
                     .client
-                    .set_window_size(SetWindowSize { window_id, size })
+                    .set_window_size(SetWindowSize {
+                        window_id,
+                        size,
+                        in_use,
+                    })
                     .await
                 {
                     log::error!("failed to report the size of remote window {window_id}: {err:#}");
@@ -1083,6 +1124,7 @@ impl ClientInner {
             tab_order_outbox: Mutex::new(TabOrderOutbox::default()),
             resize_tab_outbox: Mutex::new(ResizeTabOutbox::default()),
             window_size_outbox: Mutex::new(WindowSizeOutbox::default()),
+            local_window_sizes: Mutex::new(HashMap::new()),
             parked_tabs_outbox: Mutex::new(ParkedTabsOutbox::default()),
             active_tab_outbox: Mutex::new(ActiveTabOutbox::default()),
             focused_remote_pane_id: Mutex::new(None),
@@ -1244,13 +1286,22 @@ impl ClientDomain {
 
     /// Tells the server the outer size of the local window that shows the
     /// remote window it mirrors. The server decides each tab's size and
-    /// sends it back, so the local copies are not laid out here.
-    pub fn set_window_size(&self, local_window_id: WindowId, size: TerminalSize) {
+    /// sends it back, so the local copies are not laid out here. `in_use`
+    /// says the window is the one the user is using, as when it gains focus
+    /// or the user resizes it, which makes its size the one the server
+    /// prefers; a window reporting its size only because it now shows the
+    /// server's tabs leaves that choice alone.
+    pub fn set_window_size(&self, local_window_id: WindowId, size: TerminalSize, in_use: bool) {
         let Some(inner) = self.inner() else {
             return;
         };
+        inner
+            .local_window_sizes
+            .lock()
+            .unwrap()
+            .insert(local_window_id, size);
         if let Some(window_id) = inner.local_to_remote_window(local_window_id) {
-            inner.queue_window_size(window_id, size);
+            inner.queue_window_size(window_id, size, in_use);
         }
     }
 
@@ -1312,6 +1363,9 @@ impl ClientDomain {
     /// the set of tabs since we were connected, so we need to re-sync.
     pub async fn reattach(domain_id: DomainId, ui: ConnectionUI) -> anyhow::Result<()> {
         let inner = Self::get_client_inner_for_domain(domain_id)?;
+        // A server reached again, perhaps restarted, has none of the sizes
+        // sent before.
+        inner.window_size_outbox.lock().unwrap().forget_sent();
 
         let snapshot = inner.active_tab_outbox.lock().unwrap().snapshot_requested();
         let panes = inner.client.list_panes().await?;
@@ -2122,6 +2176,10 @@ impl ClientDomain {
         for window_id in local_windows_to_invalidate {
             mux.notify(MuxNotification::WindowInvalidated(window_id));
         }
+
+        // A server window newly shown here, or a server reached again, has
+        // not had the size of the local window showing it.
+        inner.report_known_window_sizes();
 
         log::debug!(
             "process_pane_list complete for domain {}",
@@ -3799,16 +3857,46 @@ mod test {
             dpi: 96,
         };
         let mut outbox = WindowSizeOutbox::default();
-        assert!(outbox.queue(1, size(80)));
-        assert_eq!(outbox.take_next_or_finish(1), Some(size(80)));
+        assert!(outbox.queue(1, size(80), false));
+        assert_eq!(outbox.take_next_or_finish(1), Some((size(80), false)));
         // While that size is in flight, only the newest is kept, per window.
-        assert!(!outbox.queue(1, size(90)));
-        assert!(!outbox.queue(1, size(100)));
-        assert!(outbox.queue(2, size(70)));
-        assert_eq!(outbox.take_next_or_finish(1), Some(size(100)));
+        assert!(!outbox.queue(1, size(90), false));
+        assert!(!outbox.queue(1, size(100), false));
+        assert!(outbox.queue(2, size(70), false));
+        assert_eq!(outbox.take_next_or_finish(1), Some((size(100), false)));
         assert_eq!(outbox.take_next_or_finish(1), None);
         // Once nothing is in flight, the next size starts a sender.
-        assert!(outbox.queue(1, size(110)));
+        assert!(outbox.queue(1, size(110), false));
+        assert_eq!(outbox.take_next_or_finish(1), Some((size(110), false)));
+        assert_eq!(outbox.take_next_or_finish(1), None);
+    }
+
+    #[test]
+    fn window_size_outbox_keeps_in_use_and_drops_a_size_the_server_has() {
+        let size = |cols: usize| TerminalSize {
+            rows: 40,
+            cols,
+            pixel_width: cols * 8,
+            pixel_height: 720,
+            dpi: 96,
+        };
+        let mut outbox = WindowSizeOutbox::default();
+        assert!(outbox.queue(1, size(80), false));
+        assert_eq!(outbox.take_next_or_finish(1), Some((size(80), false)));
+        assert_eq!(outbox.take_next_or_finish(1), None);
+        // The size the server has, reported again without use, as for each
+        // tab that arrives, is not sent.
+        assert!(!outbox.queue(1, size(80), false));
+        assert_eq!(outbox.take_next_or_finish(1), None);
+        // Use is always sent, and a later report merged into it keeps it.
+        assert!(outbox.queue(1, size(80), true));
+        assert!(!outbox.queue(1, size(90), false));
+        assert_eq!(outbox.take_next_or_finish(1), Some((size(90), true)));
+        assert_eq!(outbox.take_next_or_finish(1), None);
+        // A server reached again has none of the sizes sent before.
+        outbox.forget_sent();
+        assert!(outbox.queue(1, size(90), false));
+        assert_eq!(outbox.take_next_or_finish(1), Some((size(90), false)));
     }
 
     #[test]

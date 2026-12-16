@@ -1536,7 +1536,9 @@ impl SessionHandler {
                 .detach();
             }
 
-            Pdu::SetWindowSize(SetWindowSize { window_id, size }) => {
+            Pdu::SetWindowSize(SetWindowSize {
+                window_id, size, ..
+            }) => {
                 let client_id = self.client_id.clone();
                 spawn_into_main_thread(async move {
                     catch(
