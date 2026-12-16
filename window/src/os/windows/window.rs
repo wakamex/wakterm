@@ -469,16 +469,21 @@ impl WindowInner {
             .as_ref()
             .map(|&dims| dims == current_dims)
             .unwrap_or(false);
-        self.last_size.replace(current_dims);
 
         if !same {
             self.set_ime_window_position(Rect::default());
 
-            self.events.dispatch(WindowEvent::Resized {
+            // A size is recorded only once it reaches the handler. While the
+            // window is being created, before the handler is attached, Windows
+            // already sizes it, as when restoring its saved placement; that
+            // size is sent again once the handler is attached.
+            if self.events.try_dispatch(WindowEvent::Resized {
                 dimensions: current_dims,
                 window_state: get_window_state(self.hwnd.0),
                 live_resizing: self.in_size_move,
-            });
+            }) {
+                self.last_size.replace(current_dims);
+            }
         }
 
         !same
@@ -746,6 +751,15 @@ impl Window {
         conn.windows
             .borrow_mut()
             .insert(hwnd.clone(), Rc::clone(&inner));
+
+        // Send the size the window was created with, which reached no
+        // handler, once the caller has its window.
+        promise::spawn::spawn(async move {
+            if let Some(inner) = rc_from_hwnd(hwnd.0) {
+                inner.borrow_mut().check_and_call_resize_if_needed();
+            }
+        })
+        .detach();
 
         Ok(window_handle)
     }

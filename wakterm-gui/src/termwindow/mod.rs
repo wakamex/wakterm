@@ -910,12 +910,18 @@ impl TermWindow {
         let fontconfig = Rc::new(FontConfiguration::new(Some(config.clone()), dpi)?);
 
         let mux = Mux::get();
-        let size = match mux.get_active_tab_for_window_for_current_identity(mux_window_id) {
+        // A server's tab takes its size from this window, so it says nothing
+        // about how large the window should be; such a window, like one with
+        // no tab yet, starts at the configured size.
+        let size = match mux
+            .get_active_tab_for_window_for_current_identity(mux_window_id)
+            .filter(|tab| !Self::is_mirrored(tab))
+        {
             Some(tab) => tab.get_size(),
-            None => {
-                log::debug!("new_window has no tabs... yet?");
-                Default::default()
-            }
+            None => config.initial_size(
+                dpi as u32,
+                Some(crate::cell_pixel_dims(&config, dpi as f64)?),
+            ),
         };
         let physical_rows = size.rows as usize;
         let physical_cols = size.cols as usize;
@@ -951,7 +957,7 @@ impl TermWindow {
                 terminal_size,
             );
             if let Some(window) = mux.get_window(mux_window_id) {
-                for tab in window.iter() {
+                for tab in window.iter().filter(|tab| !Self::is_mirrored(tab)) {
                     tab.resize(terminal_size);
                 }
             };
@@ -1163,6 +1169,9 @@ impl TermWindow {
         )
         .await?;
         tw.borrow_mut().window.replace(window.clone());
+        // A window whose first size event matched the size it was created
+        // with resizes nothing, so record and report that size here.
+        tw.borrow().report_window_size(false);
 
         Self::apply_icon(&window)?;
 
@@ -1273,10 +1282,12 @@ impl TermWindow {
             WindowEvent::FocusChanged(focused) => {
                 // Turning to this window makes it the client in use, whose
                 // size the tabs it shares with another client take.
+                self.focus_changed(focused, window);
                 if focused {
                     self.report_window_size(true);
+                } else {
+                    self.record_shown_size();
                 }
-                self.focus_changed(focused, window);
                 Ok(true)
             }
             WindowEvent::MouseEvent(event) => {
@@ -1623,16 +1634,9 @@ impl TermWindow {
                     log::debug!("termwindow handling TabAddedToWindow tab_id={tab_id}");
                     let mux = Mux::get();
                     let mut size = self.terminal_size;
-                    if let Some(tab) = mux.get_tab(tab_id).filter(|tab| Self::is_mirrored(tab)) {
-                        // The server sizes the tab from this window's size,
-                        // which it has not had if the window was sized before
-                        // it held any of that server's tabs, as on connecting.
-                        // A tab arriving is no sign the window is in use.
-                        if let Some(domain_id) = tab.get_active_pane().map(|pane| pane.domain_id())
-                        {
-                            self.report_window_size_to(domain_id, false);
-                        }
-                    } else if let Some(tab) = mux.get_tab(tab_id) {
+                    // A server's tab is sized by the server, which its client
+                    // domain tells this window's size once the tab arrives.
+                    if let Some(tab) = mux.get_tab(tab_id).filter(|tab| !Self::is_mirrored(tab)) {
                         // If we attached to a remote domain and loaded in
                         // a tab async, we need to fixup its size, either
                         // by resizing it or resizes ourselves.
@@ -4040,9 +4044,27 @@ impl TermWindow {
         }
     }
 
-    /// Tells each mux server whose tabs this window holds the window's size,
-    /// and, with `in_use`, that this is the client in use.
+    /// Records the window's size, and whether it has focus, on its mux
+    /// window, where each mux server's client domain finds it to tell a
+    /// server that has not had it, as on connecting or reconnecting.
+    fn record_shown_size(&self) {
+        let size = self.terminal_size;
+        if size.rows == 0 || size.cols == 0 {
+            return;
+        }
+        if let Some(mut window) = Mux::get().get_window_mut(self.mux_window_id) {
+            window.set_shown_size(size, self.focused.is_some());
+        }
+    }
+
+    /// Records the window's size and tells each mux server whose tabs this
+    /// window holds, and, with `in_use`, that this is the client in use.
     fn report_window_size(&self, in_use: bool) {
+        self.record_shown_size();
+        let size = self.terminal_size;
+        if size.rows == 0 || size.cols == 0 {
+            return;
+        }
         let mux = Mux::get();
         let Some(window) = mux.get_window(self.mux_window_id) else {
             return;
@@ -4054,19 +4076,11 @@ impl TermWindow {
             .collect::<std::collections::BTreeSet<_>>();
         drop(window);
         for domain_id in domains {
-            self.report_window_size_to(domain_id, in_use);
-        }
-    }
-
-    /// Tells one mux server the window's size, if `domain_id` is a server's.
-    fn report_window_size_to(&self, domain_id: mux::domain::DomainId, in_use: bool) {
-        let size = self.terminal_size;
-        if size.rows == 0 || size.cols == 0 {
-            return;
-        }
-        if let Some(domain) = Mux::get().get_domain(domain_id) {
-            if let Some(client) = domain.downcast_ref::<wakterm_client::domain::ClientDomain>() {
-                client.set_window_size(self.mux_window_id, size, in_use);
+            if let Some(domain) = mux.get_domain(domain_id) {
+                if let Some(client) = domain.downcast_ref::<wakterm_client::domain::ClientDomain>()
+                {
+                    client.set_window_size(self.mux_window_id, size, in_use);
+                }
             }
         }
     }

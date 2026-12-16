@@ -15,6 +15,10 @@ pub struct Window {
     workspace: String,
     title: String,
     initial_position: Option<GuiPosition>,
+    /// The size of the GUI window showing this window, and whether that
+    /// GUI window has focus, which a mux server sizing the window's tabs
+    /// is told.
+    shown_size: Option<(wakterm_term::TerminalSize, bool)>,
 }
 
 impl Window {
@@ -26,7 +30,16 @@ impl Window {
             title: String::new(),
             workspace: workspace.unwrap_or_else(|| Mux::get().active_workspace()),
             initial_position,
+            shown_size: None,
         }
+    }
+
+    pub fn set_shown_size(&mut self, size: wakterm_term::TerminalSize, focused: bool) {
+        self.shown_size = Some((size, focused));
+    }
+
+    pub fn shown_size(&self) -> Option<(wakterm_term::TerminalSize, bool)> {
+        self.shown_size
     }
 
     pub fn get_initial_position(&self) -> &Option<GuiPosition> {

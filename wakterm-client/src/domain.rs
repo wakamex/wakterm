@@ -34,9 +34,6 @@ pub struct ClientInner {
     tab_order_outbox: Mutex<TabOrderOutbox>,
     resize_tab_outbox: Mutex<ResizeTabOutbox>,
     window_size_outbox: Mutex<WindowSizeOutbox>,
-    /// The last size each local window reported, to report again to a
-    /// server that has not had it, as after a reconnect.
-    local_window_sizes: Mutex<HashMap<WindowId, TerminalSize>>,
     parked_tabs_outbox: Mutex<ParkedTabsOutbox>,
     active_tab_outbox: Mutex<ActiveTabOutbox>,
     pub focused_remote_pane_id: Mutex<Option<PaneId>>,
@@ -200,6 +197,20 @@ impl WindowSizeOutbox {
         }
         state.pending = Some((size, in_use));
         !std::mem::replace(&mut state.in_flight, true)
+    }
+
+    /// Keeps only the windows `keep` accepts.
+    fn retain(&mut self, keep: impl Fn(WindowId) -> bool) {
+        self.windows.retain(|window_id, _| keep(*window_id));
+    }
+
+    /// A size that did not reach the server is not one it has.
+    fn send_failed(&mut self, window_id: WindowId, size: TerminalSize) {
+        if let Some(state) = self.windows.get_mut(&window_id) {
+            if state.sent == Some(size) {
+                state.sent = None;
+            }
+        }
     }
 
     fn forget_sent(&mut self) {
@@ -750,11 +761,18 @@ impl ClientInner {
     /// server's windows, without saying it is in use. A size the server
     /// already has is not sent again.
     fn report_known_window_sizes(self: &Arc<Self>) {
-        let sizes = self.local_window_sizes.lock().unwrap().clone();
         let mapped = self.remote_to_local_window.lock().unwrap().clone();
+        self.window_size_outbox
+            .lock()
+            .unwrap()
+            .retain(|window_id| mapped.contains_key(&window_id));
+        let mux = Mux::get();
         for (remote_window_id, local_window_id) in mapped {
-            if let Some(size) = sizes.get(&local_window_id) {
-                self.queue_window_size(remote_window_id, *size, false);
+            let shown = mux
+                .get_window(local_window_id)
+                .and_then(|window| window.shown_size());
+            if let Some((size, focused)) = shown {
+                self.queue_window_size(remote_window_id, size, focused);
             }
         }
     }
@@ -789,6 +807,11 @@ impl ClientInner {
                     .await
                 {
                     log::error!("failed to report the size of remote window {window_id}: {err:#}");
+                    inner
+                        .window_size_outbox
+                        .lock()
+                        .unwrap()
+                        .send_failed(window_id, size);
                 }
             }
         })
@@ -1124,7 +1147,6 @@ impl ClientInner {
             tab_order_outbox: Mutex::new(TabOrderOutbox::default()),
             resize_tab_outbox: Mutex::new(ResizeTabOutbox::default()),
             window_size_outbox: Mutex::new(WindowSizeOutbox::default()),
-            local_window_sizes: Mutex::new(HashMap::new()),
             parked_tabs_outbox: Mutex::new(ParkedTabsOutbox::default()),
             active_tab_outbox: Mutex::new(ActiveTabOutbox::default()),
             focused_remote_pane_id: Mutex::new(None),
@@ -1295,11 +1317,6 @@ impl ClientDomain {
         let Some(inner) = self.inner() else {
             return;
         };
-        inner
-            .local_window_sizes
-            .lock()
-            .unwrap()
-            .insert(local_window_id, size);
         if let Some(window_id) = inner.local_to_remote_window(local_window_id) {
             inner.queue_window_size(window_id, size, in_use);
         }
@@ -3897,6 +3914,14 @@ mod test {
         outbox.forget_sent();
         assert!(outbox.queue(1, size(90), false));
         assert_eq!(outbox.take_next_or_finish(1), Some((size(90), false)));
+        // A size that failed to send is sent again.
+        outbox.send_failed(1, size(90));
+        assert_eq!(outbox.take_next_or_finish(1), None);
+        assert!(outbox.queue(1, size(90), false));
+        assert_eq!(outbox.take_next_or_finish(1), Some((size(90), false)));
+        // A window no longer shown is forgotten.
+        outbox.retain(|window_id| window_id != 1);
+        assert!(outbox.windows.is_empty());
     }
 
     #[test]
