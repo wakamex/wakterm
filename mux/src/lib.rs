@@ -3848,6 +3848,46 @@ impl Mux {
         let _ = self.auto_adopt_candidate(candidate, runtime);
     }
 
+    /// Whether a detected agent with no session yet is an agy waiting for
+    /// its first message: its process has run for `FIRST_MESSAGE_WAIT` and
+    /// shows agy's empty, idle input box. agy creates its conversation, and
+    /// the lock that confirms it, only with the first message, so such an
+    /// agent is adopted with no session, as a restored agent that never
+    /// started one is, and confirmed once the conversation appears.
+    fn agent_waits_for_first_message(
+        &self,
+        pane_id: PaneId,
+        runtime: &AgentRuntimeSnapshot,
+        pid: Option<u32>,
+        start_time: Option<u64>,
+    ) -> bool {
+        const FIRST_MESSAGE_WAIT: Duration = Duration::from_secs(10);
+        if runtime.harness != AgentHarness::Agy || runtime.session_path.is_some() {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        let started = crate::agent::linux_process_started_at(pid, start_time);
+        #[cfg(not(target_os = "linux"))]
+        let started: Option<std::time::SystemTime> = {
+            let _ = (pid, start_time);
+            None
+        };
+        if !started
+            .and_then(|started| started.elapsed().ok())
+            .is_some_and(|age| age >= FIRST_MESSAGE_WAIT)
+        {
+            return false;
+        }
+        let Some(pane) = self.get_pane(pane_id) else {
+            return false;
+        };
+        let dims = pane.get_dimensions();
+        let top = dims.physical_top;
+        let (_, lines) = pane.get_lines(top..top + dims.viewport_rows as isize);
+        crate::harness::agy::input_box(&lines)
+            .is_some_and(|state| state.idle && !state.working && state.text.is_empty())
+    }
+
     fn auto_adopt_state(&self, state: &DetectedAgentState) -> Option<Arc<AgentMetadata>> {
         let candidate = self
             .agent_adoption_candidates
@@ -3869,9 +3909,15 @@ impl Mux {
         runtime: AgentRuntimeSnapshot,
     ) -> Option<Arc<AgentMetadata>> {
         if runtime.harness != candidate.harness
-            || runtime.session_path.is_none()
             || candidate.foreground_pid.is_none()
             || candidate.process_start_time.is_none()
+            || (runtime.session_path.is_none()
+                && !self.agent_waits_for_first_message(
+                    candidate.pane_id,
+                    &runtime,
+                    candidate.foreground_pid,
+                    candidate.process_start_time,
+                ))
         {
             return None;
         }
@@ -6325,7 +6371,13 @@ impl Mux {
                 continue;
             };
             if Self::agent_auto_adopt_on_confirmed_session_match()
-                && state.runtime.session_path.is_some()
+                && (state.runtime.session_path.is_some()
+                    || self.agent_waits_for_first_message(
+                        pane_id,
+                        &state.runtime,
+                        state.adopted_pid,
+                        state.adopted_start_time,
+                    ))
             {
                 if let Some(metadata) = self.auto_adopt_state(&state) {
                     if let Some(snapshot) = self.build_agent_snapshot(pane_id, metadata) {
@@ -15193,6 +15245,74 @@ mod test {
             Some(session_path.as_str())
         );
         assert!(mux.get_agent_metadata_for_pane(pane_id).is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_agy_waiting_for_its_first_message_is_adopted_without_a_session() {
+        let _test_lock = TEST_MUX_LOCK.lock();
+        let _executor = promise::spawn::SimpleExecutor::new();
+        let _env_lock = env_lock();
+        let temp = TempDir::new().unwrap();
+        // agy creates no conversation, and no lock, before its first message.
+        unsafe {
+            std::env::set_var("WAKTERM_AGENT_AGY_DIR", temp.path());
+        }
+        let domain = Arc::new(FakeDomain::new());
+        let mux = Arc::new(Mux::new(Some(Arc::clone(&domain) as Arc<dyn Domain>)));
+        Mux::set_mux(&mux);
+        let _guard = TestMuxGuard;
+        let _config = TestConfigGuard::new_with_auto_adopt("attention", "🤖 ", true);
+        let size = TerminalSize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 800,
+            pixel_height: 480,
+            dpi: 96,
+        };
+        let window_id = *mux.new_empty_window(Some(DEFAULT_WORKSPACE.to_string()), None);
+        // A process that started long ago, as an agy left waiting does.
+        let old = (
+            1,
+            LocalProcessInfo::with_root_pid(1)
+                .expect("pid 1")
+                .start_time,
+        );
+        let mut panes = Vec::new();
+        for (id, title) in [(181, AGY_IDLE_TITLE), (182, AGY_WORKING_TITLE)] {
+            let pane = FakePane::new_detected_as(
+                id,
+                size,
+                domain.id,
+                title,
+                "/tmp/first-message",
+                "agy",
+                &["agy"],
+                old,
+            );
+            let tab = Arc::new(Tab::new(&size));
+            tab.assign_pane(&pane);
+            mux.add_tab_and_active_pane(&tab).unwrap();
+            mux.add_tab_to_window(&tab, window_id).unwrap();
+            panes.push(pane.pane_id());
+        }
+
+        let agents = mux.list_agents();
+        unsafe {
+            std::env::remove_var("WAKTERM_AGENT_AGY_DIR");
+        }
+        let origin = |pane_id| {
+            agents
+                .iter()
+                .find(|agent| agent.pane_id == pane_id)
+                .map(|agent| agent.origin.clone())
+        };
+        // The idle agy is registered, with no session yet; the one showing
+        // a turn is left detected.
+        assert!(matches!(origin(panes[0]), Some(AgentOrigin::Adopted)));
+        assert!(mux.get_agent_metadata_for_pane(panes[0]).is_some());
+        assert!(matches!(origin(panes[1]), Some(AgentOrigin::Detected)));
+        assert!(mux.get_agent_metadata_for_pane(panes[1]).is_none());
     }
 
     #[test]
