@@ -202,7 +202,7 @@ fn replay_agy() -> Tally {
         fs::create_dir_all(&logs).unwrap();
         let path = logs.join("transcript.jsonl");
         fs::write(&path, "").unwrap();
-        let mut cursor = project_agy(&path, None).unwrap().cursor;
+        let mut cursor = project_agy(&path, None, None).unwrap().cursor;
         let mut projected = ProjectedTurn::default();
         let mut first = true;
         tally.sessions += 1;
@@ -215,7 +215,7 @@ fn replay_agy() -> Tally {
                 crate::harness::agy::TEST_NOW.with(|now| now.set(written));
             }
             append_line(&path, line);
-            let step = project_agy(&path, Some(cursor)).unwrap();
+            let step = project_agy(&path, Some(cursor), None).unwrap();
             projected.apply(&step.events);
             cursor = step.cursor;
             let details = crate::harness::agy::read_last_observation(&path).unwrap();

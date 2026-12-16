@@ -608,7 +608,14 @@ impl AgentEventStore {
                         // such as the one whose first input created the
                         // session and the agent's adoption, starts here.
                         if followed.as_deref() != Some(projected.cursor.source_id()) {
-                            if let Some(turn_id) = projected.cursor.open_turn() {
+                            // Unless the read began before the turn did, as
+                            // for a session its own process created.
+                            if let Some(turn_id) = projected.cursor.open_turn().filter(|turn_id| {
+                                !projected.events.iter().any(|event| {
+                                    event.kind == AgentEventKind::TurnStarted
+                                        && event.turn_id.as_deref() == Some(*turn_id)
+                                })
+                            }) {
                                 let key = format!(
                                     "{}:{}:{turn_id}:running-when-followed",
                                     runtime.harness.name(),
@@ -1968,7 +1975,16 @@ fn project_provider_events(
     metadata: &AgentMetadata,
 ) -> anyhow::Result<ProjectedEvents> {
     match harness {
-        AgentHarness::Agy => project_agy(Path::new(session_path), cursor),
+        AgentHarness::Agy => {
+            #[cfg(target_os = "linux")]
+            let started = crate::agent::linux_process_started_at(
+                metadata.adopted_pid,
+                metadata.adopted_start_time,
+            );
+            #[cfg(not(target_os = "linux"))]
+            let started = None;
+            project_agy(Path::new(session_path), cursor, started)
+        }
         AgentHarness::Codex => project_codex(Path::new(session_path), cursor),
         AgentHarness::Claude => project_claude(Path::new(session_path), cursor, metadata),
         AgentHarness::Gemini => project_gemini(Path::new(session_path), cursor),
@@ -2048,6 +2064,32 @@ fn close_unanswered_claude_turn(
         false,
         "Claude went idle without replying.",
     ))
+}
+
+/// A cursor before a session's first record, with no turn running.
+fn start_of_jsonl_cursor(path: &Path, source_id: String) -> anyhow::Result<JsonlCursor> {
+    Ok(JsonlCursor {
+        source_id,
+        offset: 0,
+        checkpoint_sha256: checkpoint_sha256(path, 0)?,
+        current_turn_id: None,
+        last_assistant_text: None,
+        turn_open: false,
+        pending_turn_start: None,
+        current_prompt_id: None,
+        turn_before_gap: None,
+        turn_error: None,
+        turn_local_command: false,
+        turn_refused: false,
+        armed_at: None,
+        last_record_at: None,
+        steer_runs: Vec::new(),
+        queued_steers: Vec::new(),
+        asked_questions: Vec::new(),
+        owes_reply: false,
+        background_pending: 0,
+        background_waiting_since: None,
+    })
 }
 
 fn initial_jsonl_cursor(
@@ -3024,7 +3066,14 @@ fn project_claude(
 /// Projects agy's step log. The observer binds the trimmed transcript,
 /// whose long fields can be truncated, so events come from its full
 /// sibling when agy writes one.
-fn project_agy(path: &Path, cursor: Option<ProviderCursor>) -> anyhow::Result<ProjectedEvents> {
+/// `process_started` is when the agent's process started: a transcript it
+/// created is all its own, and is read from its first step when first
+/// followed, as agy creates a conversation with its first input.
+fn project_agy(
+    path: &Path,
+    cursor: Option<ProviderCursor>,
+    process_started: Option<std::time::SystemTime>,
+) -> anyhow::Result<ProjectedEvents> {
     let full = path.with_file_name("transcript_full.jsonl");
     let path = if full.is_file() { full.as_path() } else { path };
     // The transcript lives at brain/<conversation>/.system_generated/logs.
@@ -3041,14 +3090,23 @@ fn project_agy(path: &Path, cursor: Option<ProviderCursor>) -> anyhow::Result<Pr
         Some(previous) => {
             return continue_after_reset(
                 reset_jsonl_projection(path, "agy", source_id, jsonl_cursor(&previous))?,
-                |cursor| project_agy(path, Some(cursor)),
+                |cursor| project_agy(path, Some(cursor), process_started),
             )
         }
         None => {
+            let created_by_process = process_started.is_some_and(|started| {
+                fs::metadata(path)
+                    .and_then(|meta| meta.created())
+                    .is_ok_and(|created| created >= started)
+            });
+            if created_by_process {
+                let start = start_of_jsonl_cursor(path, source_id)?;
+                return project_agy(path, Some(ProviderCursor::Agy(start)), process_started);
+            }
             return Ok(ProjectedEvents {
                 cursor: ProviderCursor::Agy(initial_jsonl_cursor(path, "agy", source_id)?),
                 events: Vec::new(),
-            })
+            });
         }
     };
     let events = match read_new_jsonl(path, &mut cursor, |offset, record, cursor| {
@@ -4802,6 +4860,73 @@ mod tests {
                 (AgentEventKind::AssistantMessage, turn.clone()),
                 (AgentEventKind::TurnFinal, turn.clone()),
                 (AgentEventKind::TurnStateChanged, turn),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_agy_session_its_process_created_is_read_from_its_first_input() {
+        let temp = TempDir::new().unwrap();
+        let logs = temp
+            .path()
+            .join("brain")
+            .join("conversation-8")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        // The agent's process is this one, which started before agy created
+        // the session with the first input, as a prompt admitted to a fresh
+        // agy does.
+        let mut metadata = metadata("agy-fresh");
+        let pid = std::process::id();
+        metadata.adopted_pid = Some(pid);
+        metadata.adopted_start_time = Some(
+            procinfo::LocalProcessInfo::with_root_pid(pid)
+                .unwrap()
+                .start_time,
+        );
+        let session = logs.join("transcript.jsonl");
+        fs::write(
+            &session,
+            serde_json::json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE",
+                "created_at": Utc::now().to_rfc3339(),
+                "content": "<USER_REQUEST>\nhi\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection`.\n</USER_SETTINGS_CHANGE>"})
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+        let store = AgentEventStore::new(temp.path().join("events.sqlite3"));
+        let runtime = runtime(
+            &metadata,
+            AgentHarness::Agy,
+            session.to_string_lossy().into(),
+        );
+        store.observe_agent(&metadata, &runtime).unwrap();
+        store.observe_agent(&metadata, &runtime).unwrap();
+
+        let turn = "conversation-8:0".to_string();
+        let events = store
+            .read_page(0, 100)
+            .unwrap()
+            .events
+            .into_iter()
+            .filter(|event| event.turn_id.as_deref() == Some(turn.as_str()))
+            .map(|event| (event.kind, event.input_sha256))
+            .collect::<Vec<_>>();
+        // The turn starts once, with the input that admission waits for.
+        assert_eq!(
+            events,
+            [
+                (
+                    AgentEventKind::TurnStarted,
+                    Some(crate::agent::message_sha256("hi"))
+                ),
+                (
+                    AgentEventKind::InputAccepted,
+                    Some(crate::agent::message_sha256("hi"))
+                ),
+                (AgentEventKind::TurnStateChanged, None),
             ]
         );
     }
