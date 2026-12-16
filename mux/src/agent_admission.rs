@@ -758,8 +758,13 @@ pub struct AgentCallerTab {
 }
 
 /// Identifies the live registered agent a command runs for, from the
-/// command's `WAKTERM_PANE` and `CODEX_THREAD_ID`. Fails rather than guess
-/// when neither identifies exactly one agent or when they disagree.
+/// command's `WAKTERM_PANE` and `CODEX_THREAD_ID`. A Codex thread decides:
+/// Codex runs a tool's commands in its app-server, which other Codex
+/// windows can share, so their `WAKTERM_PANE` is the pane that started that
+/// server, whichever window's thread they run for. The thread names the
+/// agent whose session it is, managed or followed through its rollout, and
+/// one no live agent shows, or several do, is refused rather than credited
+/// to the pane. Without a thread, the pane names the agent.
 pub fn resolve_agent_caller(
     agents: Vec<AgentSnapshot>,
     wakterm_pane: Option<PaneId>,
@@ -769,48 +774,28 @@ pub fn resolve_agent_caller(
         .into_iter()
         .filter(|agent| agent.origin.is_registered() && agent.runtime.alive)
         .collect::<Vec<_>>();
-    let thread_agents = codex_thread_id.map(|thread_id| {
-        agents
-            .iter()
-            .filter(|agent| {
-                agent
-                    .metadata
-                    .codex_app_server
-                    .as_ref()
-                    .is_some_and(|session| session.thread_id == thread_id)
-            })
-            .collect::<Vec<_>>()
-    });
-    let (agent, resolved_by) = match (wakterm_pane, thread_agents) {
-        (Some(pane_id), thread_agents) => {
-            let agent = agents
+    let (agent, resolved_by) = match (codex_thread_id, wakterm_pane) {
+        (Some(thread_id), _) => {
+            let thread_agents = agents
                 .iter()
-                .find(|agent| agent.pane_id == pane_id)
-                .with_context(|| format!("pane {pane_id} has no live registered agent"))?;
-            if let Some(other) = thread_agents
-                .unwrap_or_default()
-                .into_iter()
-                .find(|other| other.metadata.agent_id != agent.metadata.agent_id)
-            {
-                anyhow::bail!(
-                    "WAKTERM_PANE {pane_id} names agent {} but CODEX_THREAD_ID names agent {}",
-                    agent.metadata.name,
-                    other.metadata.name
-                );
-            }
-            (agent, AgentCallerSource::WaktermPane)
-        }
-        (None, Some(thread_agents)) => {
-            let thread_id = codex_thread_id.unwrap_or_default();
+                .filter(|agent| codex_thread_of(agent).as_deref() == Some(thread_id))
+                .collect::<Vec<_>>();
             match thread_agents.as_slice() {
                 [agent] => (*agent, AgentCallerSource::CodexThread),
-                [] => anyhow::bail!("Codex thread {thread_id} is not a live managed agent"),
+                [] => anyhow::bail!("Codex thread {thread_id} is not the session of a live agent"),
                 _ => anyhow::bail!(
-                    "Codex thread {thread_id} is bound to {} live agents",
+                    "Codex thread {thread_id} is the session of {} live agents",
                     thread_agents.len()
                 ),
             }
         }
+        (None, Some(pane_id)) => (
+            agents
+                .iter()
+                .find(|agent| agent.pane_id == pane_id)
+                .with_context(|| format!("pane {pane_id} has no live registered agent"))?,
+            AgentCallerSource::WaktermPane,
+        ),
         (None, None) => {
             anyhow::bail!("neither WAKTERM_PANE nor CODEX_THREAD_ID identifies the caller")
         }
@@ -821,6 +806,23 @@ pub fn resolve_agent_caller(
         agent: catalog_entry(agent.clone()),
         tab: None,
     })
+}
+
+/// The Codex thread an agent's session is: its managed thread, else the
+/// thread its followed rollout, `rollout-<time>-<thread>.jsonl`, records.
+fn codex_thread_of(agent: &AgentSnapshot) -> Option<String> {
+    if let Some(session) = agent.metadata.codex_app_server.as_ref() {
+        return Some(session.thread_id.clone());
+    }
+    if agent.runtime.harness != crate::agent::AgentHarness::Codex {
+        return None;
+    }
+    let stem = std::path::Path::new(agent.runtime.session_path.as_deref()?)
+        .file_stem()?
+        .to_str()?;
+    let thread = stem.get(stem.len().checked_sub(36)?..)?;
+    uuid::Uuid::parse_str(thread).ok()?;
+    Some(thread.to_string())
 }
 
 fn catalog_entry(agent: AgentSnapshot) -> AgentCatalogEntry {
@@ -1245,7 +1247,45 @@ mod tests {
         assert_eq!(caller.agent.agent_id, "wakterm");
 
         let error = resolve_agent_caller(agents, None, Some("thread-unknown")).unwrap_err();
-        assert!(error.to_string().contains("not a live managed agent"));
+        assert!(error
+            .to_string()
+            .contains("not the session of a live agent"));
+    }
+
+    #[test]
+    fn a_codex_thread_names_its_agent_whatever_pane_its_app_server_started_in() {
+        // Two Codex windows share the app-server the first one started, so
+        // every tool command carries the first window's pane.
+        let followed = |agent_id: &str, name: &str, thread: &str, pane_id: PaneId| {
+            let mut agent = observed(agent_id, name, pane_id);
+            agent.runtime.harness = crate::agent::AgentHarness::Codex;
+            agent.runtime.session_path = Some(format!(
+                "/home/u/.codex/sessions/2026/12/13/rollout-2026-12-13T20-56-57-{thread}.jsonl"
+            ));
+            agent
+        };
+        let hegic = "01a26f00-0000-7000-8000-000000000148";
+        let qmath = "01a27244-7044-7823-86ef-6b09929cf664";
+        let agents = vec![
+            followed("hegic", "hegic_incident_codex", hegic, 148),
+            followed("qmath", "qmath_codex", qmath, 156),
+        ];
+        let caller = resolve_agent_caller(agents.clone(), Some(148), Some(qmath)).unwrap();
+        assert_eq!(caller.resolved_by, AgentCallerSource::CodexThread);
+        assert_eq!(caller.agent.agent_id, "qmath");
+        let caller = resolve_agent_caller(agents.clone(), Some(148), Some(hegic)).unwrap();
+        assert_eq!(caller.agent.agent_id, "hegic");
+        // A thread no agent's session is, such as a new chat Wakterm has not
+        // seen saved, is refused rather than credited to the pane.
+        let error = resolve_agent_caller(
+            agents,
+            Some(148),
+            Some("01a27244-ffff-7000-8000-00000000ffff"),
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("not the session of a live agent"));
     }
 
     #[test]
@@ -1259,13 +1299,8 @@ mod tests {
         assert_eq!(caller.resolved_by, AgentCallerSource::WaktermPane);
         assert_eq!(caller.agent.agent_id, "claude");
 
-        // An observed Codex sets CODEX_THREAD_ID for an unmanaged thread too.
-        let caller =
-            resolve_agent_caller(agents.clone(), Some(39), Some("observed-thread")).unwrap();
-        assert_eq!(caller.agent.agent_id, "claude");
-
         let caller = resolve_agent_caller(agents.clone(), Some(17), Some("thread-17")).unwrap();
-        assert_eq!(caller.resolved_by, AgentCallerSource::WaktermPane);
+        assert_eq!(caller.resolved_by, AgentCallerSource::CodexThread);
         assert_eq!(caller.agent.agent_id, "panetone");
 
         let error = resolve_agent_caller(agents, Some(5), None).unwrap_err();
@@ -1283,10 +1318,10 @@ mod tests {
         ];
 
         let error = resolve_agent_caller(agents.clone(), None, Some("thread-17")).unwrap_err();
-        assert!(error.to_string().contains("bound to 2 live agents"));
+        assert!(error.to_string().contains("session of 2 live agents"));
 
         let error = resolve_agent_caller(agents.clone(), Some(39), Some("thread-17")).unwrap_err();
-        assert!(error.to_string().contains("names agent pacman_claude"));
+        assert!(error.to_string().contains("session of 2 live agents"));
 
         let error = resolve_agent_caller(agents, None, None).unwrap_err();
         assert!(error
