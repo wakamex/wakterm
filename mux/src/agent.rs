@@ -3419,12 +3419,13 @@ fn observe_codex(
     };
 
     #[cfg(target_os = "linux")]
-    if (process_id.is_some() || process_start_time.is_some())
-        && (preferred_session.is_some() || updated_after.is_some())
-    {
-        // Confirmed process identity is authoritative. Falling back to a
-        // preferred or cwd-matching rollout here can reattach a reused pane to
-        // an old session and make unrelated output look correlated.
+    if process_id.is_some() || process_start_time.is_some() {
+        // A known process's session is only what the process itself shows:
+        // its remote resume command, its report or the session resumed in
+        // it, or the rollout it holds open. A rollout from its folder could
+        // be another process's, and a scan that ran only while no session
+        // was known made a Codex holding no rollout open, such as a client
+        // of its app-server daemon, alternate between a session and none.
         return Ok(None);
     }
 
@@ -5452,6 +5453,9 @@ mod test {
         );
     }
 
+    // The proxy is a Unix socket; a Windows path would also need quoting in
+    // the launch command, which the splitter reads as escapes.
+    #[cfg(unix)]
     #[test]
     fn a_codex_restore_drops_the_proxy_socket_of_the_server_that_launched_it() {
         let proxy = config::RUNTIME_DIR.join("codex-tui-2098241-2.sock");

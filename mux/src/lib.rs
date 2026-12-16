@@ -9193,6 +9193,52 @@ mod test {
             foreground_process_name: &str,
             argv: &[&str],
         ) -> Arc<dyn Pane> {
+            Self::new_detected_as(
+                id,
+                size,
+                domain_id,
+                title,
+                cwd,
+                foreground_process_name,
+                argv,
+                (1, 1),
+            )
+        }
+
+        /// A detected pane whose program is this test process, which can
+        /// hold a session file open as the program would.
+        fn new_detected_in_this_process(
+            id: PaneId,
+            size: TerminalSize,
+            domain_id: DomainId,
+            title: &str,
+            cwd: &str,
+            foreground_process_name: &str,
+            argv: &[&str],
+        ) -> Arc<dyn Pane> {
+            Self::new_detected_as(
+                id,
+                size,
+                domain_id,
+                title,
+                cwd,
+                foreground_process_name,
+                argv,
+                this_process(),
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn new_detected_as(
+            id: PaneId,
+            size: TerminalSize,
+            domain_id: DomainId,
+            title: &str,
+            cwd: &str,
+            foreground_process_name: &str,
+            argv: &[&str],
+            (pid, start_time): (u32, u64),
+        ) -> Arc<dyn Pane> {
             Arc::new(Self {
                 id,
                 size: Mutex::new(size),
@@ -9201,7 +9247,7 @@ mod test {
                 cwd: Some(Self::test_file_url(cwd)),
                 foreground_process_name: Some(foreground_process_name.to_string()),
                 foreground_process_info: Some(LocalProcessInfo {
-                    pid: 1,
+                    pid,
                     ppid: 0,
                     #[cfg(unix)]
                     process_group: 1,
@@ -9216,7 +9262,7 @@ mod test {
                     argv: argv.iter().map(|arg| (*arg).to_string()).collect(),
                     cwd: PathBuf::from(cwd),
                     status: LocalProcessStatus::Run,
-                    start_time: 1,
+                    start_time,
                     #[cfg(windows)]
                     console: 1,
                     children: HashMap::new(),
@@ -10023,6 +10069,13 @@ mod test {
         assert_eq!(harness, AgentHarness::Codex);
         assert_eq!(restored, agent.metadata);
         assert_eq!(session_id, "01a02767-c120-77b2-88a1-4e17c93a7549");
+    }
+
+    /// This test process's pid and start time.
+    fn this_process() -> (u32, u64) {
+        let pid = std::process::id();
+        let process = LocalProcessInfo::with_root_pid(pid).expect("this test process");
+        (pid, process.start_time)
     }
 
     struct TestConfigGuard;
@@ -13652,7 +13705,7 @@ mod test {
         };
         let window_id = *mux.new_empty_window(Some(DEFAULT_WORKSPACE.to_string()), None);
         let tab = Arc::new(Tab::new(&size));
-        let pane = FakePane::new_detected(
+        let pane = FakePane::new_detected_in_this_process(
             157,
             size,
             domain.id,
@@ -13702,6 +13755,8 @@ mod test {
             ),
         )
         .unwrap();
+        // A Codex holds the rollout it writes open.
+        let _open_session = std::fs::File::open(&session).unwrap();
 
         wait_for_main_thread_work(
             &executor,
@@ -13712,7 +13767,7 @@ mod test {
         assert_eq!(
             mux.get_agent_metadata_for_pane(pane_id)
                 .and_then(|metadata| metadata.adopted_pid),
-            Some(1)
+            Some(this_process().0)
         );
         unsafe {
             std::env::remove_var("WAKTERM_AGENT_CODEX_DIR");
@@ -14963,6 +15018,8 @@ mod test {
             ),
         )
         .unwrap();
+        // A Codex holds the rollout it writes open.
+        let _open_session = std::fs::File::open(&session).unwrap();
 
         let domain = Arc::new(FakeDomain::new());
         let mux = Arc::new(Mux::new(Some(Arc::clone(&domain) as Arc<dyn Domain>)));
@@ -14978,7 +15035,7 @@ mod test {
         };
         let window_id = *mux.new_empty_window(Some(DEFAULT_WORKSPACE.to_string()), None);
         let tab = Arc::new(Tab::new(&size));
-        let pane = FakePane::new_detected(
+        let pane = FakePane::new_detected_in_this_process(
             158,
             size,
             domain.id,
@@ -14996,8 +15053,8 @@ mod test {
             name: "adopted_event_stream".to_string(),
             launch_cmd: "codex".to_string(),
             declared_cwd: "/tmp/adopted-event-stream".to_string(),
-            adopted_pid: Some(1),
-            adopted_start_time: Some(1),
+            adopted_pid: Some(this_process().0),
+            adopted_start_time: Some(this_process().1),
             created_at: Utc::now(),
             repo_root: None,
             worktree: None,
@@ -15071,6 +15128,8 @@ mod test {
             ),
         )
         .unwrap();
+        // A Codex holds the rollout it writes open.
+        let _open_session = std::fs::File::open(&session).unwrap();
         unsafe {
             std::env::set_var("WAKTERM_AGENT_CODEX_DIR", temp.path());
         }
@@ -15091,7 +15150,7 @@ mod test {
 
         let window_id = *mux.new_empty_window(Some(DEFAULT_WORKSPACE.to_string()), None);
         let tab = Arc::new(Tab::new(&size));
-        let pane = FakePane::new_detected(
+        let pane = FakePane::new_detected_in_this_process(
             146,
             size,
             domain.id,
@@ -15162,6 +15221,8 @@ mod test {
             ),
         )
         .unwrap();
+        // A Codex holds the rollout it writes open.
+        let _open_session = std::fs::File::open(&session).unwrap();
         unsafe {
             std::env::set_var("WAKTERM_AGENT_CODEX_DIR", temp.path());
         }
@@ -15182,7 +15243,7 @@ mod test {
 
         let window_id = *mux.new_empty_window(Some(DEFAULT_WORKSPACE.to_string()), None);
         let tab = Arc::new(Tab::new(&size));
-        let pane = FakePane::new_detected(
+        let pane = FakePane::new_detected_in_this_process(
             147,
             size,
             domain.id,
