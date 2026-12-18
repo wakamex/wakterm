@@ -2316,6 +2316,13 @@ fn observe_claude_process(
         // the same project. Do not confirm it by transcript timestamps.
         return Ok((None, None));
     }
+    if owned.is_none() && expected_id.is_none() && claude_process_unrecorded(metadata) {
+        // Claude records each process's session, so a known process with no
+        // record shows no session: a record lost, as when its disk was full,
+        // leaves its own transcript empty, and the newest transcript in the
+        // project is another Claude's.
+        return Ok((None, None));
+    }
     if let Some(owned) = owned.as_ref() {
         if expected_id.is_some_and(|expected| expected != owned.launched_id) {
             return Ok((None, None));
@@ -3274,6 +3281,21 @@ fn claude_session_owned_by_process(
     _launch_cmd: &str,
 ) -> anyhow::Result<ClaudeOwnership> {
     Ok(ClaudeOwnership::Unknown)
+}
+
+/// Whether the agent's Claude process is known, outside a sandbox, and
+/// this Claude keeps a record of each process's session, of which the
+/// process has none.
+fn claude_process_unrecorded(metadata: &AgentMetadata) -> bool {
+    let (Some(pid), Some(_)) = (metadata.adopted_pid, metadata.adopted_start_time) else {
+        return false;
+    };
+    if !cfg!(any(target_os = "linux", windows)) || metadata.launch_supervisor.is_some() {
+        return false;
+    }
+    claude_sessions_root_for(Some(pid))
+        .and_then(|root| root.parent().map(|home| home.join("sessions")))
+        .is_some_and(|sessions| sessions.is_dir() && !sessions.join(format!("{pid}.json")).exists())
 }
 
 fn observe_claude(
@@ -4555,7 +4577,7 @@ pub fn claude_draft(lines: &[wakterm_term::Line]) -> Option<String> {
 
 /// The index of the line that starts Claude's input box: `❯` and a space
 /// right after a horizontal rule.
-fn claude_prompt_row(lines: &[wakterm_term::Line]) -> Option<usize> {
+pub(crate) fn claude_prompt_row(lines: &[wakterm_term::Line]) -> Option<usize> {
     let is_rule = |line: &wakterm_term::Line| line.as_str().trim_start().starts_with('─');
     (1..lines.len()).rev().find(|&index| {
         is_rule(&lines[index - 1])
@@ -5739,6 +5761,62 @@ mod test {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_claude_with_no_session_record_is_not_given_another_claudes_session() {
+        use std::os::unix::process::CommandExt;
+        let _env_lock = env_lock();
+        let temp = TempDir::new().unwrap();
+        let cwd = "/tmp/claude-unrecorded";
+        let projects = temp.path().join("projects");
+        let project = projects.join("-tmp-claude-unrecorded");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(temp.path().join("sessions")).unwrap();
+        set_env_path("WAKTERM_AGENT_CLAUDE_DIR", &projects);
+        let mut child = std::process::Command::new("sleep")
+            .arg0("claude")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let process = LocalProcessInfo::with_root_pid(child.id()).unwrap();
+        let metadata = AgentMetadata {
+            agent_id: "claude-unrecorded".to_string(),
+            name: "claude".to_string(),
+            launch_cmd: "claude".to_string(),
+            declared_cwd: cwd.to_string(),
+            adopted_pid: Some(process.pid),
+            adopted_start_time: Some(process.start_time),
+            created_at: Utc::now(),
+            repo_root: None,
+            worktree: None,
+            branch: None,
+            managed_checkout: false,
+            launch_supervisor: None,
+            codex_app_server: None,
+        };
+        let mut runtime = AgentRuntimeSnapshot::new(&metadata);
+        runtime.alive = true;
+        runtime.foreground_process_name = Some("claude".to_string());
+        runtime.observer_started_at = Some(Utc::now() - chrono::Duration::seconds(60));
+        // Another Claude in the same project writes its transcript while
+        // this one, which has no record of its session, is followed.
+        let other = "e93ed7a7-25e2-4013-9c1e-9b4151aa5ed4";
+        fs::write(
+            project.join(format!("{other}.jsonl")),
+            serde_json::json!({"type":"user","uuid":"u","sessionId":other,"cwd":cwd,
+                "timestamp": Utc::now(),"message":{"role":"user","content":"hi"}})
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+        refresh_runtime_from_harness(&mut runtime, &metadata);
+        let _ = child.kill();
+        let _ = child.wait();
+        remove_env_var("WAKTERM_AGENT_CLAUDE_DIR");
+
+        assert_eq!(runtime.session_path, None);
     }
 
     #[test]

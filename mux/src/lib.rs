@@ -3848,21 +3848,27 @@ impl Mux {
         let _ = self.auto_adopt_candidate(candidate, runtime);
     }
 
-    /// Whether a detected agent with no session yet is an agy waiting for
-    /// its first message: its process has run for `FIRST_MESSAGE_WAIT` and
-    /// shows agy's empty, idle input box. agy creates its conversation, and
-    /// the lock that confirms it, only with the first message, so such an
-    /// agent is adopted with no session, as a restored agent that never
-    /// started one is, and confirmed once the conversation appears.
-    fn agent_waits_for_first_message(
+    /// Whether a detected agent with no session is adopted without one, as
+    /// a restored agent that never started one is: its process has run for
+    /// `SESSION_WAIT` and shows its harness's empty input box.
+    ///
+    /// - agy creates its conversation, and the lock that confirms it, only
+    ///   with the first message, so an agy waiting for it, idle, has none
+    ///   until then, and is confirmed once the conversation appears.
+    /// - Claude records each process's session as it starts, so one with no
+    ///   record by then, as when its disk was full, shows no session of its
+    ///   own, and is followed as an agent without one.
+    fn agent_adoptable_without_session(
         &self,
         pane_id: PaneId,
         runtime: &AgentRuntimeSnapshot,
         pid: Option<u32>,
         start_time: Option<u64>,
     ) -> bool {
-        const FIRST_MESSAGE_WAIT: Duration = Duration::from_secs(10);
-        if runtime.harness != AgentHarness::Agy || runtime.session_path.is_some() {
+        const SESSION_WAIT: Duration = Duration::from_secs(10);
+        if !matches!(runtime.harness, AgentHarness::Agy | AgentHarness::Claude)
+            || runtime.session_path.is_some()
+        {
             return false;
         }
         #[cfg(target_os = "linux")]
@@ -3874,7 +3880,7 @@ impl Mux {
         };
         if !started
             .and_then(|started| started.elapsed().ok())
-            .is_some_and(|age| age >= FIRST_MESSAGE_WAIT)
+            .is_some_and(|age| age >= SESSION_WAIT)
         {
             return false;
         }
@@ -3884,8 +3890,14 @@ impl Mux {
         let dims = pane.get_dimensions();
         let top = dims.physical_top;
         let (_, lines) = pane.get_lines(top..top + dims.viewport_rows as isize);
-        crate::harness::agy::input_box(&lines)
-            .is_some_and(|state| state.idle && !state.working && state.text.is_empty())
+        match runtime.harness {
+            AgentHarness::Claude => {
+                crate::agent::claude_prompt_row(&lines).is_some()
+                    && crate::agent::claude_draft(&lines).is_none()
+            }
+            _ => crate::harness::agy::input_box(&lines)
+                .is_some_and(|state| state.idle && !state.working && state.text.is_empty()),
+        }
     }
 
     fn auto_adopt_state(&self, state: &DetectedAgentState) -> Option<Arc<AgentMetadata>> {
@@ -3912,7 +3924,7 @@ impl Mux {
             || candidate.foreground_pid.is_none()
             || candidate.process_start_time.is_none()
             || (runtime.session_path.is_none()
-                && !self.agent_waits_for_first_message(
+                && !self.agent_adoptable_without_session(
                     candidate.pane_id,
                     &runtime,
                     candidate.foreground_pid,
@@ -6372,7 +6384,7 @@ impl Mux {
             };
             if Self::agent_auto_adopt_on_confirmed_session_match()
                 && (state.runtime.session_path.is_some()
-                    || self.agent_waits_for_first_message(
+                    || self.agent_adoptable_without_session(
                         pane_id,
                         &state.runtime,
                         state.adopted_pid,
@@ -9175,6 +9187,7 @@ mod test {
 
     /// The title of a fake pane whose screen shows a Claude draft.
     const CLAUDE_DRAFT_TITLE: &str = "claude draft";
+    const CLAUDE_EMPTY_BOX_TITLE: &str = "claude empty box";
     /// A Claude pane whose input box shows the same text with the caret
     /// before it, so that nothing is typed there.
     const CLAUDE_STALE_BOX_TITLE: &str = "claude stale box";
@@ -9509,6 +9522,13 @@ mod test {
                         line("\u{276f}\u{a0}half a thought"),
                         line(&rule),
                     ],
+                );
+            }
+            if self.title == CLAUDE_EMPTY_BOX_TITLE {
+                let rule = "\u{2500}".repeat(8);
+                return (
+                    lines.start,
+                    vec![line(&rule), line("\u{276f}\u{a0}"), line(&rule)],
                 );
             }
             if self.title == DEVIN_IDLE_TITLE || self.title == DEVIN_WORKING_TITLE {
@@ -15245,6 +15265,101 @@ mod test {
             Some(session_path.as_str())
         );
         assert!(mux.get_agent_metadata_for_pane(pane_id).is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claude_with_no_session_record_is_adopted_without_another_claudes_session() {
+        let _test_lock = TEST_MUX_LOCK.lock();
+        let _executor = promise::spawn::SimpleExecutor::new();
+        let _env_lock = env_lock();
+        let temp = TempDir::new().unwrap();
+        // Claude keeps a record of each process's session, but this process
+        // has none, as when its disk was full as it started; the project's
+        // newest transcript belongs to another Claude.
+        let projects = temp.path().join("projects");
+        let project = projects.join("-tmp-unrecorded-claude");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(temp.path().join("sessions")).unwrap();
+        std::fs::write(
+            project.join("e93ed7a7-25e2-4013-9c1e-9b4151aa5ed4.jsonl"),
+            "{\"type\":\"user\",\"sessionId\":\"e93ed7a7-25e2-4013-9c1e-9b4151aa5ed4\"}\n",
+        )
+        .unwrap();
+        unsafe {
+            std::env::set_var("WAKTERM_AGENT_CLAUDE_DIR", &projects);
+        }
+        let domain = Arc::new(FakeDomain::new());
+        let mux = Arc::new(Mux::new(Some(Arc::clone(&domain) as Arc<dyn Domain>)));
+        Mux::set_mux(&mux);
+        let _guard = TestMuxGuard;
+        let _config = TestConfigGuard::new_with_auto_adopt("attention", "🤖 ", true);
+        let size = TerminalSize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 800,
+            pixel_height: 480,
+            dpi: 96,
+        };
+        let window_id = *mux.new_empty_window(Some(DEFAULT_WORKSPACE.to_string()), None);
+        let old = (
+            1,
+            LocalProcessInfo::with_root_pid(1)
+                .expect("pid 1")
+                .start_time,
+        );
+        let pane = FakePane::new_detected_as(
+            183,
+            size,
+            domain.id,
+            CLAUDE_EMPTY_BOX_TITLE,
+            "/tmp/unrecorded-claude",
+            "claude",
+            &["claude"],
+            old,
+        );
+        let tab = Arc::new(Tab::new(&size));
+        tab.assign_pane(&pane);
+        mux.add_tab_and_active_pane(&tab).unwrap();
+        mux.add_tab_to_window(&tab, window_id).unwrap();
+
+        let agents = mux.list_agents();
+        let agent = agents
+            .iter()
+            .find(|agent| agent.pane_id == pane.pane_id())
+            .expect("the Claude pane is listed");
+        assert!(matches!(agent.origin, AgentOrigin::Adopted));
+        assert_eq!(agent.runtime.session_path, None);
+
+        // The other Claude goes on writing its transcript while this one is
+        // followed; it is still not taken for this one's session.
+        std::thread::sleep(Duration::from_millis(20));
+        let mut other = std::fs::OpenOptions::new()
+            .append(true)
+            .open(project.join("e93ed7a7-25e2-4013-9c1e-9b4151aa5ed4.jsonl"))
+            .unwrap();
+        std::io::Write::write_all(
+            &mut other,
+            b"{\"type\":\"assistant\",\"sessionId\":\"e93ed7a7-25e2-4013-9c1e-9b4151aa5ed4\"}\n",
+        )
+        .unwrap();
+        drop(other);
+        mux.refresh_agent_runtime_for_pane_with_update(
+            pane.pane_id(),
+            false,
+            AgentRefreshPolicy::Immediate,
+            |_| {},
+        );
+        unsafe {
+            std::env::remove_var("WAKTERM_AGENT_CLAUDE_DIR");
+        }
+        let runtime = mux
+            .agent_runtime_by_pane
+            .read()
+            .get(&pane.pane_id())
+            .cloned()
+            .expect("the agent has a runtime");
+        assert_eq!(runtime.session_path, None);
     }
 
     #[cfg(target_os = "linux")]
