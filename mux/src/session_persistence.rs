@@ -311,6 +311,11 @@ fn build_saved_session(mux: &Mux) -> SavedSession {
         }
     }
 
+    drop_duplicate_sessions(
+        &mut agent_restore_intents,
+        &mut unrestorable_agents,
+        |pane_id| !mux.pending_agent_restores.read().contains_key(&pane_id),
+    );
     log_unrestorable_agents(unrestorable_agents);
 
     SavedSession {
@@ -376,6 +381,63 @@ fn collect_pane_tokens(mux: &Mux, node: &PaneNode, tokens: &mut HashMap<PaneId, 
 
 /// Collects the panes' restore intents, and the panes whose agent would be
 /// resumed but has no intent to resume it with.
+/// Keeps one agent per provider session. Where several restore intents name
+/// one session, the one `confirmed` says the agent's own process was seen
+/// to hold is kept; when not exactly one was, none is, so that no restore
+/// starts one session as two agents. Dropped agents are listed as
+/// unrestorable.
+fn drop_duplicate_sessions(
+    intents: &mut Vec<SavedAgentRestoreIntent>,
+    unrestorable: &mut BTreeSet<String>,
+    confirmed: impl Fn(PaneId) -> bool,
+) {
+    let key = |intent: &SavedAgentRestoreIntent| {
+        (
+            intent.harness().name().to_string(),
+            intent.session_id.clone(),
+        )
+    };
+    let mut by_session: HashMap<(String, String), Vec<PaneId>> = HashMap::new();
+    for intent in intents.iter().filter(|intent| !intent.fresh_launch) {
+        by_session
+            .entry(key(intent))
+            .or_default()
+            .push(intent.pane_id);
+    }
+    let mut dropped = BTreeSet::new();
+    for ((harness, session_id), panes) in by_session {
+        if panes.len() < 2 {
+            continue;
+        }
+        let holders = panes
+            .iter()
+            .copied()
+            .filter(|pane| confirmed(*pane))
+            .collect::<Vec<_>>();
+        for pane in panes {
+            if holders.len() != 1 || holders[0] != pane {
+                log::warn!(
+                    "not restoring the agent in pane {pane} from its {harness} session \
+                     {session_id}: another agent names the same session"
+                );
+                dropped.insert(pane);
+            }
+        }
+    }
+    intents.retain(|intent| {
+        let keep = !dropped.contains(&intent.pane_id);
+        if !keep {
+            unrestorable.insert(format!(
+                "{} (pane {}, {:?}, a session another agent names)",
+                intent.metadata.name,
+                intent.pane_id,
+                intent.harness()
+            ));
+        }
+        keep
+    });
+}
+
 fn collect_agent_restore_intents(
     mux: &Mux,
     node: &PaneNode,
@@ -441,7 +503,11 @@ fn started_no_session(mux: &Mux, pane_id: PaneId, metadata: &AgentMetadata) -> b
         .read()
         .get(&pane_id)
         .is_some_and(|runtime| {
-            runtime.observed_turn.is_none()
+            // An agent whose session Wakterm cannot follow, as a Claude with
+            // no record of it, may have a conversation; starting it again
+            // with its launch command would replace that silently.
+            runtime.observer_error.is_none()
+                && runtime.observed_turn.is_none()
                 && runtime.last_turn_completed_at.is_none()
                 && runtime
                     .session_path
@@ -739,10 +805,13 @@ pub async fn restore_session(domain: &Arc<dyn crate::domain::Domain>) -> anyhow:
     let mux = Mux::get();
     let config = config::configuration();
     let default_size = config.initial_size(0, None);
-    let restore_intents: HashMap<PaneId, SavedAgentRestoreIntent> = session
-        .agent_restore_intents
-        .iter()
-        .cloned()
+    // A saved file can name one session for two agents, as one written
+    // before saves kept one agent per session; neither is started from it,
+    // and each pane shows that its agent was not restored.
+    let mut saved_intents = session.agent_restore_intents.clone();
+    drop_duplicate_sessions(&mut saved_intents, &mut BTreeSet::new(), |_| false);
+    let restore_intents: HashMap<PaneId, SavedAgentRestoreIntent> = saved_intents
+        .into_iter()
         .map(|intent| (intent.pane_id, intent))
         .collect();
     let mut total_tabs = 0;
@@ -1477,6 +1546,60 @@ fn prepare_agent_restore(
 
 #[cfg(test)]
 mod test {
+    #[test]
+    fn two_agents_saved_with_one_session_are_not_both_restored() {
+        let intent = |pane_id, name: &str, session_id: &str| SavedAgentRestoreIntent {
+            pane_id,
+            harness: AgentHarness::Claude,
+            metadata: AgentMetadata {
+                agent_id: name.to_string(),
+                name: name.to_string(),
+                launch_cmd: "claude".to_string(),
+                declared_cwd: "/tmp".to_string(),
+                adopted_pid: None,
+                adopted_start_time: None,
+                created_at: chrono::Utc::now(),
+                repo_root: None,
+                worktree: None,
+                branch: None,
+                managed_checkout: false,
+                launch_supervisor: None,
+                codex_app_server: None,
+            },
+            session_id: session_id.to_string(),
+            attention_seen_at: None,
+            turn_interrupted: false,
+            fresh_launch: false,
+        };
+        let saved = || {
+            vec![
+                intent(1, "owner", "e93ed7a7-25e2-4013-9c1e-9b4151aa5ed4"),
+                intent(2, "copy", "e93ed7a7-25e2-4013-9c1e-9b4151aa5ed4"),
+                intent(3, "other", "c1f18a94-2cb9-4cf5-a34f-3911c493164e"),
+            ]
+        };
+        let panes = |intents: &[SavedAgentRestoreIntent]| {
+            intents
+                .iter()
+                .map(|intent| intent.pane_id)
+                .collect::<Vec<_>>()
+        };
+
+        // When saving, the agent whose own process holds the session keeps it.
+        let mut intents = saved();
+        let mut unrestorable = BTreeSet::new();
+        drop_duplicate_sessions(&mut intents, &mut unrestorable, |pane| pane == 1);
+        assert_eq!(panes(&intents), [1, 3]);
+        assert_eq!(unrestorable.len(), 1);
+
+        // From a saved file, which cannot say whose the session is, neither.
+        let mut intents = saved();
+        let mut unrestorable = BTreeSet::new();
+        drop_duplicate_sessions(&mut intents, &mut unrestorable, |_| false);
+        assert_eq!(panes(&intents), [3]);
+        assert_eq!(unrestorable.len(), 2);
+    }
+
     use super::*;
     use crate::agent::{AgentMetadata, CodexAppServerSession};
     use crate::client::{ClientId, ClientViewId};

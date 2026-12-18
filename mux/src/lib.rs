@@ -4253,9 +4253,46 @@ impl Mux {
         // Read before locking runtimes, which reading the pane must not nest
         // inside.
         let screen = self.agent_screen(update.pane_id, &update.runtime);
+        // Agent names by pane, read before runtimes, the order installing an
+        // agent takes their locks in.
+        let registered = self
+            .agent_metadata_by_pane
+            .read()
+            .iter()
+            .map(|(pane_id, metadata)| (*pane_id, metadata.name.clone()))
+            .collect::<HashMap<_, _>>();
 
         let (before_title, after_title, session_identity_changed) = {
             let mut runtime_by_pane = self.agent_runtime_by_pane.write();
+            // A session belongs to one agent: a registered agent is not given
+            // a session another live registered agent already follows, as a
+            // second process resuming it, or one matched to it for want of
+            // its own, would show.
+            let pane_id = update.pane_id;
+            let mut session_path = update.runtime.session_path;
+            let mut observer_error = update.runtime.observer_error;
+            if registered.contains_key(&pane_id) {
+                let holder = session_path.as_ref().and_then(|session| {
+                    runtime_by_pane.iter().find_map(|(other_pane, other)| {
+                        (*other_pane != pane_id
+                            && other.alive
+                            && other.session_path.as_ref() == Some(session))
+                        .then(|| {
+                            registered
+                                .get(other_pane)
+                                .map(|name| (*other_pane, name.clone()))
+                        })
+                        .flatten()
+                    })
+                });
+                if let Some((holder_pane, holder_name)) = holder {
+                    observer_error = Some(format!(
+                        "this agent's process shows the session agent {holder_name} in pane \
+                         {holder_pane} already follows, {}; one session is followed by one agent",
+                        session_path.take().unwrap_or_default()
+                    ));
+                }
+            }
             let Some(runtime) = runtime_by_pane.get_mut(&update.pane_id) else {
                 counter!("mux.agent_observer.refresh.dropped_missing_runtime.rate").increment(1);
                 return;
@@ -4267,14 +4304,14 @@ impl Mux {
             runtime.harness = update.runtime.harness;
             runtime.transport = update.runtime.transport;
             runtime.observed_at = update.runtime.observed_at;
-            runtime.session_path = update.runtime.session_path;
+            runtime.session_path = session_path;
             runtime.progress_summary = update.runtime.progress_summary;
             runtime.harness_mode = update.runtime.harness_mode;
             runtime.turn_phase = update.runtime.turn_phase;
             runtime.turn_state = update.runtime.turn_state;
             runtime.last_turn_completed_at = update.runtime.last_turn_completed_at;
             runtime.observed_turn = update.runtime.observed_turn;
-            runtime.observer_error = update.runtime.observer_error;
+            runtime.observer_error = observer_error;
             // Derived from this observation, so that a dialog that closed
             // no longer marks the agent as waiting for an approval.
             runtime.attention_reason = update.runtime.attention_reason;
@@ -4861,9 +4898,19 @@ impl Mux {
         let turn_stopped = agent::turn_running(runtime)
             && runtime.turn_phase.as_deref() != Some(crate::harness::agy::BACKGROUND_TASK_PHASE)
             && self.harness_idle_on_screen(&runtime.harness, pane_id);
+        // Read only for a Claude with no record of its session, which the
+        // screen tells apart: still starting, or past its startup prompts.
+        let claude_input_box = runtime.turn_phase.as_deref() == Some(agent::CLAUDE_STARTING_PHASE)
+            && self.get_pane(pane_id).is_some_and(|pane| {
+                let dims = pane.get_dimensions();
+                let top = dims.physical_top;
+                let (_, lines) = pane.get_lines(top..top + dims.viewport_rows as isize);
+                agent::claude_prompt_row(&lines).is_some()
+            });
         agent::AgentScreen {
             turn_stopped,
             waiting_for_first_input: self.waiting_for_first_input(pane_id, runtime),
+            claude_input_box,
         }
     }
 
@@ -11850,6 +11897,94 @@ mod test {
         let idle = observe(2, "idle");
         assert_eq!(idle.attention_reason, None);
         assert_eq!(idle.status, crate::agent::AgentStatus::Idle);
+    }
+
+    #[test]
+    fn a_registered_agent_is_not_given_a_session_another_agent_follows() {
+        let _test_lock = TEST_MUX_LOCK.lock();
+        let _executor = promise::spawn::SimpleExecutor::new();
+        let domain = Arc::new(FakeDomain::new());
+        let mux = Arc::new(Mux::new(Some(Arc::clone(&domain) as Arc<dyn Domain>)));
+        Mux::set_mux(&mux);
+        let _guard = TestMuxGuard;
+        let size = TerminalSize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 800,
+            pixel_height: 480,
+            dpi: 96,
+        };
+        let window_id = *mux.new_empty_window(Some(DEFAULT_WORKSPACE.to_string()), None);
+        let mut panes = Vec::new();
+        for (id, name) in [(144, "first"), (145, "second")] {
+            let tab = Arc::new(Tab::new(&size));
+            let pane = FakePane::new(id, size, domain.id);
+            tab.assign_pane(&pane);
+            mux.add_tab_and_active_pane(&tab).unwrap();
+            mux.add_tab_to_window(&tab, window_id).unwrap();
+            mux.set_agent_metadata(pane.pane_id(), sample_agent_metadata(name))
+                .unwrap();
+            panes.push(pane.pane_id());
+        }
+        let session = "/tmp/shared-claude-session.jsonl";
+        let observe = |pane_id| {
+            mux.apply_agent_observer_update(AgentObserverUpdate {
+                pane_id,
+                generation: 1,
+                process: mux.observed_process(pane_id),
+                runtime: AgentRuntimeSnapshot {
+                    harness: crate::agent::AgentHarness::Claude,
+                    transport: crate::agent::AgentTransport::ObservedPty,
+                    status: crate::agent::AgentStatus::Idle,
+                    turn_state: crate::agent::AgentTurnState::WaitingOnUser,
+                    alive: true,
+                    foreground_process_name: Some("claude".to_string()),
+                    tty_name: None,
+                    last_input_at: None,
+                    last_output_at: None,
+                    last_progress_at: None,
+                    last_turn_completed_at: None,
+                    observed_turn: None,
+                    observed_at: Utc::now(),
+                    session_path: Some(session.to_string()),
+                    progress_summary: None,
+                    harness_mode: None,
+                    turn_phase: None,
+                    attention_reason: None,
+                    terminal_progress: wakterm_term::Progress::None,
+                    observer_error: None,
+                    background_job: None,
+                    observer_started_at: None,
+                    last_harness_refresh_at: None,
+                },
+                queue_delay: Duration::ZERO,
+                refresh_elapsed: Duration::ZERO,
+                schedule_trailing_refresh: false,
+                observed_stamps: None,
+            });
+            mux.agent_runtime_by_pane
+                .read()
+                .get(&pane_id)
+                .cloned()
+                .unwrap()
+        };
+
+        let first = observe(panes[0]);
+        assert_eq!(first.session_path.as_deref(), Some(session));
+        assert_eq!(first.observer_error, None);
+        // A second agent shown the same session keeps none, and says whose
+        // it is; the first keeps it.
+        let second = observe(panes[1]);
+        assert_eq!(second.session_path, None);
+        assert!(
+            second
+                .observer_error
+                .as_deref()
+                .is_some_and(|error| error.contains("agent first")),
+            "{:?}",
+            second.observer_error
+        );
+        assert_eq!(observe(panes[0]).session_path.as_deref(), Some(session));
     }
 
     #[test]

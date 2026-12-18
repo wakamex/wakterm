@@ -1543,6 +1543,11 @@ pub fn derive_runtime_status(runtime: &AgentRuntimeSnapshot) -> AgentStatus {
 
 pub(crate) const CLAUDE_WAITING_PHASE_PREFIX: &str = "waiting for ";
 
+/// The phase of a Claude with no record of its session yet, which it
+/// writes once its startup prompts are answered.
+pub(crate) const CLAUDE_STARTING_PHASE: &str =
+    "waiting for Claude to finish starting; a startup prompt may have the keyboard";
+
 /// Why typed input would not reach the harness's prompt: a dialog or
 /// question has the keyboard.
 pub fn input_blocked_reason(runtime: &AgentRuntimeSnapshot) -> Option<String> {
@@ -1669,6 +1674,9 @@ pub struct AgentScreen {
     /// The harness has no session yet and its screen shows it waiting for
     /// input.
     pub waiting_for_first_input: bool,
+    /// The screen shows Claude's input box, which it draws only past its
+    /// startup prompts.
+    pub claude_input_box: bool,
 }
 
 impl AgentScreen {
@@ -1680,6 +1688,19 @@ impl AgentScreen {
         }
         if self.waiting_for_first_input {
             mark_waiting_for_first_input(runtime);
+        }
+        // A Claude past its startup prompts with no record of its session
+        // never writes one: it lost it, as when its disk was full as it
+        // started. Wakterm can neither follow nor restore its conversation.
+        if self.claude_input_box && runtime.turn_phase.as_deref() == Some(CLAUDE_STARTING_PHASE) {
+            runtime.turn_phase = None;
+            runtime.turn_state = AgentTurnState::Unknown;
+            runtime.observer_error = Some(
+                "Claude has no record of this process's session, as when its disk was full as \
+                 it started, so Wakterm cannot follow or restore its conversation; restart it \
+                 to have one"
+                    .to_string(),
+            );
         }
     }
 }
@@ -2011,9 +2032,7 @@ pub(crate) fn refresh_runtime_from_harness_with_expected_session(
         && claude_session_record_missing(metadata)
     {
         runtime.turn_state = AgentTurnState::WaitingOnUser;
-        runtime.turn_phase = Some(format!(
-            "{CLAUDE_WAITING_PHASE_PREFIX}Claude to finish starting; a startup prompt may have the keyboard"
-        ));
+        runtime.turn_phase = Some(CLAUDE_STARTING_PHASE.to_string());
     }
 
     if matches!(runtime.harness, AgentHarness::Unknown) {
@@ -3284,8 +3303,9 @@ fn claude_session_owned_by_process(
 }
 
 /// Whether the agent's Claude process is known, outside a sandbox, and
-/// this Claude keeps a record of each process's session, of which the
-/// process has none.
+/// this Claude keeps a record of each process's session, where the caller
+/// found none valid for the process: missing, or left empty or cut off, as
+/// when its disk was full.
 fn claude_process_unrecorded(metadata: &AgentMetadata) -> bool {
     let (Some(pid), Some(_)) = (metadata.adopted_pid, metadata.adopted_start_time) else {
         return false;
@@ -3295,7 +3315,7 @@ fn claude_process_unrecorded(metadata: &AgentMetadata) -> bool {
     }
     claude_sessions_root_for(Some(pid))
         .and_then(|root| root.parent().map(|home| home.join("sessions")))
-        .is_some_and(|sessions| sessions.is_dir() && !sessions.join(format!("{pid}.json")).exists())
+        .is_some_and(|sessions| sessions.is_dir())
 }
 
 fn observe_claude(
@@ -5761,6 +5781,51 @@ mod test {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn a_claude_past_its_startup_prompts_without_a_record_is_shown_degraded() {
+        let metadata = AgentMetadata {
+            agent_id: "claude-degraded".to_string(),
+            name: "claude".to_string(),
+            launch_cmd: "claude".to_string(),
+            declared_cwd: "/tmp".to_string(),
+            adopted_pid: None,
+            adopted_start_time: None,
+            created_at: Utc::now(),
+            repo_root: None,
+            worktree: None,
+            branch: None,
+            managed_checkout: false,
+            launch_supervisor: None,
+            codex_app_server: None,
+        };
+        let starting = || {
+            let mut runtime = AgentRuntimeSnapshot::new(&metadata);
+            runtime.turn_state = AgentTurnState::WaitingOnUser;
+            runtime.turn_phase = Some(CLAUDE_STARTING_PHASE.to_string());
+            runtime
+        };
+        let screen = |claude_input_box| AgentScreen {
+            turn_stopped: false,
+            waiting_for_first_input: false,
+            claude_input_box,
+        };
+
+        // A startup prompt on screen: still starting, input held.
+        let mut runtime = starting();
+        screen(false).apply(&mut runtime, None);
+        assert!(input_blocked_reason(&runtime).is_some());
+        assert_eq!(runtime.observer_error, None);
+
+        // Its input box on screen: it will never write a record.
+        let mut runtime = starting();
+        screen(true).apply(&mut runtime, None);
+        assert_eq!(runtime.turn_phase, None);
+        assert!(runtime
+            .observer_error
+            .as_deref()
+            .is_some_and(|error| error.contains("no record")));
     }
 
     #[test]
