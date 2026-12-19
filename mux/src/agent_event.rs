@@ -540,11 +540,15 @@ impl AgentEventStore {
             // The previous incarnation's turn ended with it, so input to the
             // new process starts a turn rather than steering that one.
             let mut cursor = state.cursor.take();
-            if let Some(ProviderCursor::Claude(cursor)) = cursor.as_mut() {
-                cursor.turn_open = false;
-                cursor.turn_error = None;
-                cursor.turn_local_command = false;
-                cursor.turn_refused = false;
+            match cursor.as_mut() {
+                Some(ProviderCursor::Claude(cursor)) => {
+                    cursor.turn_open = false;
+                    cursor.turn_error = None;
+                    cursor.turn_local_command = false;
+                    cursor.turn_refused = false;
+                }
+                Some(ProviderCursor::Devin(cursor)) => cursor.turn_open = false,
+                _ => {}
             }
             state = ProjectionState {
                 cursor,
@@ -1992,7 +1996,11 @@ fn project_provider_events(
         AgentHarness::Devin => {
             let failures = crate::harness::devin::parse_session_url(session_path)
                 .map(|(db_path, _)| {
-                    crate::harness::devin::prompt_failures(&db_path, metadata.adopted_pid)
+                    crate::harness::devin::turn_failures(
+                        &db_path,
+                        metadata.adopted_pid,
+                        metadata.adopted_start_time,
+                    )
                 })
                 .unwrap_or_default();
             project_devin(session_path, cursor, &failures)
@@ -5839,6 +5847,106 @@ mod tests {
             .events
             .iter()
             .any(|event| event.kind == AgentEventKind::TurnStarted));
+    }
+
+    #[test]
+    fn input_to_a_resumed_devin_process_starts_a_turn_that_ends_with_its_reply() {
+        use crate::harness::devin::{conversation, latest_turn, open, PromptFailure, TurnEnd};
+        let temp = TempDir::new().unwrap();
+        let db = temp.path().join("sessions.db");
+        let mut fixture =
+            crate::harness::devin::fixture::Fixture::create(&db, "dirt-walk", "/code/ghost");
+        let message = |id: &str, role: &str, time: &str| {
+            serde_json::json!({"message_id": id, "role": role, "content": id, "tool_calls": [],
+                "metadata": {"is_user_input": role == "user", "finish_reason": "stop",
+                    "created_at": format!("2026-12-19T{time}Z")}})
+        };
+        let store = AgentEventStore::new(temp.path().join("events.sqlite3"));
+        let mut metadata = metadata("devin");
+        let observe = |metadata: &AgentMetadata| {
+            let session = crate::harness::devin::session_url(&db, "dirt-walk");
+            store
+                .observe_agent(metadata, &runtime(metadata, AgentHarness::Devin, session))
+                .unwrap();
+        };
+        observe(&metadata);
+        fixture.push(message("interrupted", "user", "18:51:08"));
+        observe(&metadata);
+
+        // The process is replaced while the turn runs, and the resumed one
+        // is asked to continue.
+        let restarted = PromptFailure {
+            at: "2026-12-19T18:53:14Z".parse().unwrap(),
+            detail: String::new(),
+        };
+        let latest = || {
+            let messages = conversation(&open(&db).unwrap(), "dirt-walk").unwrap();
+            let turn = latest_turn(&messages, std::slice::from_ref(&restarted)).unwrap();
+            (messages[turn.start].message_id.clone().unwrap(), turn.end)
+        };
+        assert_eq!(
+            latest(),
+            (
+                "interrupted".to_string(),
+                Some(TurnEnd::Failed(restarted.at))
+            )
+        );
+        metadata.adopted_pid = Some(43);
+        fixture.push(message("continue", "user", "18:53:33"));
+        observe(&metadata);
+        assert_eq!(latest(), ("continue".to_string(), None));
+        fixture.push(message("done", "assistant", "18:54:49"));
+        observe(&metadata);
+
+        let turns = store
+            .read_page(0, 100)
+            .unwrap()
+            .events
+            .into_iter()
+            .filter(|event| {
+                matches!(
+                    event.kind,
+                    AgentEventKind::TurnStarted | AgentEventKind::TurnFinal
+                )
+            })
+            .map(|event| {
+                let turn = event.turn_id.unwrap();
+                let turn = turn.strip_prefix("dirt-walk:").unwrap().to_string();
+                (event.kind, turn, event.outcome)
+            })
+            .collect::<Vec<_>>();
+        use AgentEventKind::{TurnFinal, TurnStarted};
+        let outcome = |outcome: &str| Some(outcome.to_string());
+        assert_eq!(
+            turns,
+            [
+                (TurnStarted, "interrupted".to_string(), None),
+                (TurnFinal, "interrupted".to_string(), outcome("aborted")),
+                (TurnStarted, "continue".to_string(), None),
+                (TurnFinal, "continue".to_string(), outcome("completed")),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_devin_process_starting_ends_the_turns_before_it() {
+        let temp = TempDir::new().unwrap();
+        let pid = std::process::id();
+        let start = procinfo::LocalProcessInfo::with_root_pid(pid)
+            .unwrap()
+            .start_time;
+        let ends = crate::harness::devin::turn_failures(
+            &temp.path().join("sessions.db"),
+            Some(pid),
+            Some(start),
+        );
+        assert_eq!(ends.len(), 1);
+        let started: DateTime<Utc> = crate::agent::linux_process_started_at(Some(pid), Some(start))
+            .unwrap()
+            .into();
+        assert!((ends[0].at - started).num_milliseconds().abs() < 5);
+        assert!(ends[0].at <= Utc::now());
     }
 
     #[test]

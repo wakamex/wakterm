@@ -1960,6 +1960,7 @@ pub(crate) fn refresh_runtime_from_harness_with_expected_session(
             runtime.session_path.as_deref(),
             runtime.observer_started_at,
             metadata.adopted_pid,
+            metadata.adopted_start_time,
             expected_session
                 .filter(|expected| expected.harness == AgentHarness::Devin)
                 .map(|expected| expected.session_id.as_str()),
@@ -6683,7 +6684,7 @@ mod test {
         );
         set_env_path("WAKTERM_AGENT_DEVIN_DB", &db);
         let observe = || {
-            crate::harness::devin::observe("/code/concord", None, None, None, None)
+            crate::harness::devin::observe("/code/concord", None, None, None, None, None)
                 .unwrap()
                 .unwrap()
         };
@@ -6744,7 +6745,7 @@ mod test {
         );
         set_env_path("WAKTERM_AGENT_DEVIN_DB", &db);
         let observe = || {
-            crate::harness::devin::observe("/code/concord", None, None, None, None)
+            crate::harness::devin::observe("/code/concord", None, None, None, None, None)
                 .unwrap()
                 .unwrap()
         };
@@ -6784,9 +6785,10 @@ mod test {
         fixture.user("u2", "Run `sleep 60; echo done` and reply done");
         fixture.tool_step("a3");
         fixture.interrupt("i1");
-        let interrupted = crate::harness::devin::observe("/code/concord", None, None, None, None)
-            .unwrap()
-            .unwrap();
+        let interrupted =
+            crate::harness::devin::observe("/code/concord", None, None, None, None, None)
+                .unwrap()
+                .unwrap();
         remove_env_var("WAKTERM_AGENT_DEVIN_DB");
         assert_eq!(interrupted.turn_state, AgentTurnState::WaitingOnUser);
         assert_eq!(interrupted.turn_phase.as_deref(), Some("aborted"));
@@ -6805,11 +6807,12 @@ mod test {
             )
             .unwrap();
         set_env_path("WAKTERM_AGENT_DEVIN_DB", &db);
-        let newest = crate::harness::devin::observe("/code/concord", None, None, None, None)
+        let newest = crate::harness::devin::observe("/code/concord", None, None, None, None, None)
             .unwrap()
             .unwrap();
         let expected = crate::harness::devin::observe(
             "/code/concord",
+            None,
             None,
             None,
             None,

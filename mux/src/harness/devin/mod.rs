@@ -177,7 +177,8 @@ fn descends_from(pid: u32, ancestor: u32) -> bool {
     pid == ancestor
 }
 
-/// A prompt Devin gave up on, which ended its turn without a reply.
+/// What ended the running turn without a reply and without a record in the
+/// database: a prompt Devin gave up on, or the exit of its process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PromptFailure {
     pub at: DateTime<Utc>,
@@ -243,9 +244,34 @@ impl LogReader {
     }
 }
 
+/// What ended turns of the Devin process `pid`, which started at
+/// `start_time`, oldest first. A turn from before the process started ended
+/// with the process that ran it, so input to this one starts a turn.
+pub(crate) fn turn_failures(
+    db_path: &Path,
+    pid: Option<u32>,
+    start_time: Option<u64>,
+) -> Vec<PromptFailure> {
+    #[cfg(target_os = "linux")]
+    let started = crate::agent::linux_process_started_at(pid, start_time);
+    #[cfg(not(target_os = "linux"))]
+    let started = {
+        let _ = start_time;
+        None::<std::time::SystemTime>
+    };
+    started
+        .map(|started| PromptFailure {
+            at: started.into(),
+            detail: "The Devin process running the turn exited.".to_string(),
+        })
+        .into_iter()
+        .chain(prompt_failures(db_path, pid))
+        .collect()
+}
+
 /// The prompts the worker of the Devin process `pid` gave up on, oldest
 /// first. None can be read without a live worker or its log.
-pub(crate) fn prompt_failures(db_path: &Path, pid: Option<u32>) -> Vec<PromptFailure> {
+fn prompt_failures(db_path: &Path, pid: Option<u32>) -> Vec<PromptFailure> {
     static READERS: Mutex<BTreeMap<PathBuf, LogReader>> = Mutex::new(BTreeMap::new());
     let Some(log) = pid
         .and_then(worker_of)
@@ -513,6 +539,7 @@ pub(crate) fn observe(
     preferred_session: Option<&str>,
     updated_after: Option<DateTime<Utc>>,
     adopted_pid: Option<u32>,
+    adopted_start_time: Option<u64>,
     expected_session: Option<&str>,
 ) -> anyhow::Result<Option<crate::agent::HarnessObservation>> {
     let Some(db_path) = db_path_for(adopted_pid) else {
@@ -540,7 +567,7 @@ pub(crate) fn observe(
     };
     let messages = conversation(&connection, &session_id)?;
     let session_path = Some(session_url(&db_path, &session_id));
-    let failures = prompt_failures(&db_path, adopted_pid);
+    let failures = turn_failures(&db_path, adopted_pid, adopted_start_time);
     let Some(turn) = latest_turn(&messages, &failures) else {
         return Ok(Some(crate::agent::HarnessObservation {
             session_path,
