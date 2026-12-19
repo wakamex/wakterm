@@ -1989,7 +1989,14 @@ fn project_provider_events(
         AgentHarness::Claude => project_claude(Path::new(session_path), cursor, metadata),
         AgentHarness::Gemini => project_gemini(Path::new(session_path), cursor),
         AgentHarness::Opencode | AgentHarness::Zcode => project_opencode(session_path, cursor),
-        AgentHarness::Devin => project_devin(session_path, cursor),
+        AgentHarness::Devin => {
+            let failures = crate::harness::devin::parse_session_url(session_path)
+                .map(|(db_path, _)| {
+                    crate::harness::devin::prompt_failures(&db_path, metadata.adopted_pid)
+                })
+                .unwrap_or_default();
+            project_devin(session_path, cursor, &failures)
+        }
         AgentHarness::Muse => project_muse(Path::new(session_path), cursor, metadata),
         AgentHarness::Endchat => bail!("endchat has no provider event projection yet"),
         AgentHarness::Unknown => bail!("unknown harness has no provider event projection"),
@@ -3208,12 +3215,13 @@ fn project_opencode(
 fn project_devin(
     session_path: &str,
     cursor: Option<ProviderCursor>,
+    failures: &[crate::harness::devin::PromptFailure],
 ) -> anyhow::Result<ProjectedEvents> {
     let cursor = match cursor {
         Some(ProviderCursor::Devin(cursor)) => Some(cursor),
         _ => None,
     };
-    let (cursor, events) = crate::harness::devin::project(session_path, cursor)?;
+    let (cursor, events) = crate::harness::devin::project(session_path, cursor, failures)?;
     Ok(ProjectedEvents {
         cursor: ProviderCursor::Devin(cursor),
         events,
@@ -3231,7 +3239,7 @@ pub(crate) fn devin_turn_ids_for_test(
     session_path: &str,
     cursor: Option<DevinTestCursor>,
 ) -> (Vec<String>, DevinTestCursor) {
-    let projected = project_devin(session_path, cursor.map(|cursor| cursor.0)).unwrap();
+    let projected = project_devin(session_path, cursor.map(|cursor| cursor.0), &[]).unwrap();
     let turns = projected
         .events
         .iter()
@@ -3370,12 +3378,12 @@ mod tests {
             "almondine-continent",
             "/code/concord",
         );
-        let cursor = project_devin(&session, None).unwrap().cursor;
+        let cursor = project_devin(&session, None, &[]).unwrap().cursor;
         fixture.user("u1", "Run `sleep 60; echo done` and reply done");
         fixture.tool_step("a1");
         fixture.interrupt("i1");
         let turn = Some("almondine-continent:u1".to_string());
-        let events = project_devin(&session, Some(cursor)).unwrap().events;
+        let events = project_devin(&session, Some(cursor), &[]).unwrap().events;
         let finals: Vec<_> = events
             .iter()
             .filter(|event| event.kind == AgentEventKind::TurnFinal)
@@ -3390,11 +3398,11 @@ mod tests {
         assert_eq!(finals, vec![(turn, Some("aborted".to_string()), None)]);
 
         // Denying a permission ends the turn the same way.
-        let cursor = project_devin(&session, None).unwrap().cursor;
+        let cursor = project_devin(&session, None, &[]).unwrap().cursor;
         fixture.user("u2", "Run `mkdir d1`");
         fixture.tool_step("a2");
         fixture.reject("r1");
-        let events = project_devin(&session, Some(cursor)).unwrap().events;
+        let events = project_devin(&session, Some(cursor), &[]).unwrap().events;
         assert!(events
             .iter()
             .any(|event| event.kind == AgentEventKind::TurnFinal
@@ -3420,8 +3428,9 @@ mod tests {
             last_row_id: 0,
             current_turn_id: None,
             turn_open: false,
+            turn_input_at: None,
         });
-        let events = project_devin(&url, Some(start)).unwrap().events;
+        let events = project_devin(&url, Some(start), &[]).unwrap().events;
         let count = |kind: AgentEventKind| events.iter().filter(|event| event.kind == kind).count();
         let inputs = count(AgentEventKind::TurnStarted);
         assert!(inputs > 0);
@@ -3644,6 +3653,130 @@ mod tests {
     }
 
     #[test]
+    fn devin_failures_end_turns_and_injected_notes_are_not_its_replies() {
+        use crate::harness::devin::{conversation, latest_turn, open, PromptFailure, TurnEnd};
+        let temp = TempDir::new().unwrap();
+        let db = temp.path().join("sessions.db");
+        let session = crate::harness::devin::session_url(&db, "dirt-walk");
+        let mut fixture =
+            crate::harness::devin::fixture::Fixture::create(&db, "dirt-walk", "/code/ghost");
+        let at = |time: &str| format!("2026-12-19T{time}Z");
+        let user = |id: &str, time: &str| {
+            serde_json::json!({"message_id": id, "role": "user", "content": id,
+                "metadata": {"is_user_input": true, "created_at": at(time)}})
+        };
+        let reply = |id: &str, time: &str| {
+            serde_json::json!({"message_id": id, "role": "assistant", "content": id,
+                "tool_calls": [],
+                "metadata": {"finish_reason": "stop", "created_at": at(time)}})
+        };
+        let failure = |time: &str, detail: &str| PromptFailure {
+            at: at(time).parse().unwrap(),
+            detail: detail.to_string(),
+        };
+        let mut cursor = Some(project_devin(&session, None, &[]).unwrap().cursor);
+        let mut project = |failures: &[PromptFailure]| {
+            let projected = project_devin(&session, cursor.take(), failures).unwrap();
+            cursor = Some(projected.cursor);
+            projected
+                .events
+                .into_iter()
+                .filter(|event| event.kind != AgentEventKind::TurnStateChanged)
+                .map(|event| {
+                    let turn = event.turn_id.unwrap();
+                    (
+                        event.kind,
+                        turn.strip_prefix("dirt-walk:").unwrap().to_string(),
+                        event.reason.or(event.outcome),
+                        event.detail.or(event.text),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let event = |kind, turn: &str, reason: Option<&str>, text: Option<&str>| {
+            (
+                kind,
+                turn.to_string(),
+                reason.map(str::to_string),
+                text.map(str::to_string),
+            )
+        };
+        use AgentEventKind::{AssistantMessage, InputAccepted, TurnFinal, TurnStarted};
+
+        // A failure the database does not record ends the turn, once.
+        fixture.push(user("u1", "17:46:48.397"));
+        project(&[]);
+        let mut failures = vec![failure("17:46:58.946", "limit 1")];
+        assert_eq!(
+            project(&failures),
+            [event(
+                TurnFinal,
+                "u1",
+                Some("provider_error"),
+                Some("limit 1")
+            )]
+        );
+        assert_eq!(project(&failures), []);
+        let latest = |failures: &[PromptFailure]| {
+            let messages = conversation(&open(&db).unwrap(), "dirt-walk").unwrap();
+            latest_turn(&messages, failures).unwrap()
+        };
+        assert_eq!(latest(&failures).end, Some(TurnEnd::Failed(failures[0].at)));
+
+        // The next message starts a turn, which the earlier failure leaves
+        // running and its own ends.
+        fixture.push(user("u2", "17:49:24.481"));
+        let started = project(&failures);
+        assert_eq!(started[0].0, TurnStarted);
+        assert_eq!(started[0].1, "u2");
+        assert_eq!(started.len(), 2);
+        assert_eq!(latest(&failures).end, None);
+        failures.push(failure("17:49:26.400", "limit 2"));
+        assert_eq!(
+            project(&failures),
+            [event(
+                TurnFinal,
+                "u2",
+                Some("provider_error"),
+                Some("limit 2")
+            )]
+        );
+
+        // A stop hook's refusal is not Devin speaking. Devin works on, in a
+        // turn without user input, whose reply ends it.
+        fixture.push(user("u3", "17:51:42.354"));
+        fixture.push(reply("a3", "17:51:56.102"));
+        fixture.push(serde_json::json!({"message_id": "note", "role": "user",
+            "content": "nothing will start your next turn",
+            "metadata": {"is_user_input": null, "created_at": at("17:51:56.387"),
+                "telemetry": {"source": "system_note", "operation": "stop_prevention"}}}));
+        assert_eq!(
+            project(&failures),
+            [
+                event(TurnStarted, "u3", None, None),
+                event(InputAccepted, "u3", None, None),
+                event(AssistantMessage, "u3", None, Some("a3")),
+                event(TurnFinal, "u3", Some("completed"), Some("a3")),
+                event(TurnStarted, "note", None, None),
+            ]
+        );
+        let continued = latest(&failures);
+        assert_eq!((continued.user_messages, continued.end), (0, None));
+        // Any other note injected while the turn runs is not reported.
+        fixture.push(serde_json::json!({"message_id": "other", "role": "user",
+            "content": "continue", "metadata": {"created_at": at("17:52:00.000"),
+                "telemetry": {"source": "cache_keepalive", "operation": "continue_prompt"}}}));
+        fixture.push(reply("a4", "17:52:05.171"));
+        assert_eq!(
+            project(&failures),
+            [
+                event(AssistantMessage, "note", None, Some("a4")),
+                event(TurnFinal, "note", Some("completed"), Some("a4")),
+            ]
+        );
+    }
+
+    #[test]
     fn devin_projection_reports_input_steers_and_the_final_reply() {
         let temp = TempDir::new().unwrap();
         let db = temp.path().join("sessions.db");
@@ -3654,9 +3787,9 @@ mod tests {
             "/code/concord",
         );
         // A session observed before its first message is read from it.
-        let mut cursor = Some(project_devin(&session, None).unwrap().cursor);
+        let mut cursor = Some(project_devin(&session, None, &[]).unwrap().cursor);
         let mut project = |cursor: &mut Option<ProviderCursor>| {
-            let projected = project_devin(&session, cursor.take()).unwrap();
+            let projected = project_devin(&session, cursor.take(), &[]).unwrap();
             *cursor = Some(projected.cursor);
             projected
                 .events

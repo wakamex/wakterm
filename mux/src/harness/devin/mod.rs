@@ -13,6 +13,10 @@
 //! A running session holds `session_locks/<session id>.lock` next to the
 //! database, which names the process id of its `devin acp` worker, a child of
 //! the `devin` process in the pane.
+//!
+//! A turn that fails, as at a rate limit, leaves nothing in the database.
+//! The worker logs it, in `logs/devin_<start>_<worker pid>.log` next to the
+//! database: the error, then the refused `session/prompt` request it ends.
 
 pub mod prompt;
 
@@ -22,7 +26,10 @@ use chrono::{DateTime, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use url::Url;
 
 pub(crate) fn db_path() -> Option<PathBuf> {
@@ -170,6 +177,105 @@ fn descends_from(pid: u32, ancestor: u32) -> bool {
     pid == ancestor
 }
 
+/// A prompt Devin gave up on, which ended its turn without a reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PromptFailure {
+    pub at: DateTime<Utc>,
+    /// The error Devin showed.
+    pub detail: String,
+}
+
+/// What has been read of a worker's log, which grows to megabytes, so that
+/// each observation reads only what was added.
+#[derive(Default)]
+struct LogReader {
+    offset: u64,
+    error: Option<String>,
+    failures: Vec<PromptFailure>,
+}
+
+impl LogReader {
+    fn read(&mut self, path: &Path) -> std::io::Result<()> {
+        let mut file = std::fs::File::open(path)?;
+        if file.metadata()?.len() < self.offset {
+            *self = Self::default();
+        }
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = reader.read_until(b'\n', &mut line)?;
+            if line.last() != Some(&b'\n') {
+                return Ok(());
+            }
+            self.offset += read as u64;
+            self.line(&String::from_utf8_lossy(&line));
+        }
+    }
+
+    fn line(&mut self, line: &str) {
+        let Some((at, record)) = line.trim_end().split_once(' ') else {
+            return;
+        };
+        let record = record.trim_start();
+        if let Some(error) = record.strip_prefix("WARN chisel_core::translator: ACP: agent error (")
+        {
+            self.error = error
+                .split_once("): ")
+                .map(|(_, message)| message.to_string());
+        } else if record
+            .strip_prefix(
+                "WARN agent_client_protocol::jsonrpc::outgoing_actor: Sending error response ",
+            )
+            .is_some_and(|response| response.contains(" method=session/prompt "))
+        {
+            if let Ok(at) = DateTime::parse_from_rfc3339(at) {
+                self.failures.push(PromptFailure {
+                    at: at.with_timezone(&Utc),
+                    detail: self
+                        .error
+                        .take()
+                        .unwrap_or_else(|| "Devin stopped the turn with an error.".to_string()),
+                });
+            }
+        }
+    }
+}
+
+/// The prompts the worker of the Devin process `pid` gave up on, oldest
+/// first. None can be read without a live worker or its log.
+pub(crate) fn prompt_failures(db_path: &Path, pid: Option<u32>) -> Vec<PromptFailure> {
+    static READERS: Mutex<BTreeMap<PathBuf, LogReader>> = Mutex::new(BTreeMap::new());
+    let Some(log) = pid
+        .and_then(worker_of)
+        .and_then(|worker| log_of_worker(db_path, worker))
+    else {
+        return Vec::new();
+    };
+    let mut readers = READERS.lock().unwrap();
+    let reader = readers.entry(log.clone()).or_default();
+    if let Err(err) = reader.read(&log) {
+        log::debug!("reading Devin's log {}: {err}", log.display());
+    }
+    reader.failures.clone()
+}
+
+/// The newest log named for `worker`. Names start with the start time.
+fn log_of_worker(db_path: &Path, worker: u32) -> Option<PathBuf> {
+    let suffix = format!("_{worker}.log");
+    std::fs::read_dir(db_path.parent()?.join("logs"))
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(&suffix))
+        })
+        .max()
+}
+
 /// The newest session started in `cwd` that was active at or after
 /// `active_after`.
 pub(crate) fn newest_session_in(
@@ -201,6 +307,9 @@ pub(crate) struct Message {
     pub content: String,
     /// A message the user sent, rather than one Devin injected.
     pub user_input: bool,
+    /// Devin's note that a stop hook refused the end of the turn, after
+    /// which it works on without the user.
+    pub stop_refused: bool,
     /// An assistant message that ends its turn: it stopped and calls no
     /// tools.
     pub ends_turn: bool,
@@ -304,6 +413,11 @@ fn parse_message(
                 .and_then(|metadata| metadata.get("is_user_input"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+        stop_refused: role == "user"
+            && metadata
+                .and_then(|metadata| metadata.pointer("/telemetry/operation"))
+                .and_then(Value::as_str)
+                == Some("stop_prevention"),
         ends_turn: role == "assistant" && finish_reason == Some("stop") && !calls_tools,
         interrupted,
     })
@@ -383,6 +497,9 @@ pub(crate) struct Cursor {
     pub last_row_id: i64,
     pub current_turn_id: Option<String>,
     pub turn_open: bool,
+    /// When the turn last took input, which a failure that ends it follows.
+    #[serde(default)]
+    pub turn_input_at: Option<DateTime<Utc>>,
 }
 
 /// Observes a Devin session: the one whose lock the pane's Devin process
@@ -423,7 +540,8 @@ pub(crate) fn observe(
     };
     let messages = conversation(&connection, &session_id)?;
     let session_path = Some(session_url(&db_path, &session_id));
-    let Some(turn) = latest_turn(&messages) else {
+    let failures = prompt_failures(&db_path, adopted_pid);
+    let Some(turn) = latest_turn(&messages, &failures) else {
         return Ok(Some(crate::agent::HarnessObservation {
             session_path,
             progress_summary: None,
@@ -436,13 +554,25 @@ pub(crate) fn observe(
         }));
     };
     let user = &messages[turn.start];
-    let reply = turn.end.map(|end| &messages[end]);
+    let reply = match turn.end {
+        Some(TurnEnd::Message(end)) => Some(&messages[end]),
+        _ => None,
+    };
     let latest = messages.last().unwrap_or(user);
     let final_message = reply
         .filter(|reply| reply.ends_turn)
         .map(|reply| reply.content.trim().to_string())
         .filter(|text| !text.is_empty());
     let (outcome, turn_state, completed_at, turn_phase) = match reply {
+        None if matches!(turn.end, Some(TurnEnd::Failed(_))) => (
+            crate::agent::AgentObservedTurnOutcome::Aborted,
+            crate::agent::AgentTurnState::WaitingOnUser,
+            turn.end.and_then(|end| match end {
+                TurnEnd::Failed(at) => Some(at),
+                TurnEnd::Message(_) => None,
+            }),
+            "aborted",
+        ),
         Some(reply) if reply.interrupted => (
             crate::agent::AgentObservedTurnOutcome::Aborted,
             crate::agent::AgentTurnState::WaitingOnUser,
@@ -477,7 +607,9 @@ pub(crate) fn observe(
             completed_at,
             started_cursor: Some(user.row_id.max(0) as u64),
             latest_cursor: Some(latest.row_id.max(0) as u64),
-            primary_user_message_sha256: Some(crate::agent::message_sha256(&user.content)),
+            primary_user_message_sha256: user
+                .user_input
+                .then(|| crate::agent::message_sha256(&user.content)),
             user_message_count: turn.user_messages,
             final_message,
         }),
@@ -486,13 +618,16 @@ pub(crate) fn observe(
 
 /// Projects a Devin session's conversation. Each user input starts a turn,
 /// or, while one runs, steers it; the reply that stops without tool calls
-/// ends it. Messages compaction copied from earlier rows are skipped.
+/// ends it, as one of `failures` does without a reply. A refused stop starts
+/// a turn without user input. Messages compaction copied from earlier rows
+/// are skipped.
 /// The events in a Devin session since `cursor`, and where they end. A
 /// session read for the first time, or another session than the cursor's,
 /// starts from what it holds now, so its history is not reported again.
 pub(crate) fn project(
     session_path: &str,
     cursor: Option<Cursor>,
+    failures: &[PromptFailure],
 ) -> anyhow::Result<(Cursor, Vec<PendingEvent>)> {
     let (db_path, source_id) = parse_session_url(session_path)
         .with_context(|| format!("{session_path} does not name a Devin session"))?;
@@ -504,7 +639,7 @@ pub(crate) fn project(
         // now, so its history is not reported again. A session with no
         // messages yet is read from its first one.
         _ => {
-            let turn = latest_turn(&messages);
+            let turn = latest_turn(&messages, failures);
             return Ok((
                 Cursor {
                     source_id: source_id.clone(),
@@ -515,6 +650,7 @@ pub(crate) fn project(
                         .unwrap_or(0),
                     current_turn_id: turn.map(|turn| turn_id(&source_id, &messages[turn.start])),
                     turn_open: turn.is_some_and(|turn| turn.end.is_none()),
+                    turn_input_at: turn.map(|turn| turn.input_at),
                 },
                 Vec::new(),
             ));
@@ -522,7 +658,47 @@ pub(crate) fn project(
     };
     let seen_through = cursor.last_row_id;
     let mut events = Vec::new();
-    for message in &messages {
+    // A cursor stored before it kept the time takes it from the session.
+    if cursor.turn_input_at.is_none() {
+        cursor.turn_input_at = messages
+            .iter()
+            .filter(|message| message.row_id <= seen_through && message.user_input)
+            .map(|message| message.created_at)
+            .last();
+    }
+    for entry in timeline(&messages, failures) {
+        let message = match entry {
+            Entry::Message(_, message) => message,
+            Entry::Failure(failure) => {
+                let mut tracker = TurnTracker {
+                    open: cursor.turn_open,
+                    input_at: cursor.turn_input_at,
+                };
+                let ended = tracker.fail(failure.at);
+                cursor.turn_open = tracker.open;
+                if let Some(turn_id) = cursor.current_turn_id.clone().filter(|_| ended) {
+                    let key = format!("devin:{turn_id}:failed:{}", failure.at.timestamp_micros());
+                    let mut final_event = PendingEvent::new(
+                        format!("{key}:final"),
+                        AgentEventKind::TurnFinal,
+                        failure.at,
+                    );
+                    final_event.turn_id = Some(turn_id.clone());
+                    final_event.outcome = Some("aborted".to_string());
+                    final_event.reason = Some("provider_error".to_string());
+                    final_event.detail = Some(failure.detail.clone());
+                    let mut state = PendingEvent::new(
+                        format!("{key}:state"),
+                        AgentEventKind::TurnStateChanged,
+                        failure.at,
+                    );
+                    state.turn_id = Some(turn_id);
+                    state.turn_state = Some("waiting_on_user".to_string());
+                    events.extend([final_event, state]);
+                }
+                continue;
+            }
+        };
         if message.row_id <= seen_through {
             continue;
         }
@@ -535,9 +711,11 @@ pub(crate) fn project(
         let text = message.content.trim();
         let mut tracker = TurnTracker {
             open: cursor.turn_open,
+            input_at: cursor.turn_input_at,
         };
         let step = tracker.step(message);
         cursor.turn_open = tracker.open;
+        cursor.turn_input_at = tracker.input_at;
         match (step, cursor.current_turn_id.clone()) {
             (TurnStep::Steered, Some(turn_id)) => {
                 let sha256 = crate::agent::message_sha256(&message.content);
@@ -550,7 +728,10 @@ pub(crate) fn project(
                 ));
             }
             (TurnStep::Started | TurnStep::Steered, _) => {
-                let sha256 = crate::agent::message_sha256(&message.content);
+                // A refused stop is not input the user sent.
+                let sha256 = message
+                    .user_input
+                    .then(|| crate::agent::message_sha256(&message.content));
                 let turn_id = turn_id(&source_id, message);
                 cursor.current_turn_id = Some(turn_id.clone());
                 let mut started = PendingEvent::new(
@@ -559,14 +740,16 @@ pub(crate) fn project(
                     timestamp,
                 );
                 started.turn_id = Some(turn_id.clone());
-                started.input_sha256 = Some(sha256.clone());
-                let accepted = input_accepted(
-                    format!("{record_key}:input"),
-                    timestamp,
-                    Some(turn_id.clone()),
-                    sha256,
-                    AgentInputRole::Start,
-                );
+                started.input_sha256 = sha256.clone();
+                let accepted = sha256.map(|sha256| {
+                    input_accepted(
+                        format!("{record_key}:input"),
+                        timestamp,
+                        Some(turn_id.clone()),
+                        sha256,
+                        AgentInputRole::Start,
+                    )
+                });
                 let mut state = PendingEvent::new(
                     format!("{record_key}:state"),
                     AgentEventKind::TurnStateChanged,
@@ -574,13 +757,17 @@ pub(crate) fn project(
                 );
                 state.turn_id = Some(turn_id);
                 state.turn_state = Some("waiting_on_agent".to_string());
-                events.extend([started, accepted, state]);
+                events.push(started);
+                events.extend(accepted);
+                events.push(state);
             }
             (_, None) => {}
             (step, Some(turn_id)) => {
                 let ended = step == TurnStep::Ended;
-                // An interruption ends the turn without a reply.
-                if !message.interrupted && !text.is_empty() {
+                // Only Devin's own messages are its replies: an interruption
+                // ends the turn without one, and a user message that is not
+                // the user's input is a note Devin injected.
+                if message.role == "assistant" && !text.is_empty() {
                     let mut assistant = PendingEvent::new(
                         format!("{record_key}:message"),
                         AgentEventKind::AssistantMessage,
@@ -630,7 +817,8 @@ pub(crate) fn turn_id(session_id: &str, message: &Message) -> String {
 /// What a message does to the turn it arrives in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TurnStep {
-    /// A user message with no turn running starts one.
+    /// A user message with no turn running starts one, as does a refused
+    /// stop.
     Started,
     /// A user message while a turn runs steers it.
     Steered,
@@ -646,11 +834,14 @@ pub(crate) enum TurnStep {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TurnTracker {
     pub open: bool,
+    /// When the turn last took input.
+    pub input_at: Option<DateTime<Utc>>,
 }
 
 impl TurnTracker {
     pub(crate) fn step(&mut self, message: &Message) -> TurnStep {
-        if message.user_input {
+        if message.user_input || (message.stop_refused && !self.open) {
+            self.input_at = Some(message.created_at);
             if self.open {
                 TurnStep::Steered
             } else {
@@ -664,32 +855,83 @@ impl TurnTracker {
             TurnStep::Content
         }
     }
+
+    /// Whether a prompt Devin gave up on at `at` ends the running turn: one
+    /// from before the turn's latest input ended an earlier turn.
+    pub(crate) fn fail(&mut self, at: DateTime<Utc>) -> bool {
+        let ends = self.open && self.input_at.is_some_and(|input_at| at > input_at);
+        self.open &= !ends;
+        ends
+    }
 }
 
-/// The latest turn in a conversation: the index of the user message that
-/// started it, how many user messages it took, steers included, and the
-/// index of the message that ended it, if one has.
+/// A message, with its index, or a failure, in the order they happened.
+enum Entry<'a> {
+    Message(usize, &'a Message),
+    Failure(&'a PromptFailure),
+}
+
+/// The conversation with each failure placed before the first message
+/// written after it.
+fn timeline<'a>(messages: &'a [Message], failures: &'a [PromptFailure]) -> Vec<Entry<'a>> {
+    let mut failures = failures.iter().peekable();
+    let mut entries = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        while let Some(failure) = failures.next_if(|failure| failure.at < message.created_at) {
+            entries.push(Entry::Failure(failure));
+        }
+        entries.push(Entry::Message(index, message));
+    }
+    entries.extend(failures.map(Entry::Failure));
+    entries
+}
+
+/// The latest turn in a conversation: the index of the message that started
+/// it, how many user messages it took, steers included, when it last took
+/// input, and what ended it, if anything has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LatestTurn {
     pub start: usize,
     pub user_messages: u32,
-    pub end: Option<usize>,
+    pub input_at: DateTime<Utc>,
+    pub end: Option<TurnEnd>,
 }
 
-pub(crate) fn latest_turn(messages: &[Message]) -> Option<LatestTurn> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TurnEnd {
+    /// The message at this index.
+    Message(usize),
+    /// A prompt Devin gave up on at this time.
+    Failed(DateTime<Utc>),
+}
+
+pub(crate) fn latest_turn(messages: &[Message], failures: &[PromptFailure]) -> Option<LatestTurn> {
     let mut tracker = TurnTracker::default();
-    let mut latest = None;
-    for (index, message) in messages.iter().enumerate() {
+    let mut latest: Option<LatestTurn> = None;
+    for entry in timeline(messages, failures) {
+        let (index, message) = match entry {
+            Entry::Message(index, message) => (index, message),
+            Entry::Failure(failure) => {
+                if let (true, Some(turn)) = (tracker.fail(failure.at), latest.as_mut()) {
+                    turn.end = Some(TurnEnd::Failed(failure.at));
+                }
+                continue;
+            }
+        };
         match (tracker.step(message), latest.as_mut()) {
             (TurnStep::Started, _) => {
                 latest = Some(LatestTurn {
                     start: index,
-                    user_messages: 1,
+                    user_messages: u32::from(message.user_input),
+                    input_at: message.created_at,
                     end: None,
                 })
             }
-            (TurnStep::Steered, Some(turn)) => turn.user_messages += 1,
-            (TurnStep::Ended, Some(turn)) => turn.end = Some(index),
+            (TurnStep::Steered, Some(turn)) => {
+                turn.user_messages += 1;
+                turn.input_at = message.created_at;
+            }
+            (TurnStep::Ended, Some(turn)) => turn.end = Some(TurnEnd::Message(index)),
             _ => {}
         }
     }
@@ -864,6 +1106,54 @@ mod test {
             "\u{2191}\u{2193} select \u{b7} \u{2190}\u{2192} scope \u{b7} e edit \u{b7} \u{21b5} confirm \u{b7} esc cancel",
         ]);
         assert_eq!(input_box(&approval), None);
+    }
+
+    #[test]
+    fn a_worker_log_gives_each_refused_prompt_with_its_error_once() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let logs = temp.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        let log = logs.join("devin_20261219-064736_2878483.log");
+        std::fs::write(logs.join("devin_20261219-064734_2878102.log"), "").unwrap();
+        // Devin retries before it gives up; only the refused prompt ends a turn.
+        let first = "\
+2026-12-19T17:46:58.307662Z  WARN affogato::agent::control_loop: attempt=1 max=3 error=Inference(ServerError(message=Reached free model rate limit.)) Transient inference error; retrying on next iteration
+2026-12-19T17:46:58.697515Z  WARN chisel_core::translator: ACP: agent error (Unavailable): Reached free model rate limit. Your limit will reset in 3 minutes (at 17:51 UTC).
+2026-12-19T17:46:58.946627Z  WARN chisel_core::translator: ACP: agent error (Unavailable): Reached free model rate limit. Your limit will reset in 3 minutes (at 17:51 UTC).
+2026-12-19T17:46:58.946703Z  WARN agent_client_protocol::jsonrpc::outgoing_actor: Sending error response id=Str(\"48261073\") method=session/prompt error=Error { code: -32010, reason: \"Protocol or application error\" }
+";
+        let second = "2026-12-19T17:49:26.400384Z  WARN agent_client_protocol::jsonrpc::outgoing_actor: Sending error response id=Str(\"29a3c16b\") method=session/prompt error=Error { code: -32010, reason: \"Protocol or application error\" }\n";
+        let (written, rest) = second.split_at(60);
+        std::fs::write(&log, format!("{first}{written}")).unwrap();
+        assert_eq!(
+            log_of_worker(&temp.path().join("sessions.db"), 2878483).as_ref(),
+            Some(&log)
+        );
+
+        let mut reader = LogReader::default();
+        reader.read(&log).unwrap();
+        let failure = PromptFailure {
+            at: "2026-12-19T17:46:58.946703Z".parse().unwrap(),
+            detail:
+                "Reached free model rate limit. Your limit will reset in 3 minutes (at 17:51 UTC)."
+                    .to_string(),
+        };
+        // The line still being written is read once it is whole.
+        assert_eq!(reader.failures, [failure.clone()]);
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .write_all(rest.as_bytes())
+            .unwrap();
+        reader.read(&log).unwrap();
+        assert_eq!(reader.failures.len(), 2);
+        assert_eq!(reader.failures[0], failure);
+        assert_eq!(
+            reader.failures[1].detail,
+            "Devin stopped the turn with an error."
+        );
     }
 
     #[test]
