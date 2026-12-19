@@ -5098,7 +5098,13 @@ impl Mux {
                         )
                 })
             })
-            .unwrap_or(true);
+            .unwrap_or_else(|err| {
+                log::warn!(
+                    "leaving a steer in Codex's composer in pane {pane_id}, since whether \
+                     Codex took it cannot be read: {err:#}"
+                );
+                true
+            });
         let Some(pane) = self.get_pane(pane_id) else {
             return;
         };
@@ -11658,6 +11664,9 @@ mod test {
         let mux = Arc::new(Mux::new(Some(Arc::clone(&domain) as Arc<dyn Domain>)));
         Mux::set_mux(&mux);
         let _guard = TestMuxGuard;
+        // Open the event store before the observer also writes to it: a read
+        // that times out while a slow disk creates it counts as input.
+        mux.agent_event_store.read_page(0, 1).unwrap();
         let size = TerminalSize {
             rows: 24,
             cols: 80,

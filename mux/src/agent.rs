@@ -4037,18 +4037,26 @@ pub(crate) fn linux_process_started_at(
         return None;
     }
 
-    let uptime = fs::read_to_string("/proc/uptime")
-        .ok()?
-        .split_whitespace()
-        .next()?
-        .parse::<f64>()
-        .ok()?;
     let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     if ticks_per_second <= 0 {
         return None;
     }
-    let booted_at =
-        std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs_f64(uptime))?;
+    // Read before the time since boot, so that a pause between the two makes
+    // the start early rather than late: what the process writes right after
+    // it starts must not seem older than it. /proc/uptime is cut to 10 ms,
+    // which would make every start late.
+    let now = std::time::SystemTime::now();
+    let mut since_boot = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut since_boot) } != 0 {
+        return None;
+    }
+    let booted_at = now.checked_sub(std::time::Duration::new(
+        since_boot.tv_sec as u64,
+        since_boot.tv_nsec as u32,
+    ))?;
     booted_at.checked_add(std::time::Duration::from_secs_f64(
         actual_start_time as f64 / ticks_per_second as f64,
     ))
