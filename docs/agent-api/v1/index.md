@@ -180,7 +180,9 @@ For managed Codex turns ending with provider status `failed`, `turn_final` keeps
 | `sandbox_error` | The execution sandbox failed. |
 | `provider_error` | The failure has an unknown or absent provider error code. |
 
-Descriptions come from Wakterm's fixed mapping of structured provider error codes. Raw provider messages, additional diagnostics, and policy continuation instructions are excluded. Clients should accept unknown reason values and render `detail` as plain text. `recoverable` stays null; the category does not authorize retries or changes to provider policy settings.
+An Agy turn that ran out of quota ends the same way, with reason `usage_limit` and a detail such as “You've reached your Google AI Ultra quota limit. Resets Dec 19 at 4:52 PM.”, in the server's local time. Until the quota resets, prompt admission answers `busy` with a detail that starts “agy is out of quota:”.
+
+For Codex, descriptions come from Wakterm's fixed mapping of structured provider error codes. Raw provider messages, additional diagnostics, and policy continuation instructions are excluded. Clients should accept unknown reason values and render `detail` as plain text. `recoverable` stays null; the category does not authorize retries or changes to provider policy settings.
 
 Codex `serverOverloaded` maps to `model_at_capacity` with the fixed detail “Selected model is at capacity. Please try a different model.” HTTP and stream connection failures retain `provider_unavailable`, including HTTP 503 errors without the explicit capacity code. The `capacity_aborted_turn_final` fixture covers the capacity notice. Consumers that display `detail` need no compatibility change.
 

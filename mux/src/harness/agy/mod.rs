@@ -2,6 +2,7 @@
 //! `USER_INPUT`, `PLANNER_RESPONSE` or `SYSTEM_MESSAGE`, and a `status`.
 
 pub mod prompt;
+pub mod quota;
 
 use crate::agent::{
     home_dir, is_uuid, message_sha256, parse_rfc3339_timestamp, truncate_summary,
@@ -249,6 +250,31 @@ pub struct InputBox {
     pub queued_inputs: Vec<String>,
 }
 
+/// The rows of agy's input box: the lowest line that starts with `>` right
+/// below a rule, and the rule that closes the box under it.
+fn input_box_rows(lines: &[String]) -> Option<(usize, usize)> {
+    let is_rule = |line: &str| line.trim_start().starts_with('\u{2500}');
+    let prompt = (1..lines.len())
+        .rev()
+        .find(|&i| is_rule(&lines[i - 1]) && lines[i].starts_with('>'))?;
+    let end = (prompt + 1..lines.len()).find(|&i| is_rule(&lines[i]))?;
+    Some((prompt, end))
+}
+
+/// When agy recorded the last step of a transcript.
+pub(crate) fn last_step_at(transcript: &Path) -> Option<DateTime<Utc>> {
+    let mut at = None;
+    visit_lines_reverse(transcript, |line| {
+        at = serde_json::from_str::<Value>(line)
+            .ok()
+            .as_ref()
+            .and_then(record_time);
+        Ok(at.is_some())
+    })
+    .ok()?;
+    at
+}
+
 /// Reads agy's input box from the pane's visible lines: the lowest line that
 /// starts with `>` right below a rule, and the lines under it up to the next
 /// rule. agy's bottom line reads "esc to cancel" while a turn runs.
@@ -273,13 +299,9 @@ pub fn input_box(lines: &[wakterm_term::Line]) -> Option<InputBox> {
             .trim()
             .to_string()
     };
-    let is_rule = |line: &str| line.trim_start().starts_with('\u{2500}');
     let screen = lines;
     let lines: Vec<String> = screen.iter().map(plain).collect();
-    let prompt = (1..lines.len())
-        .rev()
-        .find(|&i| is_rule(&lines[i - 1]) && lines[i].starts_with('>'))?;
-    let end = (prompt + 1..lines.len()).find(|&i| is_rule(&lines[i]))?;
+    let (prompt, end) = input_box_rows(&lines)?;
     let mut content = vec![typed(&screen[prompt])
         .strip_prefix('>')
         .unwrap_or_default()

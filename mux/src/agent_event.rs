@@ -1333,6 +1333,68 @@ impl AgentEventWriter {
     }
 }
 
+impl AgentEventWriter {
+    /// Ends the agy turn that ran out of quota, which agy's transcript never
+    /// ends: the running turn, if the step that failed came after it started.
+    /// A turn already ended, or started since, is left alone.
+    pub(crate) fn record_agy_quota(
+        &mut self,
+        metadata: &AgentMetadata,
+        seen_at: DateTime<Utc>,
+        failed_step: u64,
+        detail: &str,
+    ) -> anyhow::Result<()> {
+        let _blocking = crate::main_thread_blocking::blocking("writing agent events");
+        let (Some(incarnation), Some(mut state)) = (
+            incarnation_id(metadata),
+            load_projection(&self.conn, &metadata.agent_id)?,
+        ) else {
+            return Ok(());
+        };
+        if state.incarnation_id != incarnation {
+            return Ok(());
+        }
+        let Some(ProviderCursor::Agy(cursor)) = state.cursor.as_mut() else {
+            return Ok(());
+        };
+        let Some(turn_id) = cursor.current_turn_id.clone().filter(|turn_id| {
+            cursor.turn_open
+                && turn_id
+                    .rsplit_once(':')
+                    .and_then(|(_, step)| step.parse::<u64>().ok())
+                    .is_some_and(|started| started < failed_step)
+        }) else {
+            return Ok(());
+        };
+        cursor.turn_open = false;
+        cursor.background_pending = 0;
+        cursor.background_waiting_since = None;
+        let key = format!("agy:{turn_id}:quota:{failed_step}");
+        let mut final_event =
+            PendingEvent::new(format!("{key}:final"), AgentEventKind::TurnFinal, seen_at);
+        final_event.turn_id = Some(turn_id.clone());
+        final_event.outcome = Some("aborted".to_string());
+        final_event.reason = Some("usage_limit".to_string());
+        final_event.detail = Some(detail.to_string());
+        let mut waiting = PendingEvent::new(
+            format!("{key}:state"),
+            AgentEventKind::TurnStateChanged,
+            seen_at,
+        );
+        waiting.turn_id = Some(turn_id);
+        waiting.turn_state = Some("waiting_on_user".to_string());
+        let tx = self.conn.transaction()?;
+        for event in [final_event, waiting] {
+            insert_event(&tx, &metadata.agent_id, &incarnation, event)?;
+        }
+        save_projection(&tx, &metadata.agent_id, &state)?;
+        tx.commit()?;
+        let latest = latest_sequence(&self.conn)?;
+        self.store.publish_latest_sequence(latest);
+        Ok(())
+    }
+}
+
 fn provider_runtime_update(events: &[PendingEvent]) -> Option<AgentEventRuntimeUpdate> {
     let mut update = None;
     for event in events {
@@ -5947,6 +6009,103 @@ mod tests {
             .into();
         assert!((ends[0].at - started).num_milliseconds().abs() < 5);
         assert!(ends[0].at <= Utc::now());
+    }
+
+    #[test]
+    fn an_agy_turn_that_ran_out_of_quota_ends_once_with_the_reason() {
+        let temp = TempDir::new().unwrap();
+        let logs = temp
+            .path()
+            .join("brain")
+            .join("conversation-9")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let session = logs.join("transcript.jsonl");
+        let input = |step: u64| {
+            serde_json::json!({"step_index": step, "type": "USER_INPUT", "status": "DONE",
+                "created_at": "2026-12-19T18:53:23Z",
+                "content": format!("<USER_REQUEST>\nmessage {step}\n</USER_REQUEST>")})
+            .to_string()
+                + "\n"
+        };
+        fs::write(&session, "").unwrap();
+        let store = AgentEventStore::new(temp.path().join("events.sqlite3"));
+        let metadata = metadata("agy-quota");
+        let runtime = runtime(
+            &metadata,
+            AgentHarness::Agy,
+            session.to_string_lossy().into(),
+        );
+        let observe = || store.observe_agent(&metadata, &runtime).unwrap();
+        let ran_out = |failed_step| {
+            store
+                .writer()
+                .unwrap()
+                .record_agy_quota(&metadata, Utc::now(), failed_step, "quota limit")
+                .unwrap()
+        };
+        observe();
+        append(&session, &input(14984));
+        observe();
+        // The warning stays on screen, so it is reported over and over.
+        ran_out(14986);
+        ran_out(14986);
+        // Still shown as the next message starts a turn, it does not end it.
+        append(&session, &input(14987));
+        observe();
+        ran_out(14986);
+        ran_out(14988);
+
+        let events = store
+            .read_page(0, 100)
+            .unwrap()
+            .events
+            .into_iter()
+            .filter(|event| {
+                matches!(
+                    event.kind,
+                    AgentEventKind::TurnStarted | AgentEventKind::TurnFinal
+                )
+            })
+            .map(|event| {
+                (
+                    event.kind,
+                    event.turn_id.unwrap(),
+                    event.outcome,
+                    event.reason,
+                    event.detail,
+                )
+            })
+            .collect::<Vec<_>>();
+        let some = |text: &str| Some(text.to_string());
+        let started = |turn: &str| {
+            (
+                AgentEventKind::TurnStarted,
+                turn.to_string(),
+                None,
+                None,
+                None,
+            )
+        };
+        let ended = |turn: &str| {
+            (
+                AgentEventKind::TurnFinal,
+                turn.to_string(),
+                some("aborted"),
+                some("usage_limit"),
+                some("quota limit"),
+            )
+        };
+        assert_eq!(
+            events,
+            [
+                started("conversation-9:14984"),
+                ended("conversation-9:14984"),
+                started("conversation-9:14987"),
+                ended("conversation-9:14987"),
+            ]
+        );
     }
 
     #[test]

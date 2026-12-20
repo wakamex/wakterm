@@ -1,0 +1,23 @@
+> Wakterm's mux server restarted, which interrupted your turn. Continue where you left off.
+
+⚠ You've reached your Google AI Ultra quota limit. Resets 4:51 PM.
+Add AI credits:
+https://antigravity.google/g1-credits?utm_source=antigravity&utm_medium=web&utm_campaign=
+argon_insufficient_credits_add_credits&email=user%40example.com
+Error ID: d1a3045f-8801-40f4-a1f7-b6bbf5f0c71b-12087
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Antigravity CLI  quota limit reached
+
+Quota limit reached  (Google AI Ultra)
+
+> Add AI credits
+  Purchase top-up credits in your browser
+  Switch model
+  Continue with another available model (/model)
+  Not now
+
+Keyboard: ↑/↓ Navigate  enter Select  esc Close
+                                                                                                     auto · Gemini Neon · high

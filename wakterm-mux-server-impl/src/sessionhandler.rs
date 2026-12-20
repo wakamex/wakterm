@@ -2623,7 +2623,7 @@ pub(crate) async fn admit_agent_prompt(
 /// Enter is pressed, and how long to wait at most.
 /// Makes an agent's input box ready for a message: reports why nothing may
 /// be written, sets aside a draft in Claude's box that nobody is typing, or
-/// skips agy's feedback survey, and confirms on the screen that the box is
+/// closes agy's quota menu or skips its feedback survey, and confirms on the screen that the box is
 /// then empty.
 pub(crate) async fn prepare_agent_input_box(
     pane_id: mux::pane::PaneId,
@@ -2651,6 +2651,17 @@ pub(crate) async fn prepare_agent_input_box(
                 AgentInputBox::Ready => response(None, true),
                 _ => response(
                     Some("the input box holds a draft that Claude did not set aside".to_string()),
+                    false,
+                ),
+            })
+        }
+        AgentInputBox::AgyQuotaMenu => {
+            Mux::get().close_agy_quota_menu(pane_id)?;
+            wait_for_redraw(pane_id).await;
+            Ok(match Mux::get().agent_input_box(pane_id) {
+                AgentInputBox::Ready => response(None, false),
+                _ => response(
+                    Some("agy's quota menu did not close with Esc".to_string()),
                     false,
                 ),
             })

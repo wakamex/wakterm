@@ -253,6 +253,8 @@ pub struct Mux {
         Mutex<HashMap<PaneId, (crate::harness::devin::prompt::DevinPrompt, DateTime<Utc>)>>,
     /// The agy tool confirmation prompt each pane shows, and when it appeared.
     agy_prompts: Mutex<HashMap<PaneId, (crate::harness::agy::prompt::AgyPrompt, DateTime<Utc>)>>,
+    /// The quota warning each agy pane was last seen showing.
+    agy_quotas: Mutex<HashMap<PaneId, AgyQuotaShown>>,
     /// The Claude question each pane last showed, reported once.
     claude_screen_questions: Mutex<HashMap<PaneId, claude_question_screen::ScreenQuestion>>,
     /// When the mux started freezing idle agents, which counts as their
@@ -362,6 +364,15 @@ struct AgentAdoptionCandidate {
     workspace: String,
     domain_id: DomainId,
     detection_source: String,
+}
+
+/// A quota warning an agy pane shows.
+#[derive(Clone, Debug)]
+struct AgyQuotaShown {
+    quota: crate::harness::agy::quota::Quota,
+    seen_at: DateTime<Utc>,
+    /// When the quota resets, when the warning tells.
+    resets_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone)]
@@ -868,6 +879,12 @@ enum AgentObserverCommand {
         metadata: AgentMetadata,
         shown_at: DateTime<Utc>,
         prompt: crate::harness::devin::prompt::DevinPrompt,
+    },
+    AgyQuota {
+        metadata: AgentMetadata,
+        seen_at: DateTime<Utc>,
+        failed_step: u64,
+        detail: String,
     },
     AgyPrompt {
         metadata: AgentMetadata,
@@ -1484,6 +1501,9 @@ pub enum AgentInputBox {
     /// from an earlier drawing. Pressing End tells them apart, since only a
     /// draft gives the caret somewhere to go.
     ClaudeTextAfterCaret(String),
+    /// agy's menu about running out of quota, once the quota has reset or
+    /// when it does not tell when that is. Esc closes it.
+    AgyQuotaMenu,
     /// agy's feedback survey in place of its input box, which shows that no
     /// turn runs. Its Skip choice closes it and brings the box back.
     AgySurvey,
@@ -1615,6 +1635,21 @@ fn run_agent_observer_worker(rx: Receiver<AgentObserverCommand>, event_store: Ag
                 if let Some(writer) = event_writer.as_mut() {
                     if let Err(err) = writer.record_devin_prompt(&metadata, shown_at, &prompt) {
                         log::error!("failed to persist Devin's permission prompt: {err:#}");
+                        writer_failed = true;
+                    }
+                }
+            }
+            AgentObserverCommand::AgyQuota {
+                metadata,
+                seen_at,
+                failed_step,
+                detail,
+            } => {
+                if let Some(writer) = event_writer.as_mut() {
+                    if let Err(err) =
+                        writer.record_agy_quota(&metadata, seen_at, failed_step, &detail)
+                    {
+                        log::error!("failed to persist agy's quota limit: {err:#}");
                         writer_failed = true;
                     }
                 }
@@ -1849,6 +1884,7 @@ impl Mux {
             claude_menus: Mutex::new(HashMap::new()),
             devin_prompts: Mutex::new(HashMap::new()),
             agy_prompts: Mutex::new(HashMap::new()),
+            agy_quotas: Mutex::new(HashMap::new()),
             claude_screen_questions: Mutex::new(HashMap::new()),
             codex_steers: Mutex::new(HashMap::new()),
             agent_freeze_started: Mutex::new(None),
@@ -4342,6 +4378,7 @@ impl Mux {
         self.report_claude_screen_question(update.pane_id);
         self.report_devin_prompt(update.pane_id);
         self.report_agy_prompt(update.pane_id);
+        self.report_agy_quota(update.pane_id);
 
         if schedule_trailing_refresh {
             self.schedule_trailing_agent_observer_refresh(update.pane_id);
@@ -4589,6 +4626,67 @@ impl Mux {
             });
     }
 
+    /// The quota warning the agy in the pane shows as the last thing above
+    /// its input box, and when the quota resets, worked out when the warning
+    /// is first seen. A warning redrawn after a restart is dated, as any
+    /// other, from the last step of the conversation.
+    fn agy_quota_shown(&self, pane_id: PaneId) -> Option<AgyQuotaShown> {
+        /// How far above the visible lines a warning is looked for: in a
+        /// short pane the menu pushes it out of view.
+        const ROWS_ABOVE: isize = 40;
+        let session = {
+            let runtimes = self.agent_runtime_by_pane.read();
+            let runtime = runtimes.get(&pane_id)?;
+            if runtime.harness != AgentHarness::Agy {
+                return None;
+            }
+            runtime.session_path.clone()
+        };
+        let pane = self.get_pane(pane_id)?;
+        let dims = pane.get_dimensions();
+        let top = (dims.physical_top - ROWS_ABOVE).max(dims.scrollback_top);
+        let (_, lines) = pane.get_lines(top..dims.physical_top + dims.viewport_rows as isize);
+        let Some(quota) = crate::harness::agy::quota::warning(&lines) else {
+            self.agy_quotas.lock().remove(&pane_id);
+            return None;
+        };
+        if let Some(shown) = self.agy_quotas.lock().get(&pane_id) {
+            if shown.quota == quota {
+                return Some(shown.clone());
+            }
+        }
+        let resets_at = session
+            .and_then(|session| crate::harness::agy::last_step_at(std::path::Path::new(&session)))
+            .and_then(|failed_at| quota.resets_at(&failed_at.with_timezone(&chrono::Local)));
+        let shown = AgyQuotaShown {
+            quota,
+            seen_at: Utc::now(),
+            resets_at,
+        };
+        self.agy_quotas.lock().insert(pane_id, shown.clone());
+        Some(shown)
+    }
+
+    /// Reports that the turn of the agy in the pane ended because agy ran
+    /// out of quota, while the pane shows so.
+    fn report_agy_quota(&self, pane_id: PaneId) {
+        let Some(metadata) = self.get_agent_metadata_for_pane(pane_id) else {
+            return;
+        };
+        let Some(shown) = self.agy_quota_shown(pane_id) else {
+            return;
+        };
+        let Some(failed_step) = shown.quota.failed_step else {
+            return;
+        };
+        let _ = self.agent_observer_tx.send(AgentObserverCommand::AgyQuota {
+            metadata: (*metadata).clone(),
+            seen_at: shown.seen_at,
+            failed_step,
+            detail: shown.quota.describe(shown.resets_at),
+        });
+    }
+
     /// The agy prompt the pane was last reported showing, and when it
     /// appeared.
     pub(crate) fn agy_prompt_shown(
@@ -4747,6 +4845,23 @@ impl Mux {
         let (_, lines) = pane.get_lines(top..top + dims.viewport_rows as isize);
         if harness == AgentHarness::Agy && crate::harness::agy::feedback_survey(&lines) {
             return AgentInputBox::AgySurvey;
+        }
+        // A message to an agy out of quota would only fail, so it waits. The
+        // menu is left for the user meanwhile, who may buy credits or switch
+        // model in it; either way agy then shows more than the warning once
+        // it is used again.
+        if harness == AgentHarness::Agy {
+            if let Some(shown) = self.agy_quota_shown(pane_id) {
+                if shown.resets_at.is_some_and(|at| at > Utc::now()) {
+                    return AgentInputBox::Blocked(format!(
+                        "agy is out of quota: {}",
+                        shown.quota.describe(shown.resets_at)
+                    ));
+                }
+            }
+            if crate::harness::agy::quota::menu_open(&lines) {
+                return AgentInputBox::AgyQuotaMenu;
+            }
         }
         // agy reports a dialog that has the keyboard, such as a permission
         // prompt, which its screen draws where the input box was.
@@ -4929,6 +5044,7 @@ impl Mux {
                 AgentHarness::Agy => {
                     crate::harness::agy::input_box(&lines).is_some_and(|state| state.idle)
                         || crate::harness::agy::feedback_survey(&lines)
+                        || crate::harness::agy::quota::menu_open(&lines)
                 }
                 AgentHarness::Gemini => crate::harness::gemini::idle_on_screen(&lines),
                 AgentHarness::Opencode => {
@@ -4989,6 +5105,22 @@ impl Mux {
             .with_context(|| format!("pane {pane_id} disappeared"))?;
         self.thaw_agent_pane(pane_id);
         pane.writer().write_all(b"0")?;
+        Ok(())
+    }
+
+    /// Closes agy's quota menu with Esc, which takes none of its items, if
+    /// the pane still shows it.
+    pub fn close_agy_quota_menu(&self, pane_id: PaneId) -> anyhow::Result<()> {
+        let pane = self
+            .get_pane(pane_id)
+            .with_context(|| format!("pane {pane_id} disappeared"))?;
+        self.thaw_agent_pane(pane_id);
+        let dims = pane.get_dimensions();
+        let top = dims.physical_top;
+        let (_, lines) = pane.get_lines(top..top + dims.viewport_rows as isize);
+        if crate::harness::agy::quota::menu_open(&lines) {
+            pane.writer().write_all(b"\x1b")?;
+        }
         Ok(())
     }
 
@@ -9249,6 +9381,7 @@ mod test {
     /// Fake pane titles that show agy's empty input box, with and without
     /// the footer of a running turn.
     const AGY_IDLE_TITLE: &str = "agy idle";
+    const AGY_QUOTA_TITLE: &str = "agy out of quota";
     const AGY_WORKING_TITLE: &str = "agy working";
     /// A running turn with a message queued into it, whose hint replaces
     /// "esc to cancel".
@@ -9576,6 +9709,10 @@ mod test {
                         line(&rule),
                     ],
                 );
+            }
+            if self.title == AGY_QUOTA_TITLE {
+                let menu = include_str!("harness/agy/fixtures/agy-1.6.1-quota-menu.txt");
+                return (lines.start, menu.lines().map(line).collect());
             }
             if self.title == CLAUDE_EMPTY_BOX_TITLE {
                 let rule = "\u{2500}".repeat(8);
@@ -11576,6 +11713,82 @@ mod test {
         mux.skip_agy_feedback_survey(pane_ids[3]).unwrap();
         assert_eq!(std::mem::take(&mut *FAKE_PANE_WRITES.lock()), b"0");
         assert_eq!(mux.agent_input_box(pane_ids[0]), AgentInputBox::Ready);
+    }
+
+    #[test]
+    fn an_agy_out_of_quota_holds_messages_until_it_resets_then_closes_its_menu() {
+        let _test_lock = TEST_MUX_LOCK.lock();
+        let _executor = promise::spawn::SimpleExecutor::new();
+        let temp = TempDir::new().unwrap();
+        let domain = Arc::new(FakeDomain::new());
+        let mux = Arc::new(Mux::new(Some(Arc::clone(&domain) as Arc<dyn Domain>)));
+        Mux::set_mux(&mux);
+        let _guard = TestMuxGuard;
+        let size = TerminalSize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 800,
+            pixel_height: 480,
+            dpi: 96,
+        };
+        let window_id = *mux.new_empty_window(Some(DEFAULT_WORKSPACE.to_string()), None);
+        let mut add_agent = |id: PaneId, title: &str, last_step: DateTime<Utc>| {
+            let pane =
+                FakePane::new_detected(id, size, domain.id, title, "/tmp/agy", "agy", &["agy"]);
+            let tab = Arc::new(Tab::new(&size));
+            tab.assign_pane(&pane);
+            mux.add_tab_and_active_pane(&tab).unwrap();
+            mux.add_tab_to_window(&tab, window_id).unwrap();
+            let mut metadata = sample_agent_metadata(&id.to_string());
+            metadata.launch_cmd = "agy".to_string();
+            mux.set_agent_metadata(pane.pane_id(), metadata).unwrap();
+            let transcript = temp.path().join(format!("{id}.jsonl"));
+            std::fs::write(
+                &transcript,
+                serde_json::json!({"step_index": 12085, "type": "USER_INPUT",
+                    "created_at": last_step.to_rfc3339()})
+                .to_string()
+                    + "\n",
+            )
+            .unwrap();
+            let mut runtimes = mux.agent_runtime_by_pane.write();
+            let runtime = runtimes.get_mut(&pane.pane_id()).unwrap();
+            runtime.alive = true;
+            runtime.harness = AgentHarness::Agy;
+            runtime.turn_state = AgentTurnState::WaitingOnAgent;
+            runtime.session_path = Some(transcript.to_string_lossy().into());
+            pane.pane_id()
+        };
+        // The warning says 4:51 PM, which is ahead for a turn that failed
+        // now and long past for one that failed days ago.
+        let out = add_agent(171, AGY_QUOTA_TITLE, Utc::now());
+        let reset = add_agent(172, AGY_QUOTA_TITLE, Utc::now() - chrono::Duration::days(3));
+        let idle = add_agent(173, AGY_IDLE_TITLE, Utc::now());
+
+        // agy drew the menu because the turn ended.
+        let runtime = mux.agent_runtime_by_pane.read()[&out].clone();
+        assert!(mux.agent_screen(out, &runtime).turn_stopped);
+
+        match mux.agent_input_box(out) {
+            AgentInputBox::Blocked(reason) => {
+                assert!(
+                    reason.starts_with(
+                        "agy is out of quota: You've reached your Google AI Ultra quota limit. \
+                         Resets "
+                    ) && reason.ends_with(" at 4:52 PM."),
+                    "{reason}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(mux.agent_input_box(reset), AgentInputBox::AgyQuotaMenu);
+
+        // Esc, and only where the menu is open.
+        FAKE_PANE_WRITES.lock().clear();
+        mux.close_agy_quota_menu(idle).unwrap();
+        assert_eq!(std::mem::take(&mut *FAKE_PANE_WRITES.lock()), b"");
+        mux.close_agy_quota_menu(reset).unwrap();
+        assert_eq!(std::mem::take(&mut *FAKE_PANE_WRITES.lock()), b"\x1b");
     }
 
     #[test]
