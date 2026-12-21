@@ -3165,10 +3165,21 @@ fn project_agy(
     let mut cursor = match cursor {
         Some(ProviderCursor::Agy(cursor)) if cursor.source_id == source_id => cursor,
         Some(previous) => {
-            return continue_after_reset(
-                reset_jsonl_projection(path, "agy", source_id, jsonl_cursor(&previous))?,
-                |cursor| project_agy(path, Some(cursor), process_started),
-            )
+            let mut reset =
+                reset_jsonl_projection(path, "agy", source_id.clone(), jsonl_cursor(&previous))?;
+            // agy records no input for a command that switches the
+            // conversation, such as `/new`; the switch is its record, as a
+            // command, under no hash.
+            let mut switched = PendingEvent::new(
+                format!("agy:{source_id}:switched-to"),
+                AgentEventKind::InputAccepted,
+                Utc::now(),
+            );
+            switched.reason = Some("command".to_string());
+            reset.events.push(switched);
+            return continue_after_reset(reset, |cursor| {
+                project_agy(path, Some(cursor), process_started)
+            });
         }
         None => {
             let created_by_process = process_started.is_some_and(|started| {
@@ -6188,6 +6199,62 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn an_agy_switching_conversation_confirms_a_command_sent_to_it() {
+        let temp = TempDir::new().unwrap();
+        let transcript = |conversation: &str| {
+            let logs = temp
+                .path()
+                .join("brain")
+                .join(conversation)
+                .join(".system_generated")
+                .join("logs");
+            fs::create_dir_all(&logs).unwrap();
+            let path = logs.join("transcript.jsonl");
+            fs::write(
+                &path,
+                serde_json::json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE",
+                    "created_at": "2026-12-21T16:00:00Z",
+                    "content": "<USER_REQUEST>\nhello\n</USER_REQUEST>"})
+                .to_string()
+                    + "\n",
+            )
+            .unwrap();
+            path.to_string_lossy().to_string()
+        };
+        let store = AgentEventStore::new(temp.path().join("events.sqlite3"));
+        let metadata = metadata("agy-new");
+        let incarnation = incarnation_id(&metadata).unwrap();
+        store
+            .observe_agent(
+                &metadata,
+                &runtime(&metadata, AgentHarness::Agy, transcript("conversation-a")),
+            )
+            .unwrap();
+        let after = store.latest_sequence();
+        // `/new` opens another conversation, recording nothing of its own.
+        store
+            .observe_agent(
+                &metadata,
+                &runtime(&metadata, AgentHarness::Agy, transcript("conversation-b")),
+            )
+            .unwrap();
+        let wait = |command| {
+            promise::spawn::block_on(store.wait_for_input(
+                &metadata.agent_id,
+                &incarnation,
+                Some(&crate::agent::message_sha256("/new")),
+                command,
+                after,
+                Duration::from_millis(50),
+            ))
+            .unwrap()
+        };
+        assert_eq!(wait(true), InputWait::Recorded);
+        // A message that is not a command is not confirmed by the switch.
+        assert!(matches!(wait(false), InputWait::Pending { .. }));
     }
 
     #[test]

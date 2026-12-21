@@ -2143,7 +2143,8 @@ impl SendAgentCommand {
         // dialog open, Enter is pressed again.
         if submitted && mux::agent::records_input_events(&agent.runtime.harness) {
             let claude = matches!(agent.runtime.harness, AgentHarness::Claude);
-            let command = claude && mux::agent::is_claude_command(&sent_text);
+            let command = mux::agent::confirms_commands(&agent.runtime.harness)
+                && mux::agent::is_claude_command(&sent_text);
             let started = Instant::now();
             let deadline = started + Duration::from_millis(self.ack_timeout_ms);
             let mut resubmits = 0;

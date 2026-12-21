@@ -4662,6 +4662,14 @@ pub(crate) fn claude_command_text(text: &str) -> Option<String> {
     })
 }
 
+/// Whether the harness records a slash command it runs in a way that does
+/// not name the text sent: Claude under the command's own name when an
+/// alias was typed, and agy as the conversation switch a command such as
+/// `/new` makes.
+pub fn confirms_commands(harness: &AgentHarness) -> bool {
+    matches!(harness, AgentHarness::Claude | AgentHarness::Agy)
+}
+
 /// Whether text sent to Claude is a slash command.
 pub fn is_claude_command(text: &str) -> bool {
     let text = text.trim();

@@ -2842,7 +2842,8 @@ async fn confirm_admitted_input(
     let input_sha256 = mux::agent::records_input_events(harness)
         .then(|| mux::agent::message_sha256(&request.prompt));
     let claude = matches!(harness, mux::agent::AgentHarness::Claude);
-    let command = claude && mux::agent::is_claude_command(&request.prompt);
+    let command =
+        mux::agent::confirms_commands(harness) && mux::agent::is_claude_command(&request.prompt);
     let started = std::time::Instant::now();
     let mut deadline = started + ADMISSION_TURN_CONFIRMATION;
     let mut other_input = false;

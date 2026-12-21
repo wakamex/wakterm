@@ -110,6 +110,8 @@ Agy reports its state with an OSC 7501 escape sequence once the terminal answers
 
 When Agy runs out of quota it ends the turn with a warning in its pane, such as "You've reached your Google AI Ultra quota limit. Resets 4:51 PM.", which its transcript does not record, and can open a menu whose preselected item buys credits. Wakterm reads both from the pane. The turn ends with an aborted `turn_final`, reason `usage_limit`, whose detail is the warning with the date the quota resets, worked out from the conversation's last step. Until then a message to that agent is refused as busy, naming the quota and its reset, and the menu is left open for the user. Afterwards, or when the warning does not tell when the quota resets, the next message closes the menu with Esc first. The refusal ends early once Agy shows anything after the warning, as when the user sends it a message.
 
+A command that switches Agy to another conversation, such as `/new`, records no input of its own, so the switch is recorded instead: an `input_accepted` with reason `command` and no `input_sha256`, which confirms a slash command sent to the agent as a recorded Claude command does.
+
 A restorable Agy pane persists the conversation UUID confirmed by its lock or its log.
 Restoration invokes the current Agy launcher with `--conversation <uuid>` and
 rebinds the Wakterm agent identity only after the new process incarnation owns
