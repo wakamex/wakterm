@@ -3,7 +3,7 @@
 //! unanswered to ask again, once each is restored and waiting for input.
 
 use crate::sessionhandler::admit_agent_prompt;
-use mux::agent_admission::{AgentAdmissionStatus, AgentPromptAdmissionRequest};
+use mux::agent_admission::{AgentAdmissionStatus, AgentPromptAdmissionRequest, AgentPromptMode};
 use mux::agent_event::AgentEventKind;
 use mux::session_persistence::RestoredAgent;
 use mux::Mux;
@@ -221,6 +221,7 @@ async fn resume(agent_id: String, name: String, mut cursor: u64, resume_with: Re
             paste: matches!(&resume_with, Resume::Turn { unread } if !unread.is_empty()),
             return_final: false,
             timeout_ms: 0,
+            mode: AgentPromptMode::Idle,
         })
         .await
         {

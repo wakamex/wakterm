@@ -26,7 +26,7 @@ General change: one server-side delivery operation that every caller uses with p
 
 Check first: list every path that writes a prompt into a pane and compare their pre-checks, retries and refusal codes. If no caller needs to run its own logic between preparing the box and pressing Enter, the split across requests has no purpose.
 
-Status: `unverified`
+Status: `in progress`. `wakterm agent send`, reminders and interrupted-turn resume all use one server operation, `admit_agent_prompt`, with a mode (`steer`, `idle` or `now`), and `wakterm agent admit`, `PrepareAgentInputBox`, `SubmitTypedInput`, `SubmitAgentRequest`, the connection-held lease, `agy_working_when_prepared` and the CLI's retry and polling loops are gone. Left: driving managed Codex through its app-server instead of its keys, under item 6, and taking agy's typed text back for an `idle` message when a turn starts before Enter.
 
 ## 2. Two readers interpret each harness's session data
 

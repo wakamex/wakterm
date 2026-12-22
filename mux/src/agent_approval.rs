@@ -388,7 +388,7 @@ impl Mux {
             "Claude does not report the question dialog as open"
         );
         anyhow::ensure!(
-            !crate::agent::claude_dialog_keys_rebound(),
+            !crate::agent::claude_dialog_keys_rebound(metadata.adopted_pid),
             "Claude's keybindings.json changes the question dialog's keys; answer it in the agent's pane"
         );
         let steps = crate::claude_question_keys::plan(&request.questions, &action)?;
@@ -442,7 +442,7 @@ impl Mux {
             .is_some_and(|runtime| runtime.alive && crate::agent::claude_dialog_open(runtime));
         anyhow::ensure!(dialog_open, "Claude does not report a dialog open");
         anyhow::ensure!(
-            !crate::agent::claude_dialog_keys_rebound(),
+            !crate::agent::claude_dialog_keys_rebound(metadata.adopted_pid),
             "Claude's keybindings.json changes its dialogs' keys; answer the menu in the agent's pane"
         );
         let pane = self

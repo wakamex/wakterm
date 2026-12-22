@@ -163,7 +163,6 @@ synopsis_commands=(
   "agent turns"
   "agent capabilities"
   "agent catalog"
-  "agent admit"
   "agent send"
   "agent request"
   "agent request get"

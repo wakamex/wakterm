@@ -279,7 +279,6 @@ pub struct Mux {
     client_window_sizes: RwLock<HashMap<ClientId, HashMap<WindowId, TerminalSize>>>,
     /// Panes whose agy was running a turn when a sender prepared its input
     /// box, until the sender submits.
-    agy_working_when_prepared: Mutex<HashSet<PaneId>>,
     identity: RwLock<Option<Arc<ClientId>>>,
     num_panes_by_workspace: RwLock<HashMap<String, usize>>,
     main_thread_id: std::thread::ThreadId,
@@ -1901,7 +1900,6 @@ impl Mux {
             client_views: RwLock::new(HashMap::new()),
             tab_sizes_to_apply: Mutex::new(TabSizeQueue::default()),
             client_window_sizes: RwLock::new(HashMap::new()),
-            agy_working_when_prepared: Mutex::new(HashSet::new()),
             identity: RwLock::new(None),
             num_panes_by_workspace: RwLock::new(HashMap::new()),
             main_thread_id: std::thread::current().id(),
@@ -4909,23 +4907,12 @@ impl Mux {
                 age.as_secs()
             ));
         }
-        match agent::claude_stash_key() {
+        match agent::claude_stash_key(self.agent_pid(pane_id)) {
             Ok(_) => AgentInputBox::IdleClaudeDraft,
             Err(why) => AgentInputBox::Blocked(format!("the input box holds a draft, and {why}")),
         }
     }
 
-    /// Takes back text just typed into an agy pane when agy started a turn
-    /// before Enter was pressed. agy queues input submitted during a turn and
-    /// can send it together with the user's next input, so the text is
-    /// removed from the box instead, one line at a time: Ctrl+U clears a
-    /// line and Backspace joins it to the one above. Returns whether the
-    /// text was taken back; an error when it could not be removed.
-    /// Notes whether the agy in the pane was running a turn when a sender
-    /// prepared its input box. A message submitted to an agy already working
-    /// is a steer, which agy holds for its next turn, so it is submitted; a
-    /// turn that starts after the box was prepared is taken back from, as
-    /// `withdraw_typed_input_if_agent_working` describes.
     /// Whether the pane's agy shows a turn running on its screen, by the
     /// "esc to cancel" hint under its input box. agy records a turn's end
     /// before it redraws that hint, so for a moment after a turn its records
@@ -4943,27 +4930,12 @@ impl Mux {
             })
     }
 
-    pub fn note_agy_input_box_prepared(&self, pane_id: PaneId) {
-        let working = self.agy_screen_shows_turn(pane_id);
-        let mut prepared = self.agy_working_when_prepared.lock();
-        if working {
-            prepared.insert(pane_id);
-        } else {
-            prepared.remove(&pane_id);
-        }
-    }
-
-    /// Whether the agy in the pane was running a turn when its input box was
-    /// last prepared, forgetting it: the message then written is a steer.
-    pub fn take_agy_working_when_prepared(&self, pane_id: PaneId) -> bool {
-        self.agy_working_when_prepared.lock().remove(&pane_id)
-    }
-
     /// Takes a message written into agy's input box back out before Enter
-    /// when agy is running a turn it was not running when the message was
-    /// admitted or its box prepared: agy would hold the message and later
-    /// send it joined with whatever else it holds then, such as the user's
-    /// next question. Returns whether it did.
+    /// when agy is running a turn, for a message that must start its own turn:
+    /// agy would hold it and later send it joined with whatever else it holds
+    /// then, such as the user's next question. The text is removed one line
+    /// at a time: Ctrl+U clears a line and Backspace joins it to the one
+    /// above. Returns whether it was removed; an error when it could not be.
     pub fn withdraw_typed_input_if_agent_working(&self, pane_id: PaneId) -> anyhow::Result<bool> {
         let is_agy = self
             .agent_runtime_by_pane
@@ -5087,6 +5059,67 @@ impl Mux {
         })
     }
 
+    /// The adopted process of the agent in the pane.
+    fn agent_pid(&self, pane_id: PaneId) -> Option<u32> {
+        self.get_agent_metadata_for_pane(pane_id)
+            .and_then(|metadata| metadata.adopted_pid)
+    }
+
+    fn visible_lines(pane: &Arc<dyn Pane>) -> Vec<wakterm_term::Line> {
+        let dims = pane.get_dimensions();
+        let top = dims.physical_top;
+        pane.get_lines(top..top + dims.viewport_rows as isize).1
+    }
+
+    /// The key that stops the turn running in the agent's pane, as its
+    /// screen names it.
+    pub fn agent_stop_key(&self, pane_id: PaneId) -> Option<agent::StopKey> {
+        let harness = self
+            .agent_runtime_by_pane
+            .read()
+            .get(&pane_id)?
+            .harness
+            .clone();
+        agent::stop_key(&harness, &Self::visible_lines(&self.get_pane(pane_id)?))
+    }
+
+    /// agy's input box as its pane shows it, or None for another harness.
+    pub fn agy_input_box(&self, pane_id: PaneId) -> Option<harness::agy::InputBox> {
+        let is_agy = self
+            .agent_runtime_by_pane
+            .read()
+            .get(&pane_id)
+            .is_some_and(|runtime| runtime.harness == AgentHarness::Agy);
+        if !is_agy {
+            return None;
+        }
+        harness::agy::input_box(&Self::visible_lines(&self.get_pane(pane_id)?))
+    }
+
+    /// Presses the key that sends the messages agy holds into its running
+    /// turn, as agy names it beside them. Returns whether it named one.
+    pub fn send_held_agy_messages(&self, pane_id: PaneId) -> anyhow::Result<bool> {
+        let Some(key) = self
+            .agy_input_box(pane_id)
+            .and_then(|state| state.send_now_key)
+        else {
+            return Ok(false);
+        };
+        let bytes = agent::hinted_key_bytes(&key)
+            .with_context(|| format!("agy's send-now key is {key}, which cannot be sent"))?;
+        self.press_agent_key(pane_id, &bytes)?;
+        Ok(true)
+    }
+
+    /// Writes a key to an agent's pane as input of its own.
+    pub fn press_agent_key(&self, pane_id: PaneId, bytes: &[u8]) -> anyhow::Result<()> {
+        let pane = self
+            .get_pane(pane_id)
+            .with_context(|| format!("pane {pane_id} disappeared"))?;
+        pane.writer().write_all(bytes)?;
+        Ok(())
+    }
+
     /// Whether the agy pane's input box is empty.
     pub fn agy_input_box_empty(&self, pane_id: PaneId) -> bool {
         self.get_pane(pane_id).is_some_and(|pane| {
@@ -5133,7 +5166,7 @@ impl Mux {
         let pane = self
             .get_pane(pane_id)
             .with_context(|| format!("pane {pane_id} disappeared"))?;
-        let key = agent::claude_stash_key().map_err(|why| anyhow!(why))?;
+        let key = agent::claude_stash_key(self.agent_pid(pane_id)).map_err(|why| anyhow!(why))?;
         self.thaw_agent_pane(pane_id);
         pane.writer().write_all(&key)?;
         Ok(())
@@ -8782,11 +8815,12 @@ mod test {
     use wakterm_term::color::ColorPalette;
     use wakterm_term::{KeyCode, KeyModifiers, Line, MouseEvent, StableRowIndex};
 
+    /// Tests that change the environment hold this one lock, in every file of
+    /// the crate, since they all run in one process. A test that fails while
+    /// holding it must not fail every later one.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// Serializes tests that change process environment variables. A test
-    /// that fails while holding the lock must not fail every later one.
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -11561,7 +11595,7 @@ mod test {
     }
 
     #[test]
-    fn a_message_written_while_agy_works_is_a_steer_and_is_not_taken_back() {
+    fn a_message_is_taken_back_only_from_an_agy_that_works() {
         let _test_lock = TEST_MUX_LOCK.lock();
         let _executor = promise::spawn::SimpleExecutor::new();
         let domain = Arc::new(FakeDomain::new());
@@ -11598,14 +11632,6 @@ mod test {
         let (idle, working) = (panes[0], panes[1]);
         assert!(mux.agy_screen_shows_turn(working));
         assert!(!mux.agy_screen_shows_turn(idle));
-        // A box prepared while agy works holds a steer, submitted once.
-        mux.note_agy_input_box_prepared(working);
-        assert!(mux.take_agy_working_when_prepared(working));
-        assert!(!mux.take_agy_working_when_prepared(working));
-        // A box prepared while agy waits for input does not; if a turn has
-        // started by Enter, the message is taken back.
-        mux.note_agy_input_box_prepared(idle);
-        assert!(!mux.take_agy_working_when_prepared(idle));
         assert!(!mux.withdraw_typed_input_if_agent_working(idle).unwrap());
         assert!(mux.withdraw_typed_input_if_agent_working(working).unwrap());
     }
@@ -14754,6 +14780,7 @@ mod test {
             paste: true,
             return_final: false,
             timeout_ms: 0,
+            mode: crate::agent_admission::AgentPromptMode::Idle,
         };
         let candidate = match mux.capture_agent_admission(request.clone()) {
             AgentAdmissionCapture::Candidate(candidate) => candidate.refresh(),
@@ -14847,7 +14874,7 @@ mod test {
         // as mouse input while a frozen agent wakes, refuses the prompt
         // before any of it is written.
         mux.record_agent_input_generation(pane_id, "mouse");
-        assert_eq!(refusal(&interrupted), AgentAdmissionStatus::Busy);
+        assert_eq!(refusal(&interrupted), AgentAdmissionStatus::Blocked);
         let candidate = capture(candidate.request.clone());
         harness.start_time += 1;
         mux.panes.write().insert(pane_id, make_pane(Some(harness)));
@@ -15413,6 +15440,7 @@ mod test {
             paste: false,
             return_final: false,
             timeout_ms: 0,
+            mode: crate::agent_admission::AgentPromptMode::Idle,
         };
         let crate::agent_admission::AgentAdmissionCapture::Candidate(candidate) =
             mux.capture_agent_admission(request)
@@ -17518,6 +17546,7 @@ mod test {
             paste: false,
             return_final: false,
             timeout_ms: 0,
+            mode: crate::agent_admission::AgentPromptMode::Idle,
         };
         let crate::agent_admission::AgentAdmissionCapture::Candidate(candidate) =
             mux.capture_agent_admission(request)
@@ -17889,6 +17918,7 @@ mod test {
             paste: false,
             return_final: true,
             timeout_ms: 0,
+            mode: crate::agent_admission::AgentPromptMode::Idle,
         };
         let service = mux.agent_service();
         let candidate = match service.capture_admission(admission.clone()) {
@@ -18161,6 +18191,7 @@ mod test {
             paste: false,
             return_final: true,
             timeout_ms: 0,
+            mode: crate::agent_admission::AgentPromptMode::Idle,
         };
         let crate::agent_admission::AgentAdmissionCapture::Candidate(candidate) =
             mux.capture_agent_admission(request)

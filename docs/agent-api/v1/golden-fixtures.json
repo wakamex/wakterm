@@ -7,6 +7,7 @@
     "capabilities": [
       "catalog.v1",
       "prompt_admission.v1",
+      "agent_send_modes.v1",
       "return_request_terminal_stream.v1",
       "event_stream.v1",
       "approval_control.v1",
@@ -28,6 +29,7 @@
     "capabilities": [
       "catalog.v1",
       "prompt_admission.v1",
+      "agent_send_modes.v1",
       "return_request_terminal_stream.v1",
       "event_stream.v1",
       "approval_control.v1",
@@ -83,6 +85,48 @@
       "return_final": false,
       "request": null,
       "detail": null
+    },
+    "blocked": {
+      "schema": "wakterm.agent-api.v1",
+      "request_id": "request-blocked",
+      "status": "blocked",
+      "definitive": true,
+      "prompt_written": false,
+      "agent_id": "agent-zola",
+      "incarnation_id": "incarnation-zola-7",
+      "return_final": false,
+      "request": null,
+      "detail": "the target is waiting for dialog open",
+      "mode": "steer",
+      "interrupted": false
+    },
+    "unsupported": {
+      "schema": "wakterm.agent-api.v1",
+      "request_id": "request-unsupported",
+      "status": "unsupported",
+      "definitive": true,
+      "prompt_written": false,
+      "agent_id": "agent-zola",
+      "incarnation_id": "incarnation-zola-7",
+      "return_final": false,
+      "request": null,
+      "detail": "gemini holds a message sent during a turn until the turn ends, or is untested; use the mode idle or now",
+      "mode": "steer",
+      "interrupted": false
+    },
+    "accepted_after_interrupt": {
+      "schema": "wakterm.agent-api.v1",
+      "request_id": "request-now",
+      "status": "accepted",
+      "definitive": true,
+      "prompt_written": true,
+      "agent_id": "agent-zola",
+      "incarnation_id": "incarnation-zola-7",
+      "return_final": false,
+      "request": null,
+      "detail": null,
+      "mode": "now",
+      "interrupted": true
     },
     "busy": {
       "schema": "wakterm.agent-api.v1",

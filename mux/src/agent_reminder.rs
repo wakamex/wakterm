@@ -110,6 +110,19 @@ impl AgentReminderStore {
     }
 
     /// Removes a reminder, returning whether it existed.
+    /// Saves a change to a reminder unless it was cancelled meanwhile, as an
+    /// agent can do while the reminder is still being delivered to it.
+    pub fn update(&self, reminder: &AgentReminder) -> anyhow::Result<bool> {
+        Ok(self.connect()?.execute(
+            "UPDATE agent_reminder_v1 SET due_at = ?2, record_json = ?3 WHERE id = ?1",
+            params![
+                reminder.id,
+                reminder.due_at.to_rfc3339(),
+                serde_json::to_string(reminder)?
+            ],
+        )? == 1)
+    }
+
     pub fn cancel(&self, id: &str) -> anyhow::Result<bool> {
         Ok(self
             .connect()?

@@ -6,7 +6,7 @@ tags:
 
 When `true`, Wakterm freezes an idle Claude agent after 30 seconds without input, so the operating system can page out its memory, and thaws it before input reaches it. An idle Claude Code process otherwise wakes every second to check files, which keeps its memory resident.
 
-A frozen agent is thawed before any input reaches its pane: keys, mouse input the program receives, pastes, `wakterm agent send`, admissions, approval answers and reminders. Focusing the pane or resizing it also thaws it. A frozen process looks idle in `wakterm agent list`, as it did before it was frozen.
+A frozen agent is thawed before any input reaches its pane: keys, mouse input the program receives, pastes, `wakterm agent send`, approval answers and reminders. Focusing the pane or resizing it also thaws it. A frozen process looks idle in `wakterm agent list`, as it did before it was frozen.
 
 Wakterm freezes a Claude agent only when every wakeup reaches it as input through Wakterm, and Claude reports in its session record that:
 

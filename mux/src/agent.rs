@@ -1565,6 +1565,92 @@ pub fn input_blocked_reason(runtime: &AgentRuntimeSnapshot) -> Option<String> {
     .then(|| "the target is waiting for an approval".to_string())
 }
 
+/// The word after the key in the hint a harness shows while a turn runs, such
+/// as "esc to interrupt", or None for a harness not known to show one.
+pub(crate) fn stop_hint(harness: &AgentHarness) -> Option<&'static str> {
+    match harness {
+        AgentHarness::Claude
+        | AgentHarness::Codex
+        | AgentHarness::Devin
+        | AgentHarness::Muse
+        | AgentHarness::Opencode => Some("interrupt"),
+        AgentHarness::Agy | AgentHarness::Gemini => Some("cancel"),
+        _ => None,
+    }
+}
+
+/// Whether the harness is known to show the key that stops its turn.
+pub fn can_stop_turn(harness: &AgentHarness) -> bool {
+    stop_hint(harness).is_some()
+}
+
+/// The key that stops a harness's running turn, as its screen names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StopKey {
+    pub bytes: Vec<u8>,
+    /// The hint asks for two presses, as Devin's "esc twice to interrupt".
+    pub twice: bool,
+    /// The hint asks for one more press, as OpenCode's does after the first.
+    pub again: bool,
+}
+
+/// How many of the lowest lines that are not blank can hold the stop hint.
+const STOP_HINT_LINES: usize = 14;
+
+/// Reads the key that stops the running turn from the hint on the harness's
+/// screen, so that a key the user rebound is the one pressed. The lowest hint
+/// counts, since the conversation above can quote one.
+pub fn stop_key(harness: &AgentHarness, lines: &[wakterm_term::Line]) -> Option<StopKey> {
+    let action = stop_hint(harness)?;
+    lines
+        .iter()
+        .rev()
+        .map(|line| line.as_str().to_lowercase())
+        .filter(|line| !line.trim().is_empty())
+        .take(STOP_HINT_LINES)
+        .find_map(|line| {
+            let words = line
+                .split(|c: char| c.is_whitespace() || "()\u{b7}\u{2022},".contains(c))
+                .filter(|word| !word.is_empty())
+                .collect::<Vec<_>>();
+            (1..words.len()).rev().find_map(|at| {
+                if words[at] != action {
+                    return None;
+                }
+                let mut before = words[..at].iter().rev().copied().peekable();
+                before.next_if_eq(&"to");
+                let twice = before.next_if_eq(&"twice").is_some();
+                let again = before.next_if_eq(&"again").is_some();
+                Some(StopKey {
+                    bytes: hinted_key_bytes(before.next()?)?,
+                    twice,
+                    again,
+                })
+            })
+        })
+}
+
+/// The bytes that press a key as a harness's hint spells it.
+pub(crate) fn hinted_key_bytes(key: &str) -> Option<Vec<u8>> {
+    match key {
+        "esc" | "escape" => Some(vec![0x1b]),
+        key => claude_key_bytes(&claude_key_name(key)),
+    }
+}
+
+/// Whether Claude still holds `prompt`, queued since `since`, for after its
+/// current step or for its next turn.
+pub fn claude_holds_queued(
+    transcript: &Path,
+    prompt: &str,
+    since: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    let end = fs::metadata(transcript)?.len();
+    Ok(claude_unread_queued_input(transcript, end, since)?
+        .iter()
+        .any(|queued| unwrap_claude_paste(queued).trim() == prompt.trim()))
+}
+
 /// Why a message written to the harness's pane would not arrive in an empty
 /// input box, judged from the pane's visible lines.
 pub fn input_box_blocked(
@@ -2747,8 +2833,8 @@ pub(crate) fn claude_waiting_for_answer(metadata: &AgentMetadata) -> bool {
 
 /// Whether the user's Claude keybindings change the keys of the question
 /// dialog: its lists, question tabs, or confirmation.
-pub(crate) fn claude_dialog_keys_rebound() -> bool {
-    let Some(path) = claude_sessions_root()
+pub(crate) fn claude_dialog_keys_rebound(pid: Option<u32>) -> bool {
+    let Some(path) = claude_sessions_root_for(pid)
         .and_then(|projects| projects.parent().map(|root| root.join("keybindings.json")))
     else {
         return false;
@@ -2766,11 +2852,12 @@ const CLAUDE_STASH_ACTION: &str = "chat:stash";
 const CLAUDE_STASH_DEFAULT_KEY: &str = "ctrl+s";
 
 /// The bytes that press the key Claude's stash action is bound to, read
-/// from the user's `keybindings.json` on each use. The error says why no
+/// on each use from the `keybindings.json` of the config directory that the
+/// Claude process `pid` runs with. The error says why no
 /// key can be pressed: the action has none, or its key is not one that can
 /// be sent as input.
-pub(crate) fn claude_stash_key() -> Result<Vec<u8>, String> {
-    let config = claude_sessions_root()
+pub(crate) fn claude_stash_key(pid: Option<u32>) -> Result<Vec<u8>, String> {
+    let config = claude_sessions_root_for(pid)
         .and_then(|projects| projects.parent().map(|root| root.join("keybindings.json")))
         .and_then(|path| fs::read_to_string(path).ok());
     claude_stash_key_from(config.as_deref())
@@ -5398,6 +5485,7 @@ fn normalize_declared_cwd(cwd: &str) -> String {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::test::env_lock;
     use chrono::{Datelike, TimeZone};
     use rusqlite::{params, Connection};
     use std::collections::HashMap;
@@ -5604,16 +5692,6 @@ mod test {
         assert_eq!(AgentHarness::Unknown.name(), "unknown");
         assert!(AgentHarness::Gemini.restorable());
         assert!(AgentHarness::Endchat.turns_survive_mux_restart());
-    }
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    /// Serializes tests that change process environment variables. A test
-    /// that fails while holding the lock must not fail every later one.
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// The view of a whole Claude transcript, checked to match the view
@@ -6631,6 +6709,103 @@ mod test {
     }
 
     #[test]
+    fn the_stop_key_is_the_one_the_harness_names_while_it_works() {
+        let key = |harness: AgentHarness, rows: &[&str]| {
+            let lines = rows
+                .iter()
+                .map(|row| wakterm_term::Line::from_text(row, &Default::default(), 0, None))
+                .collect::<Vec<_>>();
+            stop_key(&harness, &lines)
+        };
+        let once = |bytes: &[u8]| {
+            Some(StopKey {
+                bytes: bytes.to_vec(),
+                twice: false,
+                again: false,
+            })
+        };
+        // Rows as claude 2.1.355, codex 0.178, agy 1.6.2, devin 3000.17,
+        // opencode 1.19.3 and gemini 0.71 drew them.
+        assert_eq!(
+            key(
+                AgentHarness::Claude,
+                &["  \u{23f5}\u{23f5} bypass permissions on (shift+tab to cycle) \u{b7} esc to interrupt", ""]
+            ),
+            once(b"\x1b")
+        );
+        assert_eq!(
+            key(
+                AgentHarness::Codex,
+                &[
+                    "\u{2022} Working (29s \u{2022} esc to interrupt) \u{b7} 1 background terminal running \u{b7} /stop to close",
+                    "\u{203a} Ask Codex to do anything",
+                ]
+            ),
+            once(b"\x1b")
+        );
+        assert_eq!(
+            key(
+                AgentHarness::Agy,
+                &["esc to cancel          auto \u{b7} Gemini Helium"]
+            ),
+            once(b"\x1b")
+        );
+        assert_eq!(
+            key(
+                AgentHarness::Devin,
+                &["\u{2809} Running tools \u{b7} 9s (esc twice to interrupt)"]
+            ),
+            Some(StopKey {
+                bytes: vec![0x1b],
+                twice: true,
+                again: false
+            })
+        );
+        assert_eq!(
+            key(
+                AgentHarness::Opencode,
+                &["   \u{2b1d}\u{25a0}  esc interrupt     14.4K (1%)"]
+            ),
+            once(b"\x1b")
+        );
+        assert_eq!(
+            key(
+                AgentHarness::Gemini,
+                &[" \u{283c} Thinking... (esc to cancel, 5s)   ? for shortcuts"]
+            ),
+            once(b"\x1b")
+        );
+        // A rebound key is the one named, and one that cannot be sent is not
+        // replaced by a guess.
+        assert_eq!(
+            key(AgentHarness::Claude, &["ctrl+x to interrupt"]),
+            once(b"\x18")
+        );
+        assert_eq!(key(AgentHarness::Claude, &["f5 to interrupt"]), None);
+        // An idle harness names none, nor does another harness's word count.
+        assert_eq!(key(AgentHarness::Claude, &["? for shortcuts"]), None);
+        assert_eq!(key(AgentHarness::Claude, &["Esc to cancel"]), None);
+        assert_eq!(key(AgentHarness::Zcode, &["esc to interrupt"]), None);
+    }
+
+    #[test]
+    fn claude_holds_a_message_until_its_transcript_shows_it_read() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("session.jsonl");
+        let since = Utc::now();
+        let at = (since + chrono::Duration::seconds(1)).to_rfc3339();
+        let queued = serde_json::json!({"type": "queue-operation", "operation": "enqueue",
+            "timestamp": at, "content": "stop that"});
+        let taken = serde_json::json!({"type": "queue-operation", "operation": "remove",
+            "timestamp": at, "content": "stop that", "reason": "absorbed_mid_turn"});
+        fs::write(&path, format!("{queued}\n")).unwrap();
+        assert!(claude_holds_queued(&path, "stop that\n", since).unwrap());
+        assert!(!claude_holds_queued(&path, "another", since).unwrap());
+        fs::write(&path, format!("{queued}\n{taken}\n")).unwrap();
+        assert!(!claude_holds_queued(&path, "stop that", since).unwrap());
+    }
+
+    #[test]
     fn claude_stash_key_follows_the_users_keybindings() {
         let key = |config: &str| claude_stash_key_from(Some(config));
         let chat = |bindings: &str| {
@@ -7010,6 +7185,20 @@ mod test {
         ]);
         let state = crate::harness::agy::input_box(&queued).unwrap();
         assert!(state.queued && !state.working && !state.idle);
+        assert_eq!(state.send_now_key.as_deref(), Some("alt+m"));
+        assert_eq!(hinted_key_bytes("alt+m"), Some(b"\x1bm".to_vec()));
+        // As agy 1.6.2 draws one once its send-now key was pressed.
+        let sending = crate::harness::agy::input_box(&screen(&[
+            "\u{25b8} Also reply with MANGO.",
+            "  \u{23bf}  Sending to agent...",
+            &rule,
+            ">",
+            &rule,
+            "  Press up to edit queued messages          auto \u{00b7} Gemini Helium",
+        ]))
+        .unwrap();
+        assert_eq!(sending.queued_inputs, ["Also reply with MANGO."]);
+        assert_eq!(sending.send_now_key, None);
         assert_eq!(
             state.queued_inputs,
             [

@@ -10,6 +10,7 @@ use mux::tab::{NotifyMux, TabId};
 use mux::{Mux, MuxNotification};
 use promise::spawn::spawn_into_main_thread;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use termwiz::surface::SequenceNo;
@@ -484,14 +485,10 @@ pub struct SessionHandler {
     client_id: Option<Arc<ClientId>>,
     proxy_client_id: Option<ClientId>,
     authority: ConnectionAuthority,
-    /// Holds agent input box leases between this connection's
-    /// PrepareAgentInputBox and SubmitTypedInput.
-    input_holder: mux::agent_input_lease::Holder,
 }
 
 impl Drop for SessionHandler {
     fn drop(&mut self) {
-        mux::agent_input_lease::revoke(self.input_holder);
         if let Some(client_id) = self.client_id.take() {
             let mux = Mux::get();
             mux.unregister_client(&client_id);
@@ -512,7 +509,6 @@ impl SessionHandler {
             client_id: None,
             proxy_client_id: None,
             authority,
-            input_holder: mux::agent_input_lease::new_holder(),
         }
     }
 
@@ -891,83 +887,6 @@ impl SessionHandler {
                 })
                 .detach();
             }
-            Pdu::PrepareAgentInputBox(PrepareAgentInputBox { pane_id }) => {
-                // The box is this connection's until it submits, so another
-                // sender cannot type into it meanwhile.
-                let holder = self.input_holder;
-                spawn_into_main_thread(async move {
-                    let (taken, result) =
-                        match mux::agent_input_lease::acquire(pane_id, holder).await {
-                            Err(blocked) => (
-                                false,
-                                Ok(PrepareAgentInputBoxResponse {
-                                    blocked: Some(blocked),
-                                    draft_stashed: false,
-                                }),
-                            ),
-                            Ok(taken) => (taken, prepare_agent_input_box(pane_id).await),
-                        };
-                    if result
-                        .as_ref()
-                        .is_ok_and(|prepared| prepared.blocked.is_none())
-                    {
-                        Mux::get().note_agy_input_box_prepared(pane_id);
-                    }
-                    // Only a lease this request took is given up, not one the
-                    // connection already held for a request still writing.
-                    if taken
-                        && !result
-                            .as_ref()
-                            .is_ok_and(|prepared| prepared.blocked.is_none())
-                    {
-                        mux::agent_input_lease::release(pane_id, holder);
-                    }
-                    send_response(result.map(Pdu::PrepareAgentInputBoxResponse));
-                })
-                .detach();
-            }
-            Pdu::SubmitTypedInput(SubmitTypedInput { pane_id }) => {
-                let holder = self.input_holder;
-                spawn_into_main_thread(async move {
-                    let result = async {
-                        wait_for_redraw(pane_id).await;
-                        // A message written while agy was already working is
-                        // a steer, which agy holds for its next turn.
-                        let steer = Mux::get().take_agy_working_when_prepared(pane_id);
-                        if !steer && Mux::get().withdraw_typed_input_if_agent_working(pane_id)? {
-                            wait_for_redraw(pane_id).await;
-                            // Text left in the box may still be sent later,
-                            // so only a box that is empty again means
-                            // nothing was delivered.
-                            anyhow::ensure!(
-                                Mux::get().agy_input_box_empty(pane_id),
-                                "agy started a turn before the message was submitted; the \
-                                 message was left in its input box, since it could not be \
-                                 removed"
-                            );
-                            return Ok(Pdu::SubmitTypedInputResponse(SubmitTypedInputResponse {
-                                taken_back: Some(
-                                    "agy started a turn before the message was submitted; the \
-                                     message was taken back out of its input box"
-                                        .to_string(),
-                                ),
-                            }));
-                        }
-                        let pane = Mux::get()
-                            .get_pane(pane_id)
-                            .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
-                        Mux::get().note_codex_steer(pane_id);
-                        pane.writer().write_all(b"\r")?;
-                        Ok(Pdu::SubmitTypedInputResponse(SubmitTypedInputResponse {
-                            taken_back: None,
-                        }))
-                    }
-                    .await;
-                    mux::agent_input_lease::release(pane_id, holder);
-                    send_response(result);
-                })
-                .detach();
-            }
             Pdu::AdmitAgentPrompt(AdmitAgentPrompt { request }) => {
                 schedule_agent_prompt_admission(request, move |result| {
                     send_response(result.map(|receipt| {
@@ -996,54 +915,15 @@ impl SessionHandler {
                 })
                 .detach();
             }
-            Pdu::SubmitAgentRequest(SubmitAgentRequest {
-                pane_id,
-                request_id,
-                prompt,
-                paste,
-                timeout_ms,
+            Pdu::InterruptAgent(InterruptAgent {
+                agent_id,
+                incarnation_id,
             }) => {
                 spawn_into_main_thread(async move {
-                    let request = {
-                        let mux = Mux::get();
-                        let target = mux
-                            .list_agents_cached()
-                            .into_iter()
-                            .find(|agent| agent.pane_id == pane_id)
-                            .ok_or_else(|| anyhow!("pane {pane_id} is not an adopted agent"));
-                        target.and_then(|target| {
-                            let incarnation_id =
-                                mux::agent_admission::incarnation_id(&target.metadata).ok_or_else(
-                                    || anyhow!("target process incarnation is not confirmed"),
-                                )?;
-                            Ok(mux::agent_admission::AgentPromptAdmissionRequest {
-                                request_id,
-                                agent_id: target.metadata.agent_id.clone(),
-                                incarnation_id,
-                                prompt,
-                                paste,
-                                return_final: true,
-                                timeout_ms,
-                            })
-                        })
-                    };
-                    match request {
-                        Ok(request) => schedule_agent_prompt_admission(request, move |result| {
-                            let response = result.and_then(|receipt| {
-                                let detail = receipt.detail.clone().unwrap_or_else(|| {
-                                    format!("agent prompt admission was {:?}", receipt.status)
-                                });
-                                match receipt.request {
-                                    Some(request) => Ok(Pdu::SubmitAgentRequestResponse(
-                                        SubmitAgentRequestResponse { request },
-                                    )),
-                                    None => Err(anyhow!("{detail}")),
-                                }
-                            });
-                            send_response(response);
-                        }),
-                        Err(err) => send_response(Err(err)),
-                    }
+                    let result = interrupt_agent(agent_id, incarnation_id).await;
+                    send_response(result.map(|receipt| {
+                        Pdu::InterruptAgentResponse(InterruptAgentResponse { receipt })
+                    }));
                 })
                 .detach();
             }
@@ -2017,7 +1897,6 @@ impl SessionHandler {
             | Pdu::GetPaneStatusResponse { .. }
             | Pdu::ListAgentsResponse { .. }
             | Pdu::ListAgentsCachedResponse { .. }
-            | Pdu::SubmitAgentRequestResponse { .. }
             | Pdu::GetAgentRequestResponse { .. }
             | Pdu::ListAgentRequestEventsResponse { .. }
             | Pdu::CancelAgentRequestResponse { .. }
@@ -2030,8 +1909,7 @@ impl SessionHandler {
             | Pdu::AgentReminderResponse { .. }
             | Pdu::ListAgentRemindersResponse { .. }
             | Pdu::CancelAgentReminderResponse { .. }
-            | Pdu::PrepareAgentInputBoxResponse { .. }
-            | Pdu::SubmitTypedInputResponse { .. }
+            | Pdu::InterruptAgentResponse { .. }
             | Pdu::PreparedCodexLaunch { .. }
             | Pdu::SetClipboard { .. }
             | Pdu::NotifyAlert { .. }
@@ -2133,12 +2011,25 @@ const CLAUDE_STATUS_CONFIRMATION: std::time::Duration = std::time::Duration::fro
 /// is stuck, and the client can repeat it again later.
 const ADMISSION_IN_FLIGHT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Delivers a message to an agent, once per `request_id`. Every sender uses
+/// this: `wakterm agent send`, reminders and the resuming of turns.
 pub(crate) async fn admit_agent_prompt(
     request: mux::agent_admission::AgentPromptAdmissionRequest,
 ) -> anyhow::Result<mux::agent_admission::AgentAdmissionReceipt> {
+    let interrupted = AtomicBool::new(false);
+    let mut receipt = deliver_agent_prompt(request, &interrupted).await?;
+    receipt.interrupted |= interrupted.load(Ordering::Relaxed);
+    Ok(receipt)
+}
+
+/// Sets `interrupted` once it has stopped a running turn.
+async fn deliver_agent_prompt(
+    request: mux::agent_admission::AgentPromptAdmissionRequest,
+    interrupted: &AtomicBool,
+) -> anyhow::Result<mux::agent_admission::AgentAdmissionReceipt> {
     use mux::agent_admission::{
         request_matches_admission, AgentAdmissionCapture, AgentAdmissionReceipt,
-        AgentAdmissionStatus, OneWayAdmissionClaim,
+        AgentAdmissionStatus, AgentPromptMode, OneWayAdmissionClaim,
     };
     use mux::agent_request::AgentRequestState;
 
@@ -2166,6 +2057,32 @@ pub(crate) async fn admit_agent_prompt(
         let mux = Mux::get();
         let service = mux.agent_service();
         (service.request_store(), service.admission_store())
+    };
+
+    if request.return_final && request.mode != AgentPromptMode::Idle {
+        return Ok(AgentAdmissionReceipt::rejected(
+            &request,
+            AgentAdmissionStatus::Invalid,
+            "return_final needs the mode idle, since it returns the end of the prompt's own turn",
+        ));
+    }
+    // Nothing was written, so the request_id can be used again.
+    let refuse = |receipt: AgentAdmissionReceipt| {
+        let release =
+            release_unwritten_claim(&request, request_store.clone(), admission_store.clone());
+        async {
+            match release.await {
+                Ok(()) => receipt,
+                Err(err) => AgentAdmissionReceipt::rejected(
+                    &request,
+                    AgentAdmissionStatus::InternalFailure,
+                    format!(
+                        "prompt was not written, but its admission claim could not be \
+                         released: {err:#}"
+                    ),
+                ),
+            }
+        }
     };
 
     if request.return_final {
@@ -2255,46 +2172,24 @@ pub(crate) async fn admit_agent_prompt(
     {
         AgentAdmissionCapture::Candidate(candidate) => candidate,
         AgentAdmissionCapture::Rejected(receipt) => {
-            if let Err(err) =
-                release_unwritten_claim(&request, request_store.clone(), admission_store.clone())
-                    .await
-            {
-                return Ok(AgentAdmissionReceipt::rejected(
+            return Ok(refuse(receipt).await);
+        }
+    };
+    let candidate =
+        match promise::spawn::spawn_into_new_thread(move || Ok(candidate.refresh())).await {
+            Ok(candidate) => candidate,
+            Err(err) => {
+                return Ok(refuse(AgentAdmissionReceipt::rejected(
                     &request,
                     AgentAdmissionStatus::InternalFailure,
-                    format!("prompt was not written, but its admission claim could not be released: {err:#}"),
-                ));
+                    format!("could not refresh target observation: {err:#}"),
+                ))
+                .await);
             }
-            return Ok(receipt);
-        }
-    };
-    let candidate = match promise::spawn::spawn_into_new_thread(move || Ok(candidate.refresh()))
-        .await
-    {
-        Ok(candidate) => candidate,
-        Err(err) => {
-            let _ =
-                release_unwritten_claim(&request, request_store.clone(), admission_store.clone())
-                    .await;
-            return Ok(AgentAdmissionReceipt::rejected(
-                &request,
-                AgentAdmissionStatus::InternalFailure,
-                format!("could not refresh target observation: {err:#}"),
-            ));
-        }
-    };
+        };
 
     if let Some(receipt) = Mux::get().agent_service().validate_admission(&candidate) {
-        if let Err(err) =
-            release_unwritten_claim(&request, request_store.clone(), admission_store.clone()).await
-        {
-            return Ok(AgentAdmissionReceipt::rejected(
-                &request,
-                AgentAdmissionStatus::InternalFailure,
-                format!("prompt was not written, but its admission claim could not be released: {err:#}"),
-            ));
-        }
-        return Ok(receipt);
+        return Ok(refuse(receipt).await);
     }
 
     // The input box is this admission's until the prompt is recorded, so
@@ -2303,7 +2198,7 @@ pub(crate) async fn admit_agent_prompt(
     let (_input_box, blocked) = match mux::agent_input_lease::hold(candidate.pane_id).await {
         Err(blocked) => (None, Some(blocked)),
         Ok(held) => match prepare_agent_input_box(candidate.pane_id).await {
-            Ok(prepared) => (Some(held), prepared.blocked),
+            Ok(blocked) => (Some(held), blocked),
             Err(err) => (
                 Some(held),
                 Some(format!("the input box could not be prepared: {err:#}")),
@@ -2311,36 +2206,58 @@ pub(crate) async fn admit_agent_prompt(
         },
     };
     if let Some(reason) = blocked {
-        if let Err(err) =
-            release_unwritten_claim(&request, request_store.clone(), admission_store.clone()).await
-        {
-            return Ok(AgentAdmissionReceipt::rejected(
-                &request,
-                AgentAdmissionStatus::InternalFailure,
-                format!("prompt was not written, but its admission claim could not be released: {err:#}"),
-            ));
-        }
-        return Ok(AgentAdmissionReceipt::rejected(
+        return Ok(refuse(AgentAdmissionReceipt::rejected(
             &request,
-            AgentAdmissionStatus::Busy,
+            AgentAdmissionStatus::Blocked,
             reason,
-        ));
+        ))
+        .await);
+    }
+
+    // Claude sends the messages it holds as soon as its turn is stopped, so
+    // there the message goes in first. The others are stopped first.
+    let claude = matches!(candidate.runtime.harness, mux::agent::AgentHarness::Claude);
+    let mut candidate = candidate;
+    if request.mode == AgentPromptMode::Now && candidate.working() {
+        if let Some(reason) = why_turn_cannot_be_stopped(candidate.pane_id) {
+            return Ok(refuse(AgentAdmissionReceipt::rejected(
+                &request,
+                AgentAdmissionStatus::Blocked,
+                reason,
+            ))
+            .await);
+        }
+        if !claude {
+            let refusal = match stop_turn(&candidate).await {
+                Ok(Some(stopped)) => {
+                    interrupted.store(true, Ordering::Relaxed);
+                    candidate = stopped;
+                    // Messages the harness held can have started a turn.
+                    (candidate.working()
+                        && !mux::agent_admission::steers_running_turn(&candidate.runtime.harness))
+                    .then(|| "messages the agent held started another turn".to_string())
+                }
+                Ok(None) => Some(format!(
+                    "the key that stops the turn was pressed, but the turn did not end within {} s",
+                    TURN_STOP_LIMIT.as_secs()
+                )),
+                Err(err) => Some(format!("the turn could not be stopped: {err:#}")),
+            };
+            if let Some(detail) = refusal {
+                return Ok(refuse(AgentAdmissionReceipt::rejected(
+                    &request,
+                    AgentAdmissionStatus::Busy,
+                    detail,
+                ))
+                .await);
+            }
+        }
     }
 
     let mut return_request = match candidate.proposed_return_request() {
         Ok(request) => request,
         Err(receipt) => {
-            if let Err(cleanup_err) =
-                release_unwritten_claim(&request, request_store.clone(), admission_store.clone())
-                    .await
-            {
-                return Ok(AgentAdmissionReceipt::rejected(
-                    &request,
-                    AgentAdmissionStatus::InternalFailure,
-                    format!("prompt was not written, but its admission claim could not be released after observer failure: {cleanup_err:#}"),
-                ));
-            }
-            return Ok(receipt);
+            return Ok(refuse(receipt).await);
         }
     };
     if let Some(proposed) = return_request.as_ref() {
@@ -2375,7 +2292,10 @@ pub(crate) async fn admit_agent_prompt(
     // prompt typed meanwhile would be taken back at Enter, and no later idle
     // event would tell the sender to try again. So the screen is given time
     // to catch up before anything is written.
-    let refusal = if wait_while_agy_screen_shows_turn(candidate.pane_id).await {
+    let refusal = if !candidate.working()
+        && wait_while_agy_screen_shows_turn(candidate.pane_id).await
+        && request.mode == AgentPromptMode::Idle
+    {
         Some(AgentAdmissionReceipt::rejected(
             &request,
             AgentAdmissionStatus::Busy,
@@ -2385,16 +2305,7 @@ pub(crate) async fn admit_agent_prompt(
         Mux::get().agent_service().validate_admission(&candidate)
     };
     if let Some(receipt) = refusal {
-        if let Err(err) =
-            release_unwritten_claim(&request, request_store.clone(), admission_store.clone()).await
-        {
-            return Ok(AgentAdmissionReceipt::rejected(
-                &request,
-                AgentAdmissionStatus::InternalFailure,
-                format!("prompt was not written, but its admission claim could not be released: {err:#}"),
-            ));
-        }
-        return Ok(receipt);
+        return Ok(refuse(receipt).await);
     }
 
     if Mux::get().thaw_agent_pane(candidate.pane_id) {
@@ -2409,32 +2320,22 @@ pub(crate) async fn admit_agent_prompt(
     let delivery = match Mux::get().agent_service().write_admitted_prompt(&candidate) {
         Ok(()) => {
             wait_for_redraw(candidate.pane_id).await;
-            match Mux::get().withdraw_typed_input_if_agent_working(candidate.pane_id) {
+            let withdrawn = if request.mode == AgentPromptMode::Idle {
+                Mux::get().withdraw_typed_input_if_agent_working(candidate.pane_id)
+            } else {
+                Ok(false)
+            };
+            match withdrawn {
                 Ok(true) => {
                     wait_for_redraw(candidate.pane_id).await;
                     if Mux::get().agy_input_box_empty(candidate.pane_id) {
-                        if let Err(err) = release_unwritten_claim(
-                            &request,
-                            request_store.clone(),
-                            admission_store.clone(),
-                        )
-                        .await
-                        {
-                            return Ok(AgentAdmissionReceipt::rejected(
-                                &request,
-                                AgentAdmissionStatus::InternalFailure,
-                                format!(
-                                    "the prompt was taken back, but its admission claim could \
-                                     not be released: {err:#}"
-                                ),
-                            ));
-                        }
-                        return Ok(AgentAdmissionReceipt::rejected(
+                        return Ok(refuse(AgentAdmissionReceipt::rejected(
                             &request,
                             AgentAdmissionStatus::Busy,
                             "agy started a turn before the prompt was submitted; the prompt \
                              was taken back out of its input box",
-                        ));
+                        ))
+                        .await);
                     }
                     Err(anyhow!(
                         "agy started a turn before the prompt was submitted, and the prompt \
@@ -2472,14 +2373,59 @@ pub(crate) async fn admit_agent_prompt(
             } else {
                 // Written bytes are not delivery: a harness can drop input, for
                 // example while one of its own dialogs holds keyboard focus.
-                let receipt = match confirm_admitted_input(
-                    &candidate,
-                    &event_store,
-                    events_before_write,
-                    written_at,
-                )
-                .await
-                {
+                let taken = if request.mode == AgentPromptMode::Idle {
+                    None
+                } else {
+                    taken_into_running_turn(&candidate).await
+                };
+                let confirmed = match taken {
+                    Some(taken) => Ok(taken),
+                    None => {
+                        confirm_admitted_input(
+                            &candidate,
+                            &event_store,
+                            events_before_write,
+                            written_at,
+                        )
+                        .await
+                    }
+                };
+                let mut receipt = match confirmed {
+                    Ok(AdmittedInput::Held(detail)) => {
+                        let mut receipt =
+                            AgentAdmissionReceipt::indeterminate(&request, None, detail);
+                        receipt.prompt_written = Some(true);
+                        receipt
+                    }
+                    Ok(AdmittedInput::Recorded)
+                        if claude
+                            && request.mode == AgentPromptMode::Now
+                            && candidate.working() =>
+                    {
+                        match stop_claude_holding(&candidate, written_at).await {
+                            Ok(stopped) => {
+                                interrupted.store(stopped, Ordering::Relaxed);
+                                AgentAdmissionReceipt::accepted(&request, None)
+                            }
+                            Err(err) => {
+                                let mut receipt = AgentAdmissionReceipt::indeterminate(
+                                    &request,
+                                    None,
+                                    format!(
+                                        "Claude holds the message for after its current step, \
+                                         since its turn could not be stopped: {err:#}"
+                                    ),
+                                );
+                                receipt.prompt_written = Some(true);
+                                receipt
+                            }
+                        }
+                    }
+                    // Claude was already working, so its status says nothing
+                    // about this message.
+                    Ok(AdmittedInput::Recorded) if candidate.working() => {
+                        AgentAdmissionReceipt::accepted(&request, None)
+                    }
                     // A slash command is done once Claude records it; many
                     // never start work or change Claude's status.
                     Ok(AdmittedInput::Recorded)
@@ -2554,6 +2500,7 @@ pub(crate) async fn admit_agent_prompt(
                         receipt
                     }
                 };
+                receipt.interrupted = interrupted.load(Ordering::Relaxed);
                 let store = admission_store;
                 let stored_receipt = receipt.clone();
                 match promise::spawn::spawn_into_new_thread(move || store.finish(&stored_receipt))
@@ -2578,19 +2525,7 @@ pub(crate) async fn admit_agent_prompt(
                 .downcast::<mux::agent_admission::PromptNotWritten>()
                 .expect("checked above")
                 .0;
-            if let Err(err) =
-                release_unwritten_claim(&request, request_store, admission_store).await
-            {
-                return Ok(AgentAdmissionReceipt::rejected(
-                    &request,
-                    AgentAdmissionStatus::InternalFailure,
-                    format!(
-                        "prompt was not written, but its admission claim could not be \
-                         released: {err:#}"
-                    ),
-                ));
-            }
-            Ok(receipt)
+            Ok(refuse(receipt).await)
         }
         Err(err) => {
             let detail = format!("prompt delivery may have been partial: {err:#}");
@@ -2619,62 +2554,277 @@ pub(crate) async fn admit_agent_prompt(
     }
 }
 
-/// How long a pane's output must stay unchanged after typed input before
-/// Enter is pressed, and how long to wait at most.
+/// How long a stopped turn has to end.
+const TURN_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// The time between two presses of a key that a harness wants pressed twice.
+const STOP_KEY_GAP: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Why no key that would stop the pane's running turn can be pressed.
+fn why_turn_cannot_be_stopped(pane_id: mux::pane::PaneId) -> Option<String> {
+    let mux = Mux::get();
+    if mux
+        .agy_input_box(pane_id)
+        .is_some_and(|state| state.queued || !state.queued_inputs.is_empty())
+    {
+        return Some(
+            "agy holds messages, which stopping its turn would put back into its input box"
+                .to_string(),
+        );
+    }
+    mux.agent_stop_key(pane_id)
+        .is_none()
+        .then(|| "the agent's screen names no key that stops its turn".to_string())
+}
+
+/// Presses the key that stops the running turn, as often as the screen asks.
+async fn press_stop_key(pane_id: mux::pane::PaneId) -> anyhow::Result<()> {
+    let key = Mux::get()
+        .agent_stop_key(pane_id)
+        .context("the agent's screen names no key that stops its turn")?;
+    Mux::get().press_agent_key(pane_id, &key.bytes)?;
+    smol::Timer::after(STOP_KEY_GAP).await;
+    let again = Mux::get()
+        .agent_stop_key(pane_id)
+        .is_some_and(|shown| shown.again);
+    if key.twice || again {
+        Mux::get().press_agent_key(pane_id, &key.bytes)?;
+    }
+    Ok(())
+}
+
+/// Stops the turn running in the candidate's agent and returns the agent as
+/// observed once that turn has ended, or None when it did not end in time.
+async fn stop_turn(
+    candidate: &mux::agent_admission::AgentAdmissionCandidate,
+) -> anyhow::Result<Option<mux::agent_admission::AgentAdmissionCandidate>> {
+    use mux::agent_admission::AgentAdmissionCapture;
+    press_stop_key(candidate.pane_id).await?;
+    let deadline = std::time::Instant::now() + TURN_STOP_LIMIT;
+    loop {
+        let current = match Mux::get()
+            .agent_service()
+            .capture_admission(candidate.request.clone())
+        {
+            AgentAdmissionCapture::Candidate(current) => current,
+            AgentAdmissionCapture::Rejected(receipt) => {
+                anyhow::bail!(receipt.detail.unwrap_or_default())
+            }
+        };
+        let current = promise::spawn::spawn_into_new_thread(move || Ok(current.refresh())).await?;
+        if !current.working() || current.turn_id() != candidate.turn_id() {
+            return Ok(Some(current));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        smol::Timer::after(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// Stops a Claude that holds the candidate's prompt, which it then sends at
+/// once. Returns whether it had to be stopped: a prompt that its turn has
+/// already read, or that started a turn, is left alone.
+async fn stop_claude_holding(
+    candidate: &mux::agent_admission::AgentAdmissionCandidate,
+    written_at: std::time::SystemTime,
+) -> anyhow::Result<bool> {
+    let transcript = std::path::PathBuf::from(
+        candidate
+            .runtime
+            .session_path
+            .as_ref()
+            .context("Claude's transcript is not known")?,
+    );
+    let since = chrono::DateTime::<chrono::Utc>::from(written_at);
+    let prompt = candidate.request.prompt.clone();
+    let holds = move || {
+        let (transcript, prompt) = (transcript.clone(), prompt.clone());
+        promise::spawn::spawn_into_new_thread(move || {
+            mux::agent::claude_holds_queued(&transcript, &prompt, since)
+        })
+    };
+    if !holds().await? {
+        return Ok(false);
+    }
+    press_stop_key(candidate.pane_id).await?;
+    let deadline = std::time::Instant::now() + TURN_STOP_LIMIT;
+    while holds().await? {
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "Claude still holds it {} s after the key was pressed",
+            TURN_STOP_LIMIT.as_secs()
+        );
+        smol::Timer::after(std::time::Duration::from_millis(100)).await;
+    }
+    Ok(true)
+}
+
+/// How long agy has to show a message submitted during a turn as held, and
+/// then as being sent.
+const AGY_HELD_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether a harness that records no input until its turn reads it took a
+/// message submitted during a turn, as its screen shows; None when the
+/// harness's records are to be read instead. agy holds the message until its
+/// send-now key is pressed.
+async fn taken_into_running_turn(
+    candidate: &mux::agent_admission::AgentAdmissionCandidate,
+) -> Option<AdmittedInput> {
+    let pane_id = candidate.pane_id;
+    match candidate.runtime.harness {
+        mux::agent::AgentHarness::Agy => {}
+        mux::agent::AgentHarness::Opencode if candidate.working() => {
+            wait_for_redraw(pane_id).await;
+            return (Mux::get().agent_input_box(pane_id) == mux::AgentInputBox::Ready)
+                .then_some(AdmittedInput::Recorded);
+        }
+        _ => return None,
+    }
+    let deadline = std::time::Instant::now() + AGY_HELD_LIMIT;
+    let mut pressed = false;
+    loop {
+        smol::Timer::after(std::time::Duration::from_millis(100)).await;
+        let state = Mux::get().agy_input_box(pane_id)?;
+        let held = !state.queued_inputs.is_empty();
+        if pressed && state.send_now_key.is_none() {
+            return Some(AdmittedInput::Recorded);
+        }
+        if !pressed && state.send_now_key.is_some() {
+            if let Err(err) = Mux::get().send_held_agy_messages(pane_id) {
+                return Some(AdmittedInput::Held(format!(
+                    "agy holds the message until its turn ends: {err:#}"
+                )));
+            }
+            pressed = true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return held.then(|| {
+                AdmittedInput::Held("agy holds the message until its turn ends".to_string())
+            });
+        }
+        // An idle agy starts a turn with the message and holds nothing.
+        if !pressed && !held && !candidate.working() && !state.queued && state.text.is_empty() {
+            return None;
+        }
+    }
+}
+
+/// Stops the turn running in an agent without sending it anything.
+async fn interrupt_agent(
+    agent_id: String,
+    incarnation_id: String,
+) -> anyhow::Result<mux::agent_admission::AgentInterruptReceipt> {
+    use mux::agent_admission::{
+        AgentAdmissionCapture, AgentAdmissionStatus, AgentInterruptReceipt, AgentInterruptStatus,
+        AgentPromptAdmissionRequest, AgentPromptMode,
+    };
+    let receipt = |status, detail: Option<String>| AgentInterruptReceipt {
+        schema: mux::agent_admission::AGENT_API_SCHEMA.to_string(),
+        status,
+        agent_id: agent_id.clone(),
+        incarnation_id: incarnation_id.clone(),
+        detail,
+    };
+    let target = AgentPromptAdmissionRequest {
+        request_id: "interrupt".to_string(),
+        agent_id: agent_id.clone(),
+        incarnation_id: incarnation_id.clone(),
+        prompt: "interrupt".to_string(),
+        paste: false,
+        return_final: false,
+        timeout_ms: 0,
+        mode: AgentPromptMode::Now,
+    };
+    let candidate = match Mux::get().agent_service().capture_admission(target) {
+        AgentAdmissionCapture::Candidate(candidate) => candidate,
+        AgentAdmissionCapture::Rejected(rejected) => {
+            let status = match rejected.status {
+                AgentAdmissionStatus::StaleIncarnation => AgentInterruptStatus::StaleIncarnation,
+                _ => AgentInterruptStatus::Unavailable,
+            };
+            return Ok(receipt(status, rejected.detail));
+        }
+    };
+    let _input_box = match mux::agent_input_lease::hold(candidate.pane_id).await {
+        Ok(held) => held,
+        Err(reason) => return Ok(receipt(AgentInterruptStatus::Blocked, Some(reason))),
+    };
+    let candidate = promise::spawn::spawn_into_new_thread(move || Ok(candidate.refresh())).await?;
+    if !candidate.runtime.alive {
+        return Ok(receipt(
+            AgentInterruptStatus::Unavailable,
+            Some("the target agent is not alive".to_string()),
+        ));
+    }
+    if let Some(reason) = mux::agent::input_blocked_reason(&candidate.runtime) {
+        return Ok(receipt(AgentInterruptStatus::Blocked, Some(reason)));
+    }
+    if !candidate.working() {
+        return Ok(receipt(AgentInterruptStatus::AlreadyIdle, None));
+    }
+    if !mux::agent::can_stop_turn(&candidate.runtime.harness) {
+        return Ok(receipt(
+            AgentInterruptStatus::Unsupported,
+            Some(format!(
+                "{} has no known way to stop a turn",
+                candidate.runtime.harness.name()
+            )),
+        ));
+    }
+    if let Some(reason) = why_turn_cannot_be_stopped(candidate.pane_id) {
+        return Ok(receipt(AgentInterruptStatus::Blocked, Some(reason)));
+    }
+    Ok(match stop_turn(&candidate).await {
+        Ok(Some(_)) => receipt(AgentInterruptStatus::Interrupted, None),
+        Ok(None) => receipt(
+            AgentInterruptStatus::Unconfirmed,
+            Some(format!(
+                "the key was pressed, but the turn did not end within {} s",
+                TURN_STOP_LIMIT.as_secs()
+            )),
+        ),
+        Err(err) => receipt(AgentInterruptStatus::Unconfirmed, Some(format!("{err:#}"))),
+    })
+}
+
 /// Makes an agent's input box ready for a message: reports why nothing may
 /// be written, sets aside a draft in Claude's box that nobody is typing, or
 /// closes agy's quota menu or skips its feedback survey, and confirms on the screen that the box is
 /// then empty.
-pub(crate) async fn prepare_agent_input_box(
-    pane_id: mux::pane::PaneId,
-) -> anyhow::Result<PrepareAgentInputBoxResponse> {
+async fn prepare_agent_input_box(pane_id: mux::pane::PaneId) -> anyhow::Result<Option<String>> {
     use mux::AgentInputBox;
-    let response = |blocked: Option<String>, draft_stashed| PrepareAgentInputBoxResponse {
-        blocked,
-        draft_stashed,
-    };
     let mut input_box = Mux::get().agent_input_box(pane_id);
     if let AgentInputBox::ClaudeTextAfterCaret(text) = input_box {
         input_box = claude_box_after_pressing_end(pane_id, text).await?;
     }
     match input_box {
-        AgentInputBox::Ready => Ok(response(None, false)),
-        AgentInputBox::Blocked(reason) => Ok(response(Some(reason), false)),
-        AgentInputBox::ClaudeTextAfterCaret(_) => Ok(response(
-            Some("the input box changed while it was being read".to_string()),
-            false,
+        AgentInputBox::Ready => Ok(None),
+        AgentInputBox::Blocked(reason) => Ok(Some(reason)),
+        AgentInputBox::ClaudeTextAfterCaret(_) => Ok(Some(
+            "the input box changed while it was being read".to_string(),
         )),
         AgentInputBox::IdleClaudeDraft => {
             Mux::get().stash_claude_draft(pane_id)?;
             wait_for_redraw(pane_id).await;
             Ok(match Mux::get().agent_input_box(pane_id) {
-                AgentInputBox::Ready => response(None, true),
-                _ => response(
-                    Some("the input box holds a draft that Claude did not set aside".to_string()),
-                    false,
-                ),
+                AgentInputBox::Ready => None,
+                _ => Some("the input box holds a draft that Claude did not set aside".to_string()),
             })
         }
         AgentInputBox::AgyQuotaMenu => {
             Mux::get().close_agy_quota_menu(pane_id)?;
             wait_for_redraw(pane_id).await;
             Ok(match Mux::get().agent_input_box(pane_id) {
-                AgentInputBox::Ready => response(None, false),
-                _ => response(
-                    Some("agy's quota menu did not close with Esc".to_string()),
-                    false,
-                ),
+                AgentInputBox::Ready => None,
+                _ => Some("agy's quota menu did not close with Esc".to_string()),
             })
         }
         AgentInputBox::AgySurvey => {
             Mux::get().skip_agy_feedback_survey(pane_id)?;
             wait_for_redraw(pane_id).await;
             Ok(match Mux::get().agent_input_box(pane_id) {
-                AgentInputBox::Ready => response(None, false),
-                _ => response(
-                    Some("agy's feedback survey did not close when skipped".to_string()),
-                    false,
-                ),
+                AgentInputBox::Ready => None,
+                _ => Some("agy's feedback survey did not close when skipped".to_string()),
             })
         }
     }
@@ -2749,12 +2899,10 @@ const SLOW_RESPONSE: Duration = Duration::from_secs(1);
 /// Requests whose answer waits on an agent or for events by design.
 const WAITING_REQUESTS: &[&str] = &[
     "AdmitAgentPrompt",
-    "SubmitAgentRequest",
+    "InterruptAgent",
     "ReadAgentEvents",
     "ListAgentRequestEvents",
     "ReadAgentOutput",
-    "PrepareAgentInputBox",
-    "SubmitTypedInput",
     "ResolveAgentApproval",
 ];
 
@@ -2819,7 +2967,11 @@ async fn wait_until_output_settles(
 
 enum AdmittedInput {
     Recorded,
-    NotRecorded { other_input: bool },
+    NotRecorded {
+        other_input: bool,
+    },
+    /// The harness holds the prompt until its turn ends, for this reason.
+    Held(String),
 }
 
 /// Waits for the agent to record an admitted prompt. Harnesses that record
@@ -5205,6 +5357,7 @@ mod test {
             paste: true,
             return_final: false,
             timeout_ms: 0,
+            mode: mux::agent_admission::AgentPromptMode::Idle,
         };
         let store = mux.agent_service().admission_store();
         assert!(matches!(

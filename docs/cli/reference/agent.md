@@ -20,12 +20,11 @@ Supported harnesses include Agy, Claude, Codex, Devin, Gemini, Muse, OpenCode, a
 - `wakterm agent capabilities`: print versioned Wakterm Agent API capabilities
 - `wakterm agent catalog`: print the narrow Agent API catalog
 - `wakterm agent caller`: print the catalog entry of the agent this command runs for, and the tab its pane is in
-- `wakterm agent admit`: atomically admit and submit an agent prompt
 - `wakterm agent approval`: resolve an exact pending agent approval or question form
 - `wakterm agent send`: send a prompt to an agent pane with optional return correlation
 - `wakterm agent request`: inspect, stream, or cancel durable agent return requests
 - `wakterm agent remind`: schedule messages that the mux sends to an agent later or on a repeat
-- `wakterm agent interrupt`: interrupt a native harness turn
+- `wakterm agent interrupt`: stop the turn an agent is running
 - `wakterm agent set`: attach agent metadata to a pane
 - `wakterm agent clear`: remove agent metadata from a pane
 
@@ -195,35 +194,28 @@ wakterm agent turns --since 2h --agent concord_claude
 
 ## `wakterm agent send`
 
-Sends a message to an agent pane.
+Sends a message to an agent and prints a JSON receipt. `--mode` says when an agent whose turn is running reads it: after its current step (`steer`, the default), not until the turn ends (`idle`, which answers `busy` meanwhile), or at once, by stopping the turn (`now`). [Agent prompt submission](../../agent-send.md) describes the modes, the receipt and what each harness supports.
 
 ```console
 {% include "../../generated/cli-help/cmd-synopsis-wakterm-agent-send--help.txt" %}
 ```
 
-For idle Agy, Claude, and Codex agents, `--return-final` enables durable asynchronous return correlation.
+For idle Agy, Claude, and Codex agents, `--mode idle --return-final` enables durable asynchronous return correlation.
 
 ```sh
 # Send prompt to an agent pane
 wakterm agent send zola "Run test suite"
 
 # Asynchronous prompt with durable return correlation
-wakterm agent send zola --return-final "Refactor module"
-```
+wakterm agent send zola --mode idle --return-final "Refactor module"
 
-## `wakterm agent admit`
+# Stop what the agent is doing and have it read this at once
+wakterm agent send zola --mode now "Stop: that command targets the wrong host"
 
-Atomically admits and submits an agent prompt with process incarnation validation and idempotency keys. This is the primary submission interface for external orchestrators.
-
-```console
-{% include "../../generated/cli-help/cmd-synopsis-wakterm-agent-admit--help.txt" %}
-```
-
-```sh
-wakterm agent admit zola \
+# From an orchestrator: this exact process, at most once
+wakterm agent send zola --mode idle \
   --incarnation INCARNATION_ID \
   --request-id REQUEST_UUID \
-  --return-final \
   "Complete task"
 ```
 
@@ -345,7 +337,7 @@ wakterm agent approval --request-id REQUEST_ID --agent-id AGENT_ID --incarnation
 
 ## `wakterm agent interrupt`
 
-Interrupts a native harness turn.
+Stops the turn an agent is running, on every harness whose screen names the key that does it, and prints a JSON receipt whose `status` says whether the turn ended.
 
 ```console
 {% include "../../generated/cli-help/cmd-synopsis-wakterm-agent-interrupt--help.txt" %}

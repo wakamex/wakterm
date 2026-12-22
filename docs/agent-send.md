@@ -1,15 +1,66 @@
 # Agent prompt submission and final responses
 
-`wakterm agent send TARGET MESSAGE` writes the prompt to the native harness pane, submits it, waits for acknowledgement, and prints structured JSON. Enter is pressed in its own write once the pane has redrawn the typed prompt, because a harness can drop an Enter that arrives while it is still taking a paste: Claude discards it when a pasted line ends like an image path, such as a link to a `.png` file.
+`wakterm agent send TARGET MESSAGE` sends a message to an agent and prints a JSON receipt. `--mode` says when an agent whose turn is running reads it:
 
-For a Claude, Codex, agy, Devin or Muse agent, acknowledgement is exact: the command waits for the `input_accepted` Agent API event whose `input_sha256` matches the sent text, and returns as soon as the agent records it, whether the input starts a turn or joins a running one. Its JSON then reports `acknowledgement.kind: "input_accepted"`. A Claude slash command is acknowledged when Claude records a command, since Claude records an alias such as `/new` under the command's own name, `/clear`. If the agent does not record the input within `--ack-timeout-ms` (10 seconds by default), the kind is `timed_out` and `acknowledged` is `false`. Claude can leave typed input in its prompt without submitting it, for example while it is still starting, so while Claude has not recorded the input and reports itself idle with nothing else holding the keyboard, the command presses Enter again every 2 seconds, up to 3 times. When the event stream cannot be read, such an agent's other progress does not stand in for its record of the input, so the kind is `unavailable` and `acknowledged` is `false`. agy holds a message sent during a turn and sends it on its own as its next turn once the running one ends, joined with any other message it held until then, and records it only then; while it shows the message in a `▸` row above its input box, the kind is `input_queued` and `acknowledged` is `true`. For other harnesses, the command watches the agent's observed progress instead.
+| Mode | Turn running | Agent waiting for input |
+| --- | --- | --- |
+| `steer` (default) | The running turn reads the message after its current step. | The message starts a turn. |
+| `idle` | Nothing is written, and the receipt says `busy`. | The message starts a turn. |
+| `now` | The running turn is stopped, and the message is read at once. | The message starts a turn. |
 
-When the text would not reach the agent's prompt, because a dialog, question or startup prompt has the keyboard, or would be sent together with something else, because Claude's input box holds text the user is typing, the command writes nothing and still exits successfully. A dimmed prompt suggestion in an empty box is not typed text and does not block a send. Text in Claude's box blocks a send only while someone is typing it, which is for 60 seconds after the last input to the pane. After that, Wakterm presses Claude's stash key, Ctrl+S by default, which moves the draft out of the box, and sends the message; Claude puts the draft back once the message is submitted and shows "Draft restored". Wakterm reads `~/.claude/keybindings.json` each time and presses whichever key the stash action `chat:stash` is bound to there. The draft blocks the send, with a `detail` that says which, only when the action has no key, as when Ctrl+S was given to another action, or when its key is one Wakterm cannot send as input. Sendable keys are Ctrl with a letter and Alt or Meta with a letter or digit, alone or in a chord. For a Codex agent, the command writes only while the pane shows Codex's input box enabled and empty, with its placeholder or nothing in it, and while Codex reports no pending approval or question. A draft, an approval, a question form, a selection menu or the transcript view in place of the box blocks the send, because Codex would discard the text and take the Enter that follows as an answer. A message sent into a running managed Codex turn can be left unused when the turn ends first, and Codex puts it back in its input box. When the turn completes, Wakterm presses Enter once for it, submitting it as the next turn, if Codex recorded no input since the message was sent, nobody has typed into the pane since, Codex is idle, and its input box holds text. For an agy agent, the command writes only while agy's footer shows its idle hint, "? for shortcuts", under an empty input box. agy shows that hint only while no turn runs; during a turn its footer reads "esc to cancel", or a hint that takes priority over it, such as for a message already queued into the turn. A message sent during a turn would be queued and sent together with the user's next input, so anything else in the footer, or text in the box, blocks the send. When agy shows its feedback survey ("How's the CLI experience so far?") in place of the box, which it does only once a turn has ended, Wakterm presses its Skip choice, `0`, and sends the message once the empty box is back; if the survey stays, the send is refused with that reason. Starting agy with `IS_DEMO=1` turns the survey off. If agy starts a turn after the text is written but before Enter, for example when one of its background tasks finishes, Wakterm presses no Enter and removes its text from the box. Nothing was delivered, so the command reports it like the other cases above, with `submitted: false` and an `input_blocked` refusal. If the text cannot be removed, it may still be sent later, and the command fails with an error that says so. For a Devin agent, the command writes while Devin's input box is empty, whether or not a turn runs: Devin shows "Guide Devin while it works" in the box during a turn and takes a message sent then as guidance for that turn, recording it as input of that turn. A permission prompt in place of the box, or text in it, blocks the send. A Muse agent is sent to the same way: while Muse's input box, the `❯` line between the two lowest rules, is empty, whether or not a turn runs. A tip Muse shows in an empty box, in the rules' gray, is not text in it. Muse queues a message sent during a turn and hands it to that turn, recording it as input of that turn. A draft in the box, or a prompt in its place, blocks the send. Its JSON then has `submitted: false` and `refusal: {"reason": "input_blocked", "detail": "..."}`; `refusal` is `null` otherwise. `reason` is a stable code that callers can match to retry once the agent is idle, and `detail` is human-readable text that may change.
+A mode means the same for every harness. When a harness cannot do what the mode says, nothing is written and the receipt's status is `unsupported`; no other mode is used in its place.
 
-For an idle Codex agent with an exact observer-backed PTY session or managed app-server session, or an idle Claude agent with an exact observer-backed PTY session, `--return-final` creates a durable asynchronous return request:
+| Harness | `steer` | `now` |
+| --- | --- | --- |
+| Claude Code, Codex, agy, Devin, OpenCode | yes | yes |
+| Muse Code | yes | yes, with its stop key not yet tried in a live session |
+| Gemini CLI | `unsupported`: it holds a message until the turn ends | yes |
+| Others | `unsupported` while a turn runs | `unsupported` while a turn runs |
+
+`now` stops the turn, which ends the command it is running, except in Codex, which stops waiting for a running command but can leave it running in a background terminal.
+
+## Receipts
+
+The command exits successfully whenever it has a receipt, so read `status`:
+
+- `accepted`: the agent took the message. `interrupted` is true when a running turn was stopped for it.
+- `busy`: a turn is running, or another message is being written to the agent.
+- `blocked`: something else keeps the message from the prompt, such as a dialog, a question, a startup prompt or a draft in the input box. With the mode `now`, it can also mean that the agent's screen names no key that stops its turn.
+- `unsupported`: the harness cannot take a message this way.
+- `unavailable`, `stale_incarnation`, `observer_failure`, `invalid`, `internal_failure`: the agent is gone, is another process than the one named, cannot be observed, the request is not valid, or Wakterm failed.
+- `indeterminate`: the message may have been written. `prompt_written` is true when it was, and `detail` says what is not known. Do not send it again under another request ID.
+
+Every status but `accepted` and `indeterminate` has `prompt_written: false`, so the message can be sent again. A `now` message can stop a turn and then be refused, for example when the harness puts text back into its input box; `interrupted` is then true.
+
+`--request-id` names a send. Repeating it with the same message, mode and target returns the first receipt instead of sending again. `--incarnation` refuses the send unless the agent is still that process. Without it, the message goes to the process the target name resolves to when the command runs.
+
+## How a message is delivered
+
+Wakterm types the message, waits until the pane has drawn it, and presses Enter in its own write, because a harness can drop an Enter that arrives while it is still taking a paste: Claude discards it when a pasted line ends like an image path, such as a link to a `.png` file. One message is written to an agent at a time. Reminders and the prompts that resume interrupted turns are delivered the same way.
+
+A Claude, Codex, Devin or Muse message is `accepted` once the agent records an input with the message's hash, whether it starts a turn or joins one. A Claude slash command is accepted when Claude records a command, since Claude records an alias such as `/new` under the command's own name, `/clear`. An agy message is accepted the same way when it starts a turn, and when it joins one, once agy shows that it is sending it. OpenCode records no input until its turn reads it, so a message sent during a turn is accepted once it has left the input box.
+
+The key that stops a turn is the one the harness names on its screen while it works, such as "esc to interrupt", so a key the user has rebound is the one pressed. Devin and OpenCode ask for two presses. Claude sends the messages it holds as soon as its turn is stopped, so with `now` Wakterm sends the message first and then stops the turn. The other harnesses are stopped first, and the message is written once the turn is seen to have ended. `now` is `blocked` while agy holds messages, because stopping its turn would put them back into its input box.
+
+agy holds a message sent during a turn until the turn ends, in a `▸` row above its input box that names a key, such as "(alt+m to send immediately)". Wakterm presses that key, which sends the message into the running turn. If agy names no key it can send, the receipt is `indeterminate` and says that agy holds the message.
+
+`wakterm agent interrupt TARGET` stops a running turn without sending anything. Its `status` is `interrupted`, `already_idle`, `blocked`, `unsupported`, `unavailable`, `stale_incarnation`, or `unconfirmed` when the key was pressed but the turn was not seen to end within 10 seconds.
+
+## When the input box is not free
+
+A message is typed only into an empty input box that has the keyboard. A dimmed prompt suggestion or tip in an empty box is not text in it.
+
+- Claude: text blocks a message for 60 seconds after the last input to the pane. After that, Wakterm presses Claude's stash key, Ctrl+S by default, which moves the draft out of the box, and sends the message; Claude puts the draft back afterwards and shows "Draft restored". The key is the one the action `chat:stash` has in the `keybindings.json` of the config directory that the agent's own process uses, `~/.claude` unless its `CLAUDE_CONFIG_DIR` names another. The draft blocks the message when the action has no key, or one Wakterm cannot send as input: Ctrl with a letter and Alt or Meta with a letter or digit can be sent, alone or in a chord.
+- Codex: the message is written only while the pane shows Codex's input box enabled and empty and Codex reports no pending approval or question, because Codex would otherwise discard the text and take the Enter that follows as an answer. A message sent into a running managed Codex turn can be left unused when the turn ends first, and Codex puts it back in its input box. When the turn completes, Wakterm presses Enter once for it, submitting it as the next turn, if Codex recorded no input since, nobody has typed into the pane, Codex is idle and its box holds text.
+- agy: when agy shows its feedback survey ("How's the CLI experience so far?") in place of the box, Wakterm presses its Skip choice, `0`, and sends the message once the empty box is back. Starting agy with `IS_DEMO=1` turns the survey off. With the mode `idle`, if agy starts a turn after the text is written but before Enter, for example when one of its background tasks finishes, Wakterm removes the text again and answers `busy`. If the text cannot be removed, the receipt is `indeterminate`.
+- Devin and Muse: a permission prompt in place of the box, or text in it, blocks the message.
+
+## Final responses
+
+For an idle Codex agent with an exact observer-backed PTY session or managed app-server session, or an idle Claude agent with an exact observer-backed PTY session, `--mode idle --return-final` creates a durable asynchronous return request:
 
 ```sh
-wakterm agent send zola --return-final "Complete phases 2 and 3"
+wakterm agent send zola --mode idle --return-final "Complete phases 2 and 3"
 ```
 
 The command registers the exact correlation boundary, submits the prompt, and exits. Its JSON receipt contains `reply_pending: true`, the request ID, target incarnation, correlation source, baseline provider turn when available, and armed cursor. Observer-backed PTYs use the provider-file cursor. Managed app-server sessions use the durable Agent API event sequence. The command does not keep a CLI process or RPC socket open for the delegated turn.
@@ -18,6 +69,7 @@ Use a caller-generated UUID when another durable system owns the request:
 
 ```sh
 wakterm agent send zola \
+  --mode idle \
   --return-final \
   --request-id fe57dc90-994e-4e73-b09c-fac483d9f05b \
   --final-timeout-ms 3600000 \
@@ -29,15 +81,15 @@ submitting the prompt again. Reusing the ID with different input is rejected.
 The timeout is an asynchronous request deadline. Zero, the default, disables
 the deadline.
 
-## Authoritative admission for orchestrators
+## Sending from an orchestrator
 
-`agent send` remains the convenient interactive command. An orchestrator that
-must not steer an active turn uses the versioned admission API instead:
+An orchestrator names the exact process and the request, so that a repeat after a lost answer cannot send twice or reach another process. `agent_send_modes.v1` in `wakterm agent capabilities` shows that `--mode` is available:
 
 ```sh
 wakterm agent capabilities
 wakterm agent catalog
-wakterm agent admit zola \
+wakterm agent send zola \
+  --mode idle \
   --incarnation PROCESS_INCARNATION \
   --request-id REQUEST_ID \
   --return-final \
@@ -51,31 +103,19 @@ resolution so the server can return a structured `unavailable` or
 `stale_incarnation` receipt:
 
 ```sh
-wakterm agent admit PERSISTED_AGENT_ID \
+wakterm agent send PERSISTED_AGENT_ID \
   --exact-agent-id \
   --incarnation PERSISTED_INCARNATION \
   --request-id REQUEST_ID \
   "Complete phases 2 and 3"
 ```
 
-The catalog supplies the stable agent ID and opaque process incarnation. The
-admission call requires both, refreshes the provider observer away from the mux
-reactor, and rechecks the same incarnation and authoritative idle state
-immediately before input. Prompt text and Enter are serialized as one pane
-write. Observer scanning, SQLite work, and the removed 200 ms submission delay
-do not block the mux reactor.
-
-The structured receipt classifies `accepted`, `busy`, `unsupported`,
-`unavailable`, `stale_incarnation`, `invalid`, `observer_failure`,
-`internal_failure`, and `indeterminate`. A definitive rejection always has
-`prompt_written: false`. Any write error is `indeterminate` because a PTY write
-may have been partial. Callers must not retry an indeterminate request under a
-new ID.
+The catalog supplies the stable agent ID and opaque process incarnation. The server refreshes its observation of the agent away from the mux reactor and checks the same incarnation and state again immediately before it writes. Any write error is `indeterminate`, because a PTY write may have been partial.
 
 An idle observer-backed target whose observer has not produced a cursor for its completed baseline turn is a definitive `observer_failure` with `prompt_written: false`. A managed target receives the same classification when the durable Agent API event stream is unavailable. It is not `busy`, because no active target turn was observed, and it is not a delivery failure, because Wakterm did not attempt the pane write. A caller may choose an explicit one-way admission while return-final correlation is unavailable.
 
 The caller owns the request ID. Repeating the same ID, process incarnation,
-prompt bytes, paste mode, return mode, and timeout cannot write the prompt a
+prompt bytes, delivery mode, paste mode, return mode, and timeout cannot write the prompt a
 second time. Reusing an ID with different input is rejected. One-way
 admissions and return-final admissions both persist their idempotency state.
 Return-final admissions continue to complete on the existing durable terminal

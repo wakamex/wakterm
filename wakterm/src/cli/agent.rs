@@ -9,6 +9,7 @@ use mux::agent::{
     infer_harness, pending_observer_detail, AgentHarness, AgentMetadata, AgentOrigin,
     AgentSnapshot, AgentStatus, AgentTransport, AgentTurnState,
 };
+use mux::agent_admission::{AgentPromptAdmissionRequest, AgentPromptMode};
 use mux::codex_app_server::PreparedCodexLaunch;
 use mux::pane::PaneId;
 use mux::tab::{SplitDirection, SplitRequest, SplitSize};
@@ -18,7 +19,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::future::Future;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::time::{Duration, Instant};
@@ -117,9 +118,6 @@ enum AgentSubCommand {
     )]
     Caller(AgentCallerCommand),
 
-    #[command(name = "admit", about = "atomically admit and submit an agent prompt")]
-    Admit(AdmitAgentCommand),
-
     #[command(name = "approval", about = "resolve an exact pending agent approval")]
     Approval(ResolveAgentApprovalCommand),
 
@@ -167,7 +165,6 @@ impl AgentCommand {
             AgentSubCommand::Capabilities(cmd) => cmd.run(client).await,
             AgentSubCommand::Catalog(cmd) => cmd.run(client).await,
             AgentSubCommand::Caller(cmd) => cmd.run(client).await,
-            AgentSubCommand::Admit(cmd) => cmd.run(client).await,
             AgentSubCommand::Approval(cmd) => cmd.run(client).await,
             AgentSubCommand::Send(cmd) => cmd.run(client).await,
             AgentSubCommand::Request(cmd) => cmd.run(client).await,
@@ -1714,126 +1711,101 @@ impl ResolveAgentApprovalCommand {
     }
 }
 
+/// When a message is read by an agent whose turn is running.
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum SendMode {
+    /// By the running turn, after its current step
+    Steer,
+    /// Not until the turn ends: the message is refused as `busy` meanwhile
+    Idle,
+    /// At once: the running turn is stopped first
+    Now,
+}
+
+impl From<SendMode> for AgentPromptMode {
+    fn from(mode: SendMode) -> Self {
+        match mode {
+            SendMode::Steer => Self::Steer,
+            SendMode::Idle => Self::Idle,
+            SendMode::Now => Self::Now,
+        }
+    }
+}
+
+/// The agent process a command is for.
 #[derive(Debug, Parser, Clone)]
-pub struct AdmitAgentCommand {
-    /// Current agent id or unique display name from `agent catalog`
+struct AgentTarget {
+    /// Agent name, stable id, or pane id
     target: String,
 
-    /// Treat TARGET as an opaque agent id and bypass current catalog lookup
+    /// Refuse unless the agent is still this process, by its incarnation
+    /// from `agent catalog`
     #[arg(long)]
+    incarnation: Option<String>,
+
+    /// Treat TARGET as a stable agent id without looking it up
+    #[arg(long, requires = "incarnation")]
     exact_agent_id: bool,
-
-    /// Opaque process incarnation from `agent catalog`
-    #[arg(long)]
-    incarnation: String,
-
-    /// Durable idempotency key
-    #[arg(long)]
-    request_id: String,
-
-    /// Send the text directly rather than as a bracketed paste
-    #[arg(long)]
-    no_paste: bool,
-
-    /// Preserve the existing return-final terminal request stream
-    #[arg(long)]
-    return_final: bool,
-
-    /// Asynchronous return-final deadline; zero disables the deadline
-    #[arg(long, default_value_t = 0, requires = "return_final")]
-    final_timeout_ms: u64,
-
-    /// Prompt text; reads stdin when omitted
-    text: Option<String>,
 }
 
-impl AdmitAgentCommand {
-    async fn run(&self, client: Client) -> anyhow::Result<()> {
-        let agent_id = if self.exact_agent_id {
-            self.target.clone()
-        } else {
-            let catalog = client
-                .list_agent_api_catalog(codec::ListAgentApiCatalog {})
-                .await?
-                .catalog;
-            resolve_catalog_agent_id(&catalog, &self.target)?
-        };
-        let prompt = match self.text.as_ref() {
-            Some(text) => text.clone(),
-            None => {
-                std::io::read_to_string(std::io::stdin()).context("reading prompt from stdin")?
-            }
-        };
-        let receipt = client
-            .admit_agent_prompt(codec::AdmitAgentPrompt {
-                request: mux::agent_admission::AgentPromptAdmissionRequest {
-                    request_id: self.request_id.clone(),
-                    agent_id,
-                    incarnation_id: self.incarnation.clone(),
-                    prompt,
-                    paste: !self.no_paste,
-                    return_final: self.return_final,
-                    timeout_ms: self.final_timeout_ms,
-                },
-            })
-            .await?
-            .receipt;
-        write_json(&receipt)
+impl AgentTarget {
+    /// The agent's id and the incarnation the command is for.
+    async fn resolve(&self, client: &Client) -> anyhow::Result<(String, String)> {
+        if let (true, Some(incarnation)) = (self.exact_agent_id, &self.incarnation) {
+            return Ok((self.target.clone(), incarnation.clone()));
+        }
+        self.resolve_among(&client.list_agents().await?.agents)
     }
-}
 
-fn resolve_catalog_agent_id(
-    catalog: &mux::agent_admission::AgentCatalog,
-    target: &str,
-) -> anyhow::Result<String> {
-    if let Some(agent) = catalog.agents.iter().find(|agent| agent.agent_id == target) {
-        return Ok(agent.agent_id.clone());
+    fn resolve_among(&self, agents: &[AgentSnapshot]) -> anyhow::Result<(String, String)> {
+        let agent = find_agent(agents, &self.target)
+            .with_context(|| format!("no agent named or identified by {}", self.target))?;
+        anyhow::ensure!(
+            agent.origin.is_registered(),
+            "pane {} runs an agent that is not adopted yet; run `wakterm agent adopt-detected` \
+             for it first",
+            agent.pane_id
+        );
+        let incarnation = match &self.incarnation {
+            Some(incarnation) => incarnation.clone(),
+            None => mux::agent_admission::incarnation_id(&agent.metadata).with_context(|| {
+                format!(
+                    "the process of agent {} is not confirmed",
+                    agent.metadata.name
+                )
+            })?,
+        };
+        Ok((agent.metadata.agent_id.clone(), incarnation))
     }
-    let matches = catalog
-        .agents
-        .iter()
-        .filter(|agent| agent.name == target)
-        .collect::<Vec<_>>();
-    anyhow::ensure!(
-        matches.len() == 1,
-        "target must match exactly one current catalog agent; use --exact-agent-id for a persisted agent id"
-    );
-    Ok(matches[0].agent_id.clone())
 }
 
 #[derive(Debug, Parser, Clone)]
 pub struct SendAgentCommand {
-    /// Agent name, stable id, or pane id
-    target: String,
+    #[command(flatten)]
+    target: AgentTarget,
 
-    /// Send the text directly, rather than as a bracketed paste
+    /// When an agent whose turn is running reads the message. An idle agent
+    /// starts a turn with it in every mode.
+    #[arg(long, value_enum, default_value_t = SendMode::Steer)]
+    mode: SendMode,
+
+    /// Idempotency key: repeating a send with the same key and message
+    /// returns its receipt instead of sending again. Generated when omitted.
     #[arg(long)]
-    no_paste: bool,
-
-    /// Do not press Enter after sending the text
-    #[arg(long)]
-    no_submit: bool,
-
-    /// Durably return this prompt's final response through the request event stream.
-    #[arg(long, conflicts_with = "no_submit")]
-    return_final: bool,
-
-    /// Stable idempotency and correlation id. Generated when omitted.
-    #[arg(long, requires = "return_final")]
     request_id: Option<String>,
 
-    /// Maximum time to wait for the agent to record the input. The command
-    /// returns as soon as it does.
-    #[arg(long, default_value_t = 10000)]
-    ack_timeout_ms: u64,
-
-    /// Poll interval while waiting for acknowledgement
-    #[arg(long, default_value_t = 50)]
-    ack_poll_ms: u64,
+    /// Durably return this prompt's final response through the request event
+    /// stream. Needs `--mode idle`.
+    #[arg(long)]
+    return_final: bool,
 
     /// Asynchronous final-response deadline. Zero disables the deadline.
     #[arg(long, default_value_t = 0, requires = "return_final")]
     final_timeout_ms: u64,
+
+    /// Send the text directly, rather than as a bracketed paste
+    #[arg(long)]
+    no_paste: bool,
 
     /// The text to send. If omitted, reads from stdin
     text: Option<String>,
@@ -1841,454 +1813,34 @@ pub struct SendAgentCommand {
 
 impl SendAgentCommand {
     async fn run(&self, client: Client) -> anyhow::Result<()> {
-        if self.return_final {
-            let agents = client.list_agents().await?.agents;
-            let agent = find_agent(&agents, &self.target)
-                .with_context(|| format!("no agent named or identified by {}", self.target))?;
-            let prompt = self.read_text()?;
-            let response = client
-                .submit_agent_request(codec::SubmitAgentRequest {
-                    pane_id: agent.pane_id,
+        anyhow::ensure!(
+            !self.return_final || self.mode == SendMode::Idle,
+            "--return-final needs --mode idle, since it returns the end of the prompt's own turn"
+        );
+        let (agent_id, incarnation_id) = self.target.resolve(&client).await?;
+        let prompt = match &self.text {
+            Some(text) => text.clone(),
+            None => std::io::read_to_string(std::io::stdin()).context("reading stdin")?,
+        };
+        let receipt = client
+            .admit_agent_prompt(codec::AdmitAgentPrompt {
+                request: AgentPromptAdmissionRequest {
                     request_id: self
                         .request_id
                         .clone()
                         .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    agent_id,
+                    incarnation_id,
                     prompt,
-                    paste: !self.no_paste && !prefers_raw_input(&agent.runtime.harness),
+                    paste: !self.no_paste,
+                    return_final: self.return_final,
                     timeout_ms: self.final_timeout_ms,
-                })
-                .await?;
-            return write_json(&AgentReturnRegistration {
-                request_id: response.request.request_id.clone(),
-                reply_pending: !response.request.state.is_terminal(),
-                request: response.request,
-            });
-        }
-        // The event stream position before anything is written, so the
-        // input's own event is the first one that can match.
-        let events_from = send_events_from(
-            client
-                .read_agent_events(codec::ReadAgentEvents {
-                    after_sequence: 0,
-                    limit: 0,
-                    wait_ms: 0,
-                })
-                .await
-                .map(|response| response.page),
-        );
-        let result = self
-            .run_with(
-                || client.list_agents(),
-                |request| client.write_to_pane(request),
-                |request| client.send_paste(request),
-                |request| client.submit_typed_input(request),
-                |agent_id, sha256, command, timeout| {
-                    let client = client.clone();
-                    async move {
-                        let Some(after) = events_from else {
-                            return Ok(None);
-                        };
-                        wait_for_input_accepted(
-                            |after_sequence, wait_ms| {
-                                let client = client.clone();
-                                async move {
-                                    client
-                                        .read_agent_events(codec::ReadAgentEvents {
-                                            after_sequence,
-                                            limit: 256,
-                                            wait_ms,
-                                        })
-                                        .await
-                                        .map(|response| response.page)
-                                }
-                            },
-                            after,
-                            &agent_id,
-                            &sha256,
-                            command,
-                            timeout,
-                        )
-                        .await
-                        .map(Some)
-                    }
+                    mode: self.mode.into(),
                 },
-                |pane_id| {
-                    let client = client.clone();
-                    async move {
-                        Ok(client
-                            .prepare_agent_input_box(codec::PrepareAgentInputBox { pane_id })
-                            .await?
-                            .blocked)
-                    }
-                },
-                |pane_id| {
-                    let client = client.clone();
-                    async move {
-                        let dims = client
-                            .get_dimensions(codec::GetPaneRenderableDimensions { pane_id })
-                            .await?
-                            .dimensions;
-                        let top = dims.physical_top;
-                        let lines = client
-                            .get_lines(codec::GetLines {
-                                pane_id,
-                                lines: vec![
-                                    top..top + dims.viewport_rows as wakterm_term::StableRowIndex,
-                                ],
-                            })
-                            .await?;
-                        Ok(lines
-                            .lines
-                            .extract_data()
-                            .0
-                            .into_iter()
-                            .map(|(_, line)| line)
-                            .collect())
-                    }
-                },
-            )
-            .await?;
-        write_json(&result)
-    }
-
-    async fn run_with<
-        ListAgents,
-        ListAgentsFut,
-        WriteToPaneFn,
-        WriteToPaneFut,
-        SendPasteFn,
-        SendPasteFut,
-        SubmitInputFn,
-        SubmitInputFut,
-        ConfirmInputFn,
-        ConfirmInputFut,
-        PrepareInputBoxFn,
-        PrepareInputBoxFut,
-        ReadScreenFn,
-        ReadScreenFut,
-    >(
-        &self,
-        mut list_agents: ListAgents,
-        write_to_pane: WriteToPaneFn,
-        send_paste: SendPasteFn,
-        submit_input: SubmitInputFn,
-        confirm_input: ConfirmInputFn,
-        prepare_input_box: PrepareInputBoxFn,
-        read_screen: ReadScreenFn,
-    ) -> anyhow::Result<AgentSendResult>
-    where
-        ListAgents: FnMut() -> ListAgentsFut,
-        ListAgentsFut: Future<Output = anyhow::Result<codec::ListAgentsResponse>>,
-        WriteToPaneFn: Fn(codec::WriteToPane) -> WriteToPaneFut,
-        WriteToPaneFut: Future<Output = anyhow::Result<codec::UnitResponse>>,
-        SendPasteFn: Fn(codec::SendPaste) -> SendPasteFut,
-        SendPasteFut: Future<Output = anyhow::Result<codec::UnitResponse>>,
-        SubmitInputFn: Fn(codec::SubmitTypedInput) -> SubmitInputFut,
-        SubmitInputFut: Future<Output = anyhow::Result<codec::SubmitTypedInputResponse>>,
-        // Waits up to the given time for the provider to record the input
-        // with this hash; None when the event stream cannot confirm input.
-        // The flag says the input is a slash command, which a harness can
-        // record under another name than the one typed.
-        ConfirmInputFn: Fn(String, String, bool, Duration) -> ConfirmInputFut,
-        ConfirmInputFut: Future<Output = anyhow::Result<Option<AgentSendAcknowledgement>>>,
-        // Why the pane's input box cannot take a message, or None once it
-        // is ready; a draft nobody is typing is set aside first.
-        PrepareInputBoxFn: FnOnce(PaneId) -> PrepareInputBoxFut,
-        PrepareInputBoxFut: Future<Output = anyhow::Result<Option<String>>>,
-        // The pane's visible lines.
-        ReadScreenFn: Fn(PaneId) -> ReadScreenFut,
-        ReadScreenFut: Future<Output = anyhow::Result<Vec<wakterm_term::Line>>>,
-    {
-        let agents = list_agents().await?.agents;
-        let agent = find_agent(&agents, &self.target)
-            .cloned()
-            .with_context(|| format!("no agent named or identified by {}", self.target))?;
-        // Text the user is typing would be sent with the message, and a
-        // view over the input box would take its Enter as an answer.
-        let blocked = match mux::agent::input_blocked_reason(&agent.runtime) {
-            Some(reason) => Some(reason),
-            None => prepare_input_box(agent.pane_id).await?,
-        };
-        // Nothing reached the agent: refused before writing, or the written
-        // text was taken back out of the input box before Enter.
-        let refused = |detail: String| AgentSendResult {
-            agent_id: agent.metadata.agent_id.clone(),
-            agent_name: agent.metadata.name.clone(),
-            pane_id: agent.pane_id,
-            transport: agent.runtime.transport.clone(),
-            submitted: false,
-            acknowledgement: AgentSendAcknowledgement {
-                kind: AgentAckKind::NotRequested,
-                acknowledged: false,
-                latency_ms: None,
-                session_path: agent.runtime.session_path.clone(),
-                detail: None,
-            },
-            refusal: Some(AgentSendRefusal {
-                reason: AgentSendRefusalReason::InputBlocked,
-                detail,
-            }),
-        };
-        if let Some(detail) = blocked {
-            return Ok(refused(detail));
-        }
-        let text = self.read_text()?;
-        let input_sha256 = mux::agent::message_sha256(&text);
-        let sent_text = text.clone();
-        let baseline = AgentAckBaseline::from_agent(&agent);
-        let use_raw_write = self.no_paste || prefers_raw_input(&agent.runtime.harness);
-
-        if use_raw_write {
-            write_to_pane(codec::WriteToPane {
-                pane_id: agent.pane_id,
-                data: text.into_bytes(),
             })
-            .await?;
-        } else {
-            send_paste(codec::SendPaste {
-                pane_id: agent.pane_id,
-                data: text,
-            })
-            .await?;
-        }
-
-        let submitted = !self.no_submit;
-        if submitted {
-            if let Some(detail) = submit_native_harness_prompt(agent.pane_id, &submit_input).await?
-            {
-                return Ok(refused(detail));
-            }
-        }
-
-        // agy holds input sent during a turn and records it only when it
-        // sends it as the next turn, so until then its screen confirms it.
-        if submitted && matches!(agent.runtime.harness, AgentHarness::Agy) {
-            let started = Instant::now();
-            let deadline = started + Duration::from_millis(self.ack_timeout_ms);
-            let first_line = sent_text
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            let mut last = None;
-            while Instant::now() < deadline {
-                let window = deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(500));
-                let acknowledgement = confirm_input(
-                    agent.metadata.agent_id.clone(),
-                    input_sha256.clone(),
-                    false,
-                    window,
-                )
-                .await?;
-                let queued = !first_line.is_empty()
-                    && mux::harness::agy::input_box(&read_screen(agent.pane_id).await?)
-                        .is_some_and(|state| {
-                            state
-                                .queued_inputs
-                                .iter()
-                                .any(|row| shown_as_queued(row, &first_line))
-                        });
-                let acknowledgement = match acknowledgement {
-                    Some(acknowledgement) if acknowledgement.acknowledged => acknowledgement,
-                    _ if queued => AgentSendAcknowledgement {
-                        kind: AgentAckKind::InputQueued,
-                        acknowledged: true,
-                        latency_ms: None,
-                        session_path: agent.runtime.session_path.clone(),
-                        detail: Some(
-                            "agy holds the message and sends it as its next turn once the \
-                             running one ends"
-                                .to_string(),
-                        ),
-                    },
-                    acknowledgement => {
-                        last = acknowledgement;
-                        continue;
-                    }
-                };
-                return Ok(AgentSendResult {
-                    agent_id: agent.metadata.agent_id.clone(),
-                    agent_name: agent.metadata.name.clone(),
-                    pane_id: agent.pane_id,
-                    transport: agent.runtime.transport,
-                    submitted,
-                    acknowledgement: AgentSendAcknowledgement {
-                        latency_ms: Some(started.elapsed().as_millis() as u64),
-                        ..acknowledgement
-                    },
-                    refusal: None,
-                });
-            }
-            if let Some(mut acknowledgement) = last {
-                acknowledgement.latency_ms = Some(started.elapsed().as_millis() as u64);
-                return Ok(AgentSendResult {
-                    agent_id: agent.metadata.agent_id.clone(),
-                    agent_name: agent.metadata.name.clone(),
-                    pane_id: agent.pane_id,
-                    transport: agent.runtime.transport,
-                    submitted,
-                    acknowledgement,
-                    refusal: None,
-                });
-            }
-        }
-
-        // A provider that records input confirms this exact input as soon as
-        // it records it, whether it starts a turn or is queued into one.
-        // Claude can leave input in its box, dropping the Enter that followed
-        // it, so while Claude has not taken the input and is idle with no
-        // dialog open, Enter is pressed again.
-        if submitted && mux::agent::records_input_events(&agent.runtime.harness) {
-            let claude = matches!(agent.runtime.harness, AgentHarness::Claude);
-            let command = mux::agent::confirms_commands(&agent.runtime.harness)
-                && mux::agent::is_claude_command(&sent_text);
-            let started = Instant::now();
-            let deadline = started + Duration::from_millis(self.ack_timeout_ms);
-            let mut resubmits = 0;
-            while let Some(mut acknowledgement) = {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let window = if claude && resubmits < CLAUDE_RESUBMIT_ATTEMPTS {
-                    remaining.min(CLAUDE_RESUBMIT_AFTER)
-                } else {
-                    remaining
-                };
-                confirm_input(
-                    agent.metadata.agent_id.clone(),
-                    input_sha256.clone(),
-                    command,
-                    window,
-                )
-                .await?
-            } {
-                if !acknowledgement.acknowledged
-                    && claude
-                    && resubmits < CLAUDE_RESUBMIT_ATTEMPTS
-                    && Instant::now() < deadline
-                {
-                    resubmits += 1;
-                    let current = list_agents().await?.agents;
-                    if find_agent(&current, &agent.metadata.agent_id).is_some_and(|current| {
-                        current.runtime.status == AgentStatus::Idle
-                            && mux::agent::input_blocked_reason(&current.runtime).is_none()
-                    }) {
-                        if let Some(detail) =
-                            submit_native_harness_prompt(agent.pane_id, &submit_input).await?
-                        {
-                            return Ok(refused(detail));
-                        }
-                    }
-                    continue;
-                }
-                acknowledgement.latency_ms = Some(started.elapsed().as_millis() as u64);
-                return Ok(AgentSendResult {
-                    agent_id: agent.metadata.agent_id.clone(),
-                    agent_name: agent.metadata.name.clone(),
-                    pane_id: agent.pane_id,
-                    transport: agent.runtime.transport,
-                    submitted,
-                    acknowledgement,
-                    refusal: None,
-                });
-            }
-        }
-
-        let mut acknowledgement = self
-            .wait_for_acknowledgement(&mut list_agents, &agent, &baseline)
-            .await?;
-        if submitted && should_retry_submit(&agent, &baseline, &acknowledgement) {
-            if let Some(detail) = submit_native_harness_prompt(agent.pane_id, &submit_input).await?
-            {
-                return Ok(refused(detail));
-            }
-            acknowledgement = self
-                .wait_for_acknowledgement(&mut list_agents, &agent, &baseline)
-                .await?;
-        }
-
-        Ok(AgentSendResult {
-            agent_id: agent.metadata.agent_id.clone(),
-            agent_name: agent.metadata.name.clone(),
-            pane_id: agent.pane_id,
-            transport: agent.runtime.transport,
-            submitted,
-            acknowledgement,
-            refusal: None,
-        })
-    }
-
-    fn read_text(&self) -> anyhow::Result<String> {
-        match &self.text {
-            Some(text) => Ok(text.clone()),
-            None => {
-                let mut text = String::new();
-                std::io::stdin()
-                    .read_to_string(&mut text)
-                    .context("reading stdin")?;
-                Ok(text)
-            }
-        }
-    }
-
-    async fn wait_for_acknowledgement<ListAgents, ListAgentsFut>(
-        &self,
-        list_agents: &mut ListAgents,
-        baseline_agent: &AgentSnapshot,
-        baseline: &AgentAckBaseline,
-    ) -> anyhow::Result<AgentSendAcknowledgement>
-    where
-        ListAgents: FnMut() -> ListAgentsFut,
-        ListAgentsFut: Future<Output = anyhow::Result<codec::ListAgentsResponse>>,
-    {
-        if self.no_submit {
-            return Ok(AgentSendAcknowledgement {
-                kind: AgentAckKind::NotRequested,
-                acknowledged: false,
-                latency_ms: None,
-                session_path: baseline.session_path.clone(),
-                detail: Some("submit skipped by --no-submit".to_string()),
-            });
-        }
-
-        // An agent that records its input is acknowledged only by that
-        // record. Its other progress, such as a turn ending as the message
-        // arrives, does not show that it took the message.
-        if mux::agent::records_input_events(&baseline_agent.runtime.harness) {
-            return Ok(AgentSendAcknowledgement {
-                kind: AgentAckKind::Unavailable,
-                acknowledged: false,
-                latency_ms: None,
-                session_path: baseline.session_path.clone(),
-                detail: Some(
-                    "the event stream could not be read, so the agent's record of the input \
-                     could not be confirmed"
-                        .to_string(),
-                ),
-            });
-        }
-
-        if !supports_observer_ack(&baseline_agent.runtime.harness) {
-            return Ok(AgentSendAcknowledgement {
-                kind: AgentAckKind::Unavailable,
-                acknowledged: false,
-                latency_ms: None,
-                session_path: baseline.session_path.clone(),
-                detail: Some(
-                    "agent has no supported observer-backed acknowledgement path".to_string(),
-                ),
-            });
-        }
-
-        wait_for_observer_acknowledgement(
-            list_agents,
-            baseline_agent,
-            baseline,
-            self.ack_timeout_ms,
-            self.ack_poll_ms,
-        )
-        .await
+            .await?
+            .receipt;
+        write_json(&receipt)
     }
 }
 
@@ -2504,118 +2056,23 @@ impl WatchAgentRequestsCommand {
     }
 }
 
-/// How long `agent send` waits for Claude to take its input before pressing
-/// Enter again, and how many times it does.
-const CLAUDE_RESUBMIT_AFTER: Duration = Duration::from_secs(2);
-const CLAUDE_RESUBMIT_ATTEMPTS: u32 = 3;
-
-fn prefers_raw_input(harness: &AgentHarness) -> bool {
-    matches!(harness, AgentHarness::Gemini)
-}
-
-/// Presses Enter once the pane has drawn the typed prompt. Native harnesses
-/// reliably accept a raw carriage return, where synthetic Enter key events
-/// left Claude and Gemini prompts unsubmitted. An Enter that arrives while
-/// the harness is still taking a paste can be dropped: Claude discards it
-/// when a pasted line ends like an image path.
-/// Returns why the typed text was taken back out of the input box instead
-/// of submitted, when it was.
-async fn submit_native_harness_prompt<SubmitInputFn, SubmitInputFut>(
-    pane_id: PaneId,
-    submit_input: &SubmitInputFn,
-) -> anyhow::Result<Option<String>>
-where
-    SubmitInputFn: Fn(codec::SubmitTypedInput) -> SubmitInputFut,
-    SubmitInputFut: Future<Output = anyhow::Result<codec::SubmitTypedInputResponse>>,
-{
-    Ok(submit_input(codec::SubmitTypedInput { pane_id })
-        .await?
-        .taken_back)
-}
-
 #[derive(Debug, Parser, Clone)]
 pub struct InterruptAgentCommand {
-    /// Agent name, stable id, or pane id
-    target: String,
-
-    /// Maximum time to wait for observer-backed acknowledgement
-    #[arg(long, default_value_t = 2000)]
-    ack_timeout_ms: u64,
-
-    /// Poll interval while waiting for acknowledgement
-    #[arg(long, default_value_t = 50)]
-    ack_poll_ms: u64,
+    #[command(flatten)]
+    target: AgentTarget,
 }
 
 impl InterruptAgentCommand {
     async fn run(&self, client: Client) -> anyhow::Result<()> {
-        let result = self
-            .run_with(|| client.list_agents(), |request| client.key_down(request))
-            .await?;
-        write_json(&result)
-    }
-
-    async fn run_with<ListAgents, ListAgentsFut, KeyDownFn, KeyDownFut>(
-        &self,
-        mut list_agents: ListAgents,
-        key_down: KeyDownFn,
-    ) -> anyhow::Result<AgentInterruptResult>
-    where
-        ListAgents: FnMut() -> ListAgentsFut,
-        ListAgentsFut: Future<Output = anyhow::Result<codec::ListAgentsResponse>>,
-        KeyDownFn: Fn(SendKeyDown) -> KeyDownFut,
-        KeyDownFut: Future<Output = anyhow::Result<codec::UnitResponse>>,
-    {
-        let agents = list_agents().await?.agents;
-        let agent = find_agent(&agents, &self.target)
-            .cloned()
-            .with_context(|| format!("no agent named or identified by {}", self.target))?;
-
-        if agent.runtime.harness != AgentHarness::Codex {
-            bail!(
-                "agent {} uses {}; interrupt is currently only implemented for codex panes",
-                agent.metadata.name,
-                harness_label(&agent.runtime.harness)
-            );
-        }
-
-        let baseline = AgentAckBaseline::from_agent(&agent);
-        key_down(SendKeyDown {
-            pane_id: agent.pane_id,
-            event: KeyEvent {
-                key: KeyCode::Char('C'),
-                modifiers: Modifiers::CTRL,
-            },
-            input_serial: InputSerial::now(),
-        })
-        .await?;
-
-        let acknowledgement = if !matches!(agent.runtime.transport, AgentTransport::ObservedPty) {
-            AgentSendAcknowledgement {
-                kind: AgentAckKind::Unavailable,
-                acknowledged: false,
-                latency_ms: None,
-                session_path: baseline.session_path.clone(),
-                detail: Some("agent has no observer-backed session path".to_string()),
-            }
-        } else {
-            wait_for_observer_acknowledgement(
-                &mut list_agents,
-                &agent,
-                &baseline,
-                self.ack_timeout_ms,
-                self.ack_poll_ms,
-            )
+        let (agent_id, incarnation_id) = self.target.resolve(&client).await?;
+        let receipt = client
+            .interrupt_agent(codec::InterruptAgent {
+                agent_id,
+                incarnation_id,
+            })
             .await?
-        };
-
-        Ok(AgentInterruptResult {
-            agent_id: agent.metadata.agent_id.clone(),
-            agent_name: agent.metadata.name.clone(),
-            pane_id: agent.pane_id,
-            harness: agent.runtime.harness,
-            acknowledgement,
-        })
+            .receipt;
+        write_json(&receipt)
     }
 }
 
@@ -3029,252 +2486,6 @@ impl ClearAgentCommand {
 struct ClearAgentResult {
     pane_id: PaneId,
     cleared: bool,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum AgentAckKind {
-    /// The provider recorded the exact input that was sent.
-    InputAccepted,
-    /// The harness holds the input to send as its next turn once the running
-    /// one ends, as agy shows on its screen; its transcript records the input
-    /// only when it is sent.
-    InputQueued,
-    SessionObserver,
-    TimedOut,
-    Unavailable,
-    NotRequested,
-}
-
-#[derive(Debug, Serialize)]
-struct AgentSendAcknowledgement {
-    kind: AgentAckKind,
-    acknowledged: bool,
-    latency_ms: Option<u64>,
-    session_path: Option<String>,
-    detail: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct AgentSendResult {
-    agent_id: String,
-    agent_name: String,
-    pane_id: PaneId,
-    transport: AgentTransport,
-    submitted: bool,
-    acknowledgement: AgentSendAcknowledgement,
-    /// Set when nothing was written because the text would not reach the
-    /// agent's prompt. Callers can retry once the agent is idle.
-    refusal: Option<AgentSendRefusal>,
-}
-
-#[derive(Debug, Serialize)]
-struct AgentSendRefusal {
-    reason: AgentSendRefusalReason,
-    detail: String,
-}
-
-#[derive(Debug, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum AgentSendRefusalReason {
-    /// A dialog, question or startup prompt has the keyboard.
-    InputBlocked,
-}
-
-#[derive(Debug, Serialize)]
-struct AgentReturnRegistration {
-    request_id: String,
-    reply_pending: bool,
-    request: mux::agent_request::AgentRequest,
-}
-
-#[derive(Debug, Serialize)]
-struct AgentInterruptResult {
-    agent_id: String,
-    agent_name: String,
-    pane_id: PaneId,
-    harness: AgentHarness,
-    acknowledgement: AgentSendAcknowledgement,
-}
-
-#[derive(Debug, Clone)]
-struct AgentAckBaseline {
-    session_path: Option<String>,
-    last_progress_at: Option<chrono::DateTime<Utc>>,
-    message: String,
-}
-
-impl AgentAckBaseline {
-    fn from_agent(agent: &AgentSnapshot) -> Self {
-        Self {
-            session_path: agent.runtime.session_path.clone(),
-            last_progress_at: agent.runtime.last_progress_at,
-            message: inline_progress_summary(agent),
-        }
-    }
-
-    fn is_acknowledged_by(&self, agent: &AgentSnapshot) -> bool {
-        if agent.runtime.session_path != self.session_path && agent.runtime.session_path.is_some() {
-            return true;
-        }
-
-        if agent.runtime.last_progress_at > self.last_progress_at {
-            return true;
-        }
-
-        let current_message = inline_progress_summary(agent);
-        !current_message.is_empty() && current_message != self.message
-    }
-}
-
-fn supports_observer_ack(harness: &AgentHarness) -> bool {
-    !matches!(harness, AgentHarness::Unknown)
-}
-
-/// Where a send starts reading the event stream for the agent's record of
-/// its input: the stream's latest sequence, or None when the stream cannot
-/// be read. A page from sequence 0 reports `cursor_too_old` once the store
-/// has dropped its oldest events, and still carries the latest sequence.
-fn send_events_from(page: anyhow::Result<mux::agent_event::AgentEventPage>) -> Option<u64> {
-    page.ok().map(|page| page.latest_sequence)
-}
-
-/// Harnesses whose event projection emits `input_accepted`.
-/// Waits for the agent to record input with this hash, reading the event
-/// stream from `after`, and returns as soon as it does.
-/// Whether a row agy draws for a message it holds, which shows as much of
-/// the message's first line as fits, shows this one.
-fn shown_as_queued(row: &str, first_line: &str) -> bool {
-    let row = row.trim_end_matches(['\u{2026}', '.']).trim();
-    !row.is_empty() && (first_line.starts_with(row) || row.starts_with(first_line))
-}
-
-async fn wait_for_input_accepted<ReadPage, ReadPageFut>(
-    mut read_page: ReadPage,
-    mut after: u64,
-    agent_id: &str,
-    input_sha256: &str,
-    command: bool,
-    timeout: Duration,
-) -> anyhow::Result<AgentSendAcknowledgement>
-where
-    ReadPage: FnMut(u64, u32) -> ReadPageFut,
-    ReadPageFut: Future<Output = anyhow::Result<mux::agent_event::AgentEventPage>>,
-{
-    let started = Instant::now();
-    loop {
-        let remaining = timeout.saturating_sub(started.elapsed());
-        let page = read_page(after, remaining.as_millis().min(1000) as u32).await?;
-        let accepted = page.events.iter().any(|event| {
-            event.agent_id == agent_id
-                && event.kind == mux::agent_event::AgentEventKind::InputAccepted
-                && (event.input_sha256.as_deref() == Some(input_sha256)
-                    || (command && event.reason.as_deref() == Some("command")))
-        });
-        if accepted {
-            return Ok(AgentSendAcknowledgement {
-                kind: AgentAckKind::InputAccepted,
-                acknowledged: true,
-                latency_ms: Some(started.elapsed().as_millis() as u64),
-                session_path: None,
-                detail: None,
-            });
-        }
-        after = page
-            .next_after_sequence
-            .unwrap_or(page.latest_sequence)
-            .max(after);
-        if started.elapsed() >= timeout {
-            return Ok(AgentSendAcknowledgement {
-                kind: AgentAckKind::TimedOut,
-                acknowledged: false,
-                latency_ms: Some(started.elapsed().as_millis() as u64),
-                session_path: None,
-                detail: Some("the agent did not record the input before the deadline".to_string()),
-            });
-        }
-    }
-}
-
-fn should_retry_submit(
-    agent: &AgentSnapshot,
-    baseline: &AgentAckBaseline,
-    acknowledgement: &AgentSendAcknowledgement,
-) -> bool {
-    acknowledgement.kind == AgentAckKind::TimedOut
-        && !acknowledgement.acknowledged
-        && supports_observer_ack(&agent.runtime.harness)
-        && !matches!(agent.runtime.transport, AgentTransport::ObservedPty)
-        && baseline.session_path.is_none()
-}
-
-async fn wait_for_observer_acknowledgement<ListAgents, ListAgentsFut>(
-    list_agents: &mut ListAgents,
-    baseline_agent: &AgentSnapshot,
-    baseline: &AgentAckBaseline,
-    ack_timeout_ms: u64,
-    ack_poll_ms: u64,
-) -> anyhow::Result<AgentSendAcknowledgement>
-where
-    ListAgents: FnMut() -> ListAgentsFut,
-    ListAgentsFut: Future<Output = anyhow::Result<codec::ListAgentsResponse>>,
-{
-    let started = Instant::now();
-    let timeout = Duration::from_millis(ack_timeout_ms);
-    let poll = Duration::from_millis(ack_poll_ms);
-
-    loop {
-        let agent = list_agents()
-            .await?
-            .agents
-            .into_iter()
-            .find(|agent| agent.metadata.agent_id == baseline_agent.metadata.agent_id)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "agent {} disappeared while waiting for acknowledgement",
-                    baseline_agent.metadata.name
-                )
-            })?;
-
-        if baseline.is_acknowledged_by(&agent) {
-            return Ok(AgentSendAcknowledgement {
-                kind: AgentAckKind::SessionObserver,
-                acknowledged: true,
-                latency_ms: Some(started.elapsed().as_millis() as u64),
-                session_path: agent.runtime.session_path.clone(),
-                detail: inline_progress_detail(&agent),
-            });
-        }
-
-        if started.elapsed() >= timeout {
-            return Ok(AgentSendAcknowledgement {
-                kind: AgentAckKind::TimedOut,
-                acknowledged: false,
-                latency_ms: Some(started.elapsed().as_millis() as u64),
-                session_path: agent.runtime.session_path.clone(),
-                detail: inline_progress_detail(&agent)
-                    .or_else(|| observer_timeout_detail(&agent, baseline)),
-            });
-        }
-
-        smol::Timer::after(poll).await;
-    }
-}
-
-fn observer_timeout_detail(agent: &AgentSnapshot, baseline: &AgentAckBaseline) -> Option<String> {
-    if let Some(detail) = pending_observer_detail(&agent.metadata, &agent.runtime) {
-        return Some(detail);
-    }
-
-    if baseline.session_path.is_none() && agent.runtime.session_path.is_none() {
-        return Some("observer session did not appear before timeout".to_string());
-    }
-
-    if agent.runtime.session_path == baseline.session_path {
-        return Some("observer session did not advance before timeout".to_string());
-    }
-
-    None
 }
 
 fn build_agent_metadata(
@@ -3821,90 +3032,8 @@ fn ensure_spawned_agent_is_running(agent: &AgentSnapshot, agent_name: &str) -> a
 mod test {
     use super::*;
 
-    #[test]
-    fn send_confirms_only_the_exact_input_of_the_exact_agent() {
-        use mux::agent_event::{AgentEvent, AgentEventKind, AgentEventPage, AgentEventStatus};
-        let event = |sequence: u64, agent: &str, kind: AgentEventKind, sha256: &str| AgentEvent {
-            sequence,
-            event_id: format!("event-{sequence}"),
-            kind,
-            agent_id: agent.to_string(),
-            incarnation_id: "incarnation".to_string(),
-            observed_at: Utc::now(),
-            turn_id: Some("turn".to_string()),
-            lifecycle: None,
-            reason: None,
-            turn_state: None,
-            text: None,
-            outcome: None,
-            recoverable: None,
-            detail: None,
-            approval: None,
-            input_sha256: Some(sha256.to_string()),
-            request_id: None,
-            input_role: None,
-        };
-        let page = |events: Vec<AgentEvent>| AgentEventPage {
-            schema: mux::agent_event::AGENT_EVENT_SCHEMA.to_string(),
-            status: AgentEventStatus::Ok,
-            requested_after_sequence: 0,
-            oldest_available_sequence: 1,
-            latest_sequence: events.last().map(|event| event.sequence).unwrap_or(10),
-            next_after_sequence: events.last().map(|event| event.sequence),
-            events,
-            recovery: None,
-        };
-        let sha256 = mux::agent::message_sha256("steer");
-        let pages = RefCell::new(vec![
-            page(vec![
-                event(11, "other", AgentEventKind::InputAccepted, &sha256),
-                event(12, "agent", AgentEventKind::InputAccepted, "different"),
-                event(13, "agent", AgentEventKind::TurnStarted, &sha256),
-            ]),
-            page(vec![event(
-                14,
-                "agent",
-                AgentEventKind::InputAccepted,
-                &sha256,
-            )]),
-        ]);
-        let reads = RefCell::new(vec![]);
-        let read = |after: u64, _wait_ms: u32| {
-            reads.borrow_mut().push(after);
-            let next = pages.borrow_mut().remove(0);
-            async move { Ok(next) }
-        };
-        let ack = promise::spawn::block_on(wait_for_input_accepted(
-            read,
-            10,
-            "agent",
-            &sha256,
-            false,
-            Duration::from_secs(5),
-        ))
-        .unwrap();
-        assert_eq!(ack.kind, AgentAckKind::InputAccepted);
-        assert!(ack.acknowledged);
-        // Each read continues after the events already seen.
-        assert_eq!(*reads.borrow(), vec![10, 13]);
-
-        let ack = promise::spawn::block_on(wait_for_input_accepted(
-            |_, _| async { Ok(page(vec![])) },
-            10,
-            "agent",
-            &sha256,
-            false,
-            Duration::from_millis(0),
-        ))
-        .unwrap();
-        assert_eq!(ack.kind, AgentAckKind::TimedOut);
-        assert!(!ack.acknowledged);
-    }
     use chrono::TimeZone;
-    use codec::{
-        ListAgentsResponse, ListPanesResponse, SendKeyDown, SendPaste, SpawnResponse,
-        SubmitTypedInput, SubmitTypedInputResponse, UnitResponse, WriteToPane,
-    };
+    use codec::{ListAgentsResponse, ListPanesResponse, SpawnResponse, UnitResponse};
     use mux::agent::AgentMetadata;
     use mux::client::ClientWindowViewState;
     use mux::renderable::StableCursorPosition;
@@ -4230,6 +3359,44 @@ mod test {
     }
 
     #[test]
+    fn send_steers_the_resolved_process_unless_told_otherwise() {
+        let parse = |args: &[&str]| {
+            SendAgentCommand::try_parse_from(std::iter::once("send").chain(args.iter().copied()))
+        };
+        let plain = parse(&["alpha", "hello"]).unwrap();
+        assert_eq!(plain.mode, SendMode::Steer);
+        let mut agent = sample_agent(7, "alpha");
+        agent.metadata.adopted_pid = Some(10);
+        agent.metadata.adopted_start_time = Some(20);
+        let current = mux::agent_admission::incarnation_id(&agent.metadata).unwrap();
+        let id = agent.metadata.agent_id.clone();
+        let agents = [agent];
+        assert_eq!(
+            plain.target.resolve_among(&agents).unwrap(),
+            (id.clone(), current)
+        );
+        // A named incarnation is sent as given, for the server to refuse.
+        let named = parse(&["alpha", "--incarnation", "old", "--mode", "now", "hello"]).unwrap();
+        assert_eq!(named.mode, SendMode::Now);
+        assert_eq!(
+            named.target.resolve_among(&agents).unwrap(),
+            (id, "old".to_string())
+        );
+        assert!(plain.target.resolve_among(&[]).is_err());
+        let detected = [sample_detected_agent(8, "alpha")];
+        assert!(plain
+            .target
+            .resolve_among(&detected)
+            .unwrap_err()
+            .to_string()
+            .contains("adopt-detected"));
+
+        assert!(parse(&["alpha", "--exact-agent-id", "hello"]).is_err());
+        assert!(parse(&["alpha", "--mode", "later", "hello"]).is_err());
+        assert!(parse(&["alpha", "--final-timeout-ms", "5", "hello"]).is_err());
+    }
+
+    #[test]
     fn inspect_matches_by_name_or_id() {
         let alpha = sample_agent(30, "alpha");
         let beta = sample_agent(31, "beta");
@@ -4238,100 +3405,6 @@ mod test {
         assert_eq!(find_agent(&agents, "alpha"), Some(&alpha));
         assert_eq!(find_agent(&agents, "id-beta"), Some(&beta));
         assert_eq!(find_agent(&agents, "missing"), None);
-    }
-
-    #[test]
-    fn send_uses_observed_transport_and_waits_for_ack() {
-        let paste_calls = Rc::new(RefCell::new(vec![]));
-        let write_calls = Rc::new(RefCell::new(vec![]));
-        let list_calls = Rc::new(RefCell::new(0usize));
-        let command = SendAgentCommand {
-            target: "reviewer".to_string(),
-            no_paste: false,
-            no_submit: false,
-            return_final: false,
-            request_id: None,
-            ack_timeout_ms: 0,
-            ack_poll_ms: 0,
-            final_timeout_ms: 0,
-            text: Some("fix this".to_string()),
-        };
-
-        let mut baseline = observer_agent(30, "reviewer");
-        baseline.runtime.transport = mux::agent::AgentTransport::ObservedPty;
-        baseline.runtime.session_path = Some("/tmp/reviewer.jsonl".to_string());
-        baseline.runtime.last_progress_at =
-            Some(Utc.with_ymd_and_hms(2026, 3, 17, 12, 0, 0).unwrap());
-
-        let mut acknowledged = baseline.clone();
-        acknowledged.runtime.last_progress_at =
-            Some(Utc.with_ymd_and_hms(2026, 3, 17, 12, 0, 1).unwrap());
-        acknowledged.runtime.progress_summary = Some("accepted".to_string());
-
-        let result = promise::spawn::block_on(command.run_with(
-            {
-                let list_calls = Rc::clone(&list_calls);
-                move || {
-                    let list_calls = Rc::clone(&list_calls);
-                    let baseline = baseline.clone();
-                    let acknowledged = acknowledged.clone();
-                    async move {
-                        let idx = {
-                            let mut calls = list_calls.borrow_mut();
-                            *calls += 1;
-                            *calls
-                        };
-                        Ok(ListAgentsResponse {
-                            agents: vec![if idx == 1 { baseline } else { acknowledged }],
-                        })
-                    }
-                }
-            },
-            {
-                let write_calls = Rc::clone(&write_calls);
-                move |request: WriteToPane| {
-                    write_calls.borrow_mut().push(request);
-                    async { Ok(UnitResponse {}) }
-                }
-            },
-            {
-                let paste_calls = Rc::clone(&paste_calls);
-                move |request: SendPaste| {
-                    paste_calls.borrow_mut().push(request);
-                    async { Ok(UnitResponse {}) }
-                }
-            },
-            {
-                let write_calls = Rc::clone(&write_calls);
-                move |request: SubmitTypedInput| {
-                    write_calls.borrow_mut().push(WriteToPane {
-                        pane_id: request.pane_id,
-                        data: b"\r".to_vec(),
-                    });
-                    async { Ok(SubmitTypedInputResponse { taken_back: None }) }
-                }
-            },
-            |_, _, _, _| async { Ok(None) },
-            |_| async { Ok(None) },
-            |_| async { Ok(Vec::new()) },
-        ))
-        .unwrap();
-
-        assert_eq!(result.agent_name, "reviewer");
-        assert_eq!(result.transport, mux::agent::AgentTransport::ObservedPty);
-        assert!(result.submitted);
-        assert_eq!(result.acknowledgement.kind, AgentAckKind::SessionObserver);
-        assert!(result.acknowledgement.acknowledged);
-
-        let paste_calls = paste_calls.borrow();
-        assert_eq!(paste_calls.len(), 1);
-        assert_eq!(paste_calls[0].pane_id, 30);
-        assert_eq!(paste_calls[0].data, "fix this");
-
-        let write_calls = write_calls.borrow();
-        assert_eq!(write_calls.len(), 1);
-        assert_eq!(write_calls[0].pane_id, 30);
-        assert_eq!(write_calls[0].data, b"\r");
     }
 
     #[test]
@@ -4383,477 +3456,6 @@ mod test {
             "5m"
         ])
         .is_err());
-    }
-
-    #[test]
-    fn send_presses_enter_again_while_idle_claude_has_not_taken_the_input() {
-        // (Claude's status while the input is unconfirmed, Enters expected)
-        for (status, enters) in [
-            (mux::agent::AgentStatus::Idle, 3),
-            (mux::agent::AgentStatus::Busy, 1),
-        ] {
-            let writes = Rc::new(RefCell::new(0usize));
-            let confirms = Rc::new(RefCell::new(0usize));
-            let command = SendAgentCommand {
-                target: "reviewer".to_string(),
-                no_paste: false,
-                no_submit: false,
-                return_final: false,
-                request_id: None,
-                ack_timeout_ms: 10_000,
-                ack_poll_ms: 0,
-                final_timeout_ms: 0,
-                text: Some("fix this".to_string()),
-            };
-            let mut agent = sample_agent(30, "reviewer");
-            agent.metadata.launch_cmd = "claude".to_string();
-            agent.runtime.harness = mux::agent::AgentHarness::Claude;
-            agent.runtime.transport = mux::agent::AgentTransport::ObservedPty;
-            let mut current = agent.clone();
-            current.runtime.status = status.clone();
-
-            let result = promise::spawn::block_on(command.run_with(
-                {
-                    let calls = Rc::new(RefCell::new(0usize));
-                    move || {
-                        let first = {
-                            let mut calls = calls.borrow_mut();
-                            *calls += 1;
-                            *calls == 1
-                        };
-                        let agent = if first {
-                            agent.clone()
-                        } else {
-                            current.clone()
-                        };
-                        async move {
-                            Ok(ListAgentsResponse {
-                                agents: vec![agent],
-                            })
-                        }
-                    }
-                },
-                {
-                    let writes = Rc::clone(&writes);
-                    move |request: WriteToPane| {
-                        assert_eq!(request.data, b"\r");
-                        *writes.borrow_mut() += 1;
-                        async { Ok(UnitResponse {}) }
-                    }
-                },
-                |_: SendPaste| async { Ok(UnitResponse {}) },
-                {
-                    let writes = Rc::clone(&writes);
-                    move |_: SubmitTypedInput| {
-                        *writes.borrow_mut() += 1;
-                        async { Ok(SubmitTypedInputResponse { taken_back: None }) }
-                    }
-                },
-                {
-                    let confirms = Rc::clone(&confirms);
-                    move |_, _, _, _| {
-                        // Claude takes the input on the third look.
-                        let recorded = {
-                            let mut confirms = confirms.borrow_mut();
-                            *confirms += 1;
-                            *confirms == 3
-                        };
-                        async move {
-                            Ok(Some(AgentSendAcknowledgement {
-                                kind: if recorded {
-                                    AgentAckKind::InputAccepted
-                                } else {
-                                    AgentAckKind::TimedOut
-                                },
-                                acknowledged: recorded,
-                                latency_ms: None,
-                                session_path: None,
-                                detail: None,
-                            }))
-                        }
-                    }
-                },
-                |_| async { Ok(None) },
-                |_| async { Ok(Vec::new()) },
-            ))
-            .unwrap();
-
-            assert_eq!(*writes.borrow(), enters, "{status:?}");
-            assert!(result.acknowledgement.acknowledged, "{status:?}");
-        }
-    }
-
-    #[test]
-    fn send_refuses_without_writing_while_the_prompt_lacks_the_keyboard() {
-        let writes = Rc::new(RefCell::new(0usize));
-        let command = SendAgentCommand {
-            target: "reviewer".to_string(),
-            no_paste: false,
-            no_submit: false,
-            return_final: false,
-            request_id: None,
-            ack_timeout_ms: 0,
-            ack_poll_ms: 0,
-            final_timeout_ms: 0,
-            text: Some("fix this".to_string()),
-        };
-        let mut agent = sample_agent(30, "reviewer");
-        agent.runtime.turn_phase = Some("waiting for dialog open".to_string());
-
-        let result = promise::spawn::block_on(command.run_with(
-            move || {
-                let agent = agent.clone();
-                async move {
-                    Ok(ListAgentsResponse {
-                        agents: vec![agent],
-                    })
-                }
-            },
-            {
-                let writes = Rc::clone(&writes);
-                move |_: WriteToPane| {
-                    *writes.borrow_mut() += 1;
-                    async { Ok(UnitResponse {}) }
-                }
-            },
-            {
-                let writes = Rc::clone(&writes);
-                move |_: SendPaste| {
-                    *writes.borrow_mut() += 1;
-                    async { Ok(UnitResponse {}) }
-                }
-            },
-            {
-                let writes = Rc::clone(&writes);
-                move |_: SubmitTypedInput| {
-                    *writes.borrow_mut() += 1;
-                    async { Ok(SubmitTypedInputResponse { taken_back: None }) }
-                }
-            },
-            |_, _, _, _| async { Ok(None) },
-            |_| async { Ok(None) },
-            |_| async { Ok(Vec::new()) },
-        ))
-        .unwrap();
-
-        assert!(!result.submitted);
-        assert_eq!(*writes.borrow(), 0);
-        let json = serde_json::to_value(&result).unwrap();
-        assert_eq!(json["refusal"]["reason"], "input_blocked");
-        assert_eq!(
-            json["refusal"]["detail"],
-            "the target is waiting for dialog open"
-        );
-    }
-
-    #[test]
-    fn send_refuses_without_writing_when_the_input_box_cannot_take_a_message() {
-        for detail in [
-            "the input box holds text the user is typing",
-            "Codex's input box is not empty or not on screen",
-        ] {
-            let writes = Rc::new(RefCell::new(0usize));
-            let command = SendAgentCommand {
-                target: "reviewer".to_string(),
-                no_paste: false,
-                no_submit: false,
-                return_final: false,
-                request_id: None,
-                ack_timeout_ms: 0,
-                ack_poll_ms: 0,
-                final_timeout_ms: 0,
-                text: Some("fix this".to_string()),
-            };
-            let agent = sample_agent(30, "reviewer");
-
-            let result = promise::spawn::block_on(command.run_with(
-                move || {
-                    let agent = agent.clone();
-                    async move {
-                        Ok(ListAgentsResponse {
-                            agents: vec![agent],
-                        })
-                    }
-                },
-                {
-                    let writes = Rc::clone(&writes);
-                    move |_: WriteToPane| {
-                        *writes.borrow_mut() += 1;
-                        async { Ok(UnitResponse {}) }
-                    }
-                },
-                {
-                    let writes = Rc::clone(&writes);
-                    move |_: SendPaste| {
-                        *writes.borrow_mut() += 1;
-                        async { Ok(UnitResponse {}) }
-                    }
-                },
-                {
-                    let writes = Rc::clone(&writes);
-                    move |_: SubmitTypedInput| {
-                        *writes.borrow_mut() += 1;
-                        async { Ok(SubmitTypedInputResponse { taken_back: None }) }
-                    }
-                },
-                |_, _, _, _| async { Ok(None) },
-                move |pane_id| {
-                    assert_eq!(pane_id, 30);
-                    async move { Ok(Some(detail.to_string())) }
-                },
-                |_| async { Ok(Vec::new()) },
-            ))
-            .unwrap();
-
-            assert!(!result.submitted);
-            assert_eq!(*writes.borrow(), 0);
-            let json = serde_json::to_value(&result).unwrap();
-            assert_eq!(json["refusal"]["reason"], "input_blocked");
-            assert_eq!(json["refusal"]["detail"], detail);
-        }
-    }
-
-    #[test]
-    fn a_message_agy_holds_for_its_next_turn_is_acknowledged_from_its_screen() {
-        let command = SendAgentCommand {
-            target: "reviewer".to_string(),
-            no_paste: false,
-            no_submit: false,
-            return_final: false,
-            request_id: None,
-            ack_timeout_ms: 2000,
-            ack_poll_ms: 0,
-            final_timeout_ms: 0,
-            text: Some("Reply with exactly the word PINEAPPLE.\nThen stop.".to_string()),
-        };
-        let mut agent = sample_agent(30, "reviewer");
-        agent.metadata.launch_cmd = "agy".to_string();
-        agent.runtime.harness = AgentHarness::Agy;
-        // agy is working on a turn, and draws the message it holds above
-        // its input box; its transcript records nothing until the turn ends.
-        let screen = || {
-            let rule = "\u{2500}".repeat(20);
-            [
-                "\u{28fe}  Generating...",
-                "\u{25b8} Reply with exactly the word PINEAPPLE. (alt+m to send immediately)",
-                &rule,
-                ">",
-                &rule,
-                "  Press up to edit queued messages",
-            ]
-            .iter()
-            .map(|row| wakterm_term::Line::from_text(row, &Default::default(), 0, None))
-            .collect::<Vec<_>>()
-        };
-
-        let result = promise::spawn::block_on(command.run_with(
-            move || {
-                let agent = agent.clone();
-                async move {
-                    Ok(ListAgentsResponse {
-                        agents: vec![agent],
-                    })
-                }
-            },
-            |_: WriteToPane| async { Ok(UnitResponse {}) },
-            |_: SendPaste| async { Ok(UnitResponse {}) },
-            |_: SubmitTypedInput| async { Ok(SubmitTypedInputResponse { taken_back: None }) },
-            |_, _, _, _| async { Ok(None) },
-            |_| async { Ok(None) },
-            move |pane_id| {
-                assert_eq!(pane_id, 30);
-                let lines = screen();
-                async move { Ok(lines) }
-            },
-        ))
-        .unwrap();
-
-        assert!(result.submitted);
-        let json = serde_json::to_value(&result).unwrap();
-        assert_eq!(json["acknowledgement"]["kind"], "input_queued");
-        assert_eq!(json["acknowledgement"]["acknowledged"], true);
-        assert!(json["refusal"].is_null());
-    }
-
-    #[test]
-    fn a_send_reads_the_event_stream_after_its_oldest_events_were_dropped() {
-        use mux::agent_event::{AgentEventPage, AgentEventStatus};
-        let page = |status| AgentEventPage {
-            schema: "wakterm.agent-events.v1".to_string(),
-            status,
-            requested_after_sequence: 0,
-            oldest_available_sequence: 241_789,
-            latest_sequence: 559_526,
-            next_after_sequence: None,
-            events: vec![],
-            recovery: None,
-        };
-        assert_eq!(
-            send_events_from(Ok(page(AgentEventStatus::Ok))),
-            Some(559_526)
-        );
-        assert_eq!(
-            send_events_from(Ok(page(AgentEventStatus::CursorTooOld))),
-            Some(559_526)
-        );
-        assert_eq!(
-            send_events_from(Err(anyhow::anyhow!("no event stream"))),
-            None
-        );
-    }
-
-    #[test]
-    fn progress_does_not_acknowledge_a_send_to_an_agent_that_records_input() {
-        let command = SendAgentCommand {
-            target: "reviewer".to_string(),
-            no_paste: false,
-            no_submit: false,
-            return_final: false,
-            request_id: None,
-            ack_timeout_ms: 50,
-            ack_poll_ms: 1,
-            final_timeout_ms: 0,
-            text: Some("fix this".to_string()),
-        };
-        // A Codex agent whose turn makes progress while the message
-        // arrives, with no readable record of its input.
-        let calls = Rc::new(RefCell::new(0usize));
-        let result = promise::spawn::block_on(command.run_with(
-            {
-                let calls = Rc::clone(&calls);
-                move || {
-                    let mut agent = sample_agent(30, "reviewer");
-                    *calls.borrow_mut() += 1;
-                    if *calls.borrow() > 1 {
-                        agent.runtime.last_progress_at = Some(Utc::now());
-                    }
-                    async move {
-                        Ok(ListAgentsResponse {
-                            agents: vec![agent],
-                        })
-                    }
-                }
-            },
-            |_: WriteToPane| async { Ok(UnitResponse {}) },
-            |_: SendPaste| async { Ok(UnitResponse {}) },
-            |_: SubmitTypedInput| async { Ok(SubmitTypedInputResponse { taken_back: None }) },
-            |_, _, _, _| async { Ok(None) },
-            |_| async { Ok(None) },
-            |_| async { Ok(Vec::new()) },
-        ))
-        .unwrap();
-
-        assert!(result.submitted);
-        assert!(!result.acknowledgement.acknowledged);
-        assert_eq!(result.acknowledgement.kind, AgentAckKind::Unavailable);
-    }
-
-    #[test]
-    fn send_taken_back_out_of_the_input_box_is_a_refusal() {
-        let detail = "agy started a turn before the message was submitted; the message was \
-                      taken back out of its input box";
-        let command = SendAgentCommand {
-            target: "reviewer".to_string(),
-            no_paste: false,
-            no_submit: false,
-            return_final: false,
-            request_id: None,
-            ack_timeout_ms: 0,
-            ack_poll_ms: 0,
-            final_timeout_ms: 0,
-            text: Some("fix this".to_string()),
-        };
-        let mut agent = sample_agent(30, "reviewer");
-        agent.metadata.launch_cmd = "agy".to_string();
-        agent.runtime.harness = mux::agent::AgentHarness::Agy;
-
-        let result = promise::spawn::block_on(command.run_with(
-            move || {
-                let agent = agent.clone();
-                async move {
-                    Ok(ListAgentsResponse {
-                        agents: vec![agent],
-                    })
-                }
-            },
-            |_: WriteToPane| async { Ok(UnitResponse {}) },
-            |_: SendPaste| async { Ok(UnitResponse {}) },
-            move |_: SubmitTypedInput| async move {
-                Ok(SubmitTypedInputResponse {
-                    taken_back: Some(detail.to_string()),
-                })
-            },
-            |_, _, _, _| async { panic!("nothing was submitted to confirm") },
-            |_| async { Ok(None) },
-            |_| async { Ok(Vec::new()) },
-        ))
-        .unwrap();
-
-        assert!(!result.submitted);
-        let json = serde_json::to_value(&result).unwrap();
-        assert_eq!(json["refusal"]["reason"], "input_blocked");
-        assert_eq!(json["refusal"]["detail"], detail);
-        assert_eq!(json["acknowledgement"]["acknowledged"], false);
-    }
-
-    #[test]
-    fn send_defaults_to_raw_write_for_gemini() {
-        let write_calls = Rc::new(RefCell::new(vec![]));
-        let command = SendAgentCommand {
-            target: "reviewer".to_string(),
-            no_paste: false,
-            no_submit: true,
-            return_final: false,
-            request_id: None,
-            ack_timeout_ms: 0,
-            ack_poll_ms: 0,
-            final_timeout_ms: 0,
-            text: Some("fix this".to_string()),
-        };
-
-        let mut baseline = sample_agent(30, "reviewer");
-        baseline.runtime.harness = mux::agent::AgentHarness::Gemini;
-        baseline.runtime.foreground_process_name = Some("node".to_string());
-
-        let result = promise::spawn::block_on(command.run_with(
-            move || {
-                let baseline = baseline.clone();
-                async move {
-                    Ok(ListAgentsResponse {
-                        agents: vec![baseline],
-                    })
-                }
-            },
-            {
-                let write_calls = Rc::clone(&write_calls);
-                move |request: WriteToPane| {
-                    write_calls.borrow_mut().push(request);
-                    async { Ok(UnitResponse {}) }
-                }
-            },
-            |_| async { panic!("send_paste should not be used for gemini") },
-            {
-                let write_calls = Rc::clone(&write_calls);
-                move |request: SubmitTypedInput| {
-                    write_calls.borrow_mut().push(WriteToPane {
-                        pane_id: request.pane_id,
-                        data: b"\r".to_vec(),
-                    });
-                    async { Ok(SubmitTypedInputResponse { taken_back: None }) }
-                }
-            },
-            |_, _, _, _| async { Ok(None) },
-            |_| async { Ok(None) },
-            |_| async { Ok(Vec::new()) },
-        ))
-        .unwrap();
-
-        assert_eq!(result.agent_name, "reviewer");
-        assert_eq!(result.acknowledgement.kind, AgentAckKind::NotRequested);
-        let write_calls = write_calls.borrow();
-        assert_eq!(write_calls.len(), 1);
-        assert_eq!(write_calls[0].pane_id, 30);
-        assert_eq!(write_calls[0].data, b"fix this");
     }
 
     #[test]
@@ -5312,299 +3914,6 @@ mod test {
 
         assert_eq!(result.metadata.adopted_pid, Some(42));
         assert_eq!(*calls.borrow(), 2);
-    }
-
-    #[test]
-    fn interrupt_codex_uses_ctrl_c_and_waits_for_ack() {
-        let key_calls = Rc::new(RefCell::new(vec![]));
-        let list_calls = Rc::new(RefCell::new(0usize));
-        let command = InterruptAgentCommand {
-            target: "reviewer".to_string(),
-            ack_timeout_ms: 0,
-            ack_poll_ms: 0,
-        };
-
-        let mut baseline = sample_agent(30, "reviewer");
-        baseline.runtime.transport = mux::agent::AgentTransport::ObservedPty;
-        baseline.runtime.session_path = Some("/tmp/reviewer.jsonl".to_string());
-        baseline.runtime.progress_summary = Some("thinking".to_string());
-        baseline.runtime.harness_mode = Some("plan".to_string());
-        baseline.runtime.turn_phase = Some("commentary".to_string());
-        baseline.runtime.last_progress_at =
-            Some(Utc.with_ymd_and_hms(2026, 3, 17, 12, 0, 0).unwrap());
-
-        let mut acknowledged = baseline.clone();
-        acknowledged.runtime.turn_phase = Some("aborted".to_string());
-        acknowledged.runtime.progress_summary = None;
-        acknowledged.runtime.last_progress_at =
-            Some(Utc.with_ymd_and_hms(2026, 3, 17, 12, 0, 1).unwrap());
-
-        let result = promise::spawn::block_on(command.run_with(
-            {
-                let list_calls = Rc::clone(&list_calls);
-                move || {
-                    let list_calls = Rc::clone(&list_calls);
-                    let baseline = baseline.clone();
-                    let acknowledged = acknowledged.clone();
-                    async move {
-                        let idx = {
-                            let mut calls = list_calls.borrow_mut();
-                            *calls += 1;
-                            *calls
-                        };
-                        Ok(ListAgentsResponse {
-                            agents: vec![if idx == 1 { baseline } else { acknowledged }],
-                        })
-                    }
-                }
-            },
-            {
-                let key_calls = Rc::clone(&key_calls);
-                move |request: SendKeyDown| {
-                    key_calls.borrow_mut().push(request);
-                    async { Ok(UnitResponse {}) }
-                }
-            },
-        ))
-        .unwrap();
-
-        assert_eq!(result.agent_name, "reviewer");
-        assert_eq!(result.harness, mux::agent::AgentHarness::Codex);
-        assert_eq!(result.acknowledgement.kind, AgentAckKind::SessionObserver);
-        assert!(result.acknowledgement.acknowledged);
-        assert_eq!(
-            result.acknowledgement.detail.as_deref(),
-            Some("[plan aborted]")
-        );
-
-        let key_calls = key_calls.borrow();
-        assert_eq!(key_calls.len(), 1);
-        assert_eq!(key_calls[0].pane_id, 30);
-        assert_eq!(key_calls[0].event.key, KeyCode::Char('C'));
-        assert_eq!(key_calls[0].event.modifiers, Modifiers::CTRL);
-    }
-
-    #[test]
-    fn interrupt_rejects_non_codex_agents() {
-        let command = InterruptAgentCommand {
-            target: "reviewer".to_string(),
-            ack_timeout_ms: 0,
-            ack_poll_ms: 0,
-        };
-
-        let mut agent = sample_agent(30, "reviewer");
-        agent.runtime.harness = mux::agent::AgentHarness::Claude;
-
-        let err = promise::spawn::block_on(command.run_with(
-            move || {
-                let agent = agent.clone();
-                async move {
-                    Ok(ListAgentsResponse {
-                        agents: vec![agent],
-                    })
-                }
-            },
-            |_| async { Ok(UnitResponse {}) },
-        ))
-        .unwrap_err();
-
-        assert!(err
-            .to_string()
-            .contains("interrupt is currently only implemented for codex panes"));
-    }
-
-    #[test]
-    fn send_plain_transport_waits_for_first_observer_session() {
-        let write_calls = Rc::new(RefCell::new(vec![]));
-        let list_calls = Rc::new(RefCell::new(0usize));
-        let command = SendAgentCommand {
-            target: "reviewer".to_string(),
-            no_paste: true,
-            no_submit: false,
-            return_final: false,
-            request_id: None,
-            ack_timeout_ms: 0,
-            ack_poll_ms: 0,
-            final_timeout_ms: 0,
-            text: Some("raw".to_string()),
-        };
-
-        let baseline = observer_agent(30, "reviewer");
-        let mut acknowledged = baseline.clone();
-        acknowledged.runtime.transport = mux::agent::AgentTransport::ObservedPty;
-        acknowledged.runtime.session_path = Some("/tmp/reviewer.jsonl".to_string());
-        acknowledged.runtime.last_progress_at =
-            Some(Utc.with_ymd_and_hms(2026, 3, 17, 12, 0, 1).unwrap());
-        acknowledged.runtime.progress_summary = Some("accepted".to_string());
-
-        let result = promise::spawn::block_on(command.run_with(
-            {
-                let list_calls = Rc::clone(&list_calls);
-                move || {
-                    let list_calls = Rc::clone(&list_calls);
-                    let baseline = baseline.clone();
-                    let acknowledged = acknowledged.clone();
-                    async move {
-                        let idx = {
-                            let mut calls = list_calls.borrow_mut();
-                            *calls += 1;
-                            *calls
-                        };
-                        Ok(ListAgentsResponse {
-                            agents: vec![if idx == 1 { baseline } else { acknowledged }],
-                        })
-                    }
-                }
-            },
-            {
-                let write_calls = Rc::clone(&write_calls);
-                move |request: WriteToPane| {
-                    write_calls.borrow_mut().push(request);
-                    async { Ok(UnitResponse {}) }
-                }
-            },
-            |_| async { panic!("send_paste should not be used") },
-            {
-                let write_calls = Rc::clone(&write_calls);
-                move |request: SubmitTypedInput| {
-                    write_calls.borrow_mut().push(WriteToPane {
-                        pane_id: request.pane_id,
-                        data: b"\r".to_vec(),
-                    });
-                    async { Ok(SubmitTypedInputResponse { taken_back: None }) }
-                }
-            },
-            |_, _, _, _| async { Ok(None) },
-            |_| async { Ok(None) },
-            |_| async { Ok(Vec::new()) },
-        ))
-        .unwrap();
-
-        assert_eq!(result.transport, mux::agent::AgentTransport::PlainPty);
-        assert_eq!(result.acknowledgement.kind, AgentAckKind::SessionObserver);
-        assert!(result.acknowledgement.acknowledged);
-        assert_eq!(
-            result.acknowledgement.session_path.as_deref(),
-            Some("/tmp/reviewer.jsonl")
-        );
-
-        let write_calls = write_calls.borrow();
-        assert_eq!(write_calls.len(), 2);
-        assert_eq!(write_calls[0].pane_id, 30);
-        assert_eq!(write_calls[0].data, b"raw");
-        assert_eq!(write_calls[1].pane_id, 30);
-        assert_eq!(write_calls[1].data, b"\r");
-    }
-
-    #[test]
-    fn send_plain_transport_retries_submit_when_no_observer_ack_arrives() {
-        let write_calls = Rc::new(RefCell::new(vec![]));
-        let command = SendAgentCommand {
-            target: "reviewer".to_string(),
-            no_paste: true,
-            no_submit: false,
-            return_final: false,
-            request_id: None,
-            ack_timeout_ms: 0,
-            ack_poll_ms: 0,
-            final_timeout_ms: 0,
-            text: Some("raw".to_string()),
-        };
-
-        let result = promise::spawn::block_on(command.run_with(
-            || async {
-                Ok(ListAgentsResponse {
-                    agents: vec![observer_agent(30, "reviewer")],
-                })
-            },
-            {
-                let write_calls = Rc::clone(&write_calls);
-                move |request: WriteToPane| {
-                    write_calls.borrow_mut().push(request);
-                    async { Ok(UnitResponse {}) }
-                }
-            },
-            |_| async { panic!("send_paste should not be used") },
-            {
-                let write_calls = Rc::clone(&write_calls);
-                move |request: SubmitTypedInput| {
-                    write_calls.borrow_mut().push(WriteToPane {
-                        pane_id: request.pane_id,
-                        data: b"\r".to_vec(),
-                    });
-                    async { Ok(SubmitTypedInputResponse { taken_back: None }) }
-                }
-            },
-            |_, _, _, _| async { Ok(None) },
-            |_| async { Ok(None) },
-            |_| async { Ok(Vec::new()) },
-        ))
-        .unwrap();
-
-        assert_eq!(result.transport, mux::agent::AgentTransport::PlainPty);
-        assert_eq!(result.acknowledgement.kind, AgentAckKind::TimedOut);
-        assert!(!result.acknowledgement.acknowledged);
-        assert_eq!(
-            result.acknowledgement.detail.as_deref(),
-            Some("observer session did not appear before timeout")
-        );
-
-        let write_calls = write_calls.borrow();
-        assert_eq!(write_calls.len(), 3);
-        assert_eq!(write_calls[0].pane_id, 30);
-        assert_eq!(write_calls[0].data, b"raw");
-        assert_eq!(write_calls[1].pane_id, 30);
-        assert_eq!(write_calls[1].data, b"\r");
-        assert_eq!(write_calls[2].pane_id, 30);
-        assert_eq!(write_calls[2].data, b"\r");
-    }
-
-    #[test]
-    fn send_no_submit_skips_submit_and_ack_wait() {
-        let paste_calls = Rc::new(RefCell::new(vec![]));
-        let command = SendAgentCommand {
-            target: "reviewer".to_string(),
-            no_paste: false,
-            no_submit: true,
-            return_final: false,
-            request_id: None,
-            ack_timeout_ms: 1000,
-            ack_poll_ms: 0,
-            final_timeout_ms: 0,
-            text: Some("draft".to_string()),
-        };
-
-        let result = promise::spawn::block_on(command.run_with(
-            || async {
-                let mut agent = sample_agent(30, "reviewer");
-                agent.runtime.transport = mux::agent::AgentTransport::ObservedPty;
-                agent.runtime.session_path = Some("/tmp/reviewer.jsonl".to_string());
-                Ok(ListAgentsResponse {
-                    agents: vec![agent],
-                })
-            },
-            |_| async { panic!("write_to_pane should not be used") },
-            {
-                let paste_calls = Rc::clone(&paste_calls);
-                move |request: SendPaste| {
-                    paste_calls.borrow_mut().push(request);
-                    async { Ok(UnitResponse {}) }
-                }
-            },
-            |_: SubmitTypedInput| async { panic!("submit_typed_input should not be used") },
-            |_, _, _, _| async { Ok(None) },
-            |_| async { Ok(None) },
-            |_| async { Ok(Vec::new()) },
-        ))
-        .unwrap();
-
-        assert!(!result.submitted);
-        assert_eq!(result.acknowledgement.kind, AgentAckKind::NotRequested);
-        assert!(!result.acknowledgement.acknowledged);
-
-        let paste_calls = paste_calls.borrow();
-        assert_eq!(paste_calls.len(), 1);
-        assert_eq!(paste_calls[0].data, "draft");
     }
 
     #[test]
@@ -6285,56 +4594,6 @@ mod test {
         assert_eq!(command.target, "zola");
         assert_eq!(command.cursor.as_deref(), Some("opaque-cursor"));
         assert_eq!(command.limit, 25);
-    }
-
-    #[test]
-    fn admit_parser_requires_explicit_incarnation_and_request_id() {
-        let parsed = AgentCommand::try_parse_from([
-            "agent",
-            "admit",
-            "zola",
-            "--incarnation",
-            "incarnation-1",
-            "--request-id",
-            "request-1",
-            "--return-final",
-            "--final-timeout-ms",
-            "60000",
-            "work",
-        ])
-        .unwrap();
-        let AgentSubCommand::Admit(command) = parsed.sub else {
-            panic!("expected admit command");
-        };
-        assert_eq!(command.target, "zola");
-        assert!(!command.exact_agent_id);
-        assert_eq!(command.incarnation, "incarnation-1");
-        assert_eq!(command.request_id, "request-1");
-        assert!(command.return_final);
-        assert_eq!(command.final_timeout_ms, 60_000);
-        assert_eq!(command.text.as_deref(), Some("work"));
-    }
-
-    #[test]
-    fn admit_parser_accepts_exact_persisted_agent_id_mode() {
-        let parsed = AgentCommand::try_parse_from([
-            "agent",
-            "admit",
-            "agent-no-longer-listed",
-            "--exact-agent-id",
-            "--incarnation",
-            "incarnation-1",
-            "--request-id",
-            "request-1",
-            "work",
-        ])
-        .unwrap();
-        let AgentSubCommand::Admit(command) = parsed.sub else {
-            panic!("expected admit command");
-        };
-        assert_eq!(command.target, "agent-no-longer-listed");
-        assert!(command.exact_agent_id);
-        assert_eq!(command.text.as_deref(), Some("work"));
     }
 
     #[test]

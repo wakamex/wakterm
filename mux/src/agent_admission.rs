@@ -30,6 +30,7 @@ impl AgentApiCapabilities {
             capabilities: vec![
                 "catalog.v1".to_string(),
                 "prompt_admission.v1".to_string(),
+                "agent_send_modes.v1".to_string(),
                 "return_request_terminal_stream.v1".to_string(),
                 "event_stream.v1".to_string(),
                 "approval_control.v1".to_string(),
@@ -79,6 +80,27 @@ pub struct AgentCatalog {
     pub agents: Vec<AgentCatalogEntry>,
 }
 
+/// When a message reaches an agent whose turn is running. For an agent
+/// waiting for input, every mode starts a turn with the message.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentPromptMode {
+    /// The running turn reads the message after its current step.
+    #[default]
+    Steer,
+    /// The message is refused as `busy` while a turn runs.
+    Idle,
+    /// The running turn is stopped, and the message is read at once.
+    Now,
+}
+
+impl AgentPromptMode {
+    /// Admissions stored before requests had a mode were all idle ones.
+    fn before_modes() -> Self {
+        Self::Idle
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentPromptAdmissionRequest {
     pub request_id: String,
@@ -88,13 +110,19 @@ pub struct AgentPromptAdmissionRequest {
     pub paste: bool,
     pub return_final: bool,
     pub timeout_ms: u64,
+    pub mode: AgentPromptMode,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentAdmissionStatus {
     Accepted,
+    /// A turn is running, or a prompt is being written to the agent.
     Busy,
+    /// Something other than a turn keeps the message from the prompt: a
+    /// dialog, a question, a startup prompt or text in the input box.
+    Blocked,
+    /// The agent's harness cannot take the message this way.
     Unsupported,
     Unavailable,
     StaleIncarnation,
@@ -134,6 +162,12 @@ pub struct AgentAdmissionReceipt {
     pub return_final: bool,
     pub request: Option<AgentRequest>,
     pub detail: Option<String>,
+    #[serde(default = "AgentPromptMode::before_modes")]
+    pub mode: AgentPromptMode,
+    /// Whether a running turn was stopped for the message, which can be
+    /// true even when the message was then refused.
+    #[serde(default)]
+    pub interrupted: bool,
 }
 
 impl AgentAdmissionReceipt {
@@ -152,6 +186,8 @@ impl AgentAdmissionReceipt {
             return_final: request.return_final,
             request: nested_request,
             detail: None,
+            mode: request.mode,
+            interrupted: false,
         }
     }
 
@@ -171,6 +207,8 @@ impl AgentAdmissionReceipt {
             return_final: request.return_final,
             request: None,
             detail: Some(detail.into()),
+            mode: request.mode,
+            interrupted: false,
         }
     }
 
@@ -190,8 +228,37 @@ impl AgentAdmissionReceipt {
             return_final: request.return_final,
             request: nested_request,
             detail: Some(detail.into()),
+            mode: request.mode,
+            interrupted: false,
         }
     }
+}
+
+/// The outcome of stopping an agent's running turn.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentInterruptStatus {
+    /// The turn that was running has ended.
+    Interrupted,
+    /// No turn was running, and no key was pressed.
+    AlreadyIdle,
+    /// A dialog has the keyboard, or the agent's screen names no key that
+    /// stops the turn. No key was pressed.
+    Blocked,
+    Unsupported,
+    Unavailable,
+    StaleIncarnation,
+    /// The key was pressed, but the turn was not seen to end.
+    Unconfirmed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentInterruptReceipt {
+    pub schema: String,
+    pub status: AgentInterruptStatus,
+    pub agent_id: String,
+    pub incarnation_id: String,
+    pub detail: Option<String>,
 }
 
 #[derive(Clone)]
@@ -206,6 +273,19 @@ pub struct AgentAdmissionCandidate {
 }
 
 impl AgentAdmissionCandidate {
+    /// Whether the agent was working when it was last observed.
+    pub fn working(&self) -> bool {
+        working(&self.runtime)
+    }
+
+    /// The running turn's id, where the harness gives turns one.
+    pub fn turn_id(&self) -> Option<&str> {
+        self.runtime
+            .observed_turn
+            .as_ref()
+            .map(|turn| turn.provider_turn_id.as_str())
+    }
+
     pub fn refresh(mut self) -> Self {
         if self.metadata.codex_app_server.is_some() {
             return self;
@@ -464,7 +544,7 @@ impl Mux {
         if self.agent_input_generation(candidate.pane_id) != candidate.input_generation {
             return Some(AgentAdmissionReceipt::rejected(
                 request,
-                AgentAdmissionStatus::Busy,
+                AgentAdmissionStatus::Blocked,
                 format!(
                     "the target received {} input while admission was being observed",
                     self.agent_last_input_kind(candidate.pane_id)
@@ -514,7 +594,7 @@ impl Mux {
         if crate::agent::claude_session_record_missing(&metadata) {
             return Some(AgentAdmissionReceipt::rejected(
                 request,
-                AgentAdmissionStatus::Busy,
+                AgentAdmissionStatus::Blocked,
                 "Claude has not finished starting, so a startup prompt may have the keyboard",
             ));
         }
@@ -524,7 +604,7 @@ impl Mux {
         if let crate::AgentInputBox::Blocked(reason) = self.agent_input_box(candidate.pane_id) {
             return Some(AgentAdmissionReceipt::rejected(
                 request,
-                AgentAdmissionStatus::Busy,
+                AgentAdmissionStatus::Blocked,
                 reason,
             ));
         }
@@ -557,7 +637,7 @@ impl Mux {
         }
         if self.agent_input_box(candidate.pane_id) != crate::AgentInputBox::Ready {
             return Err(not_written(
-                AgentAdmissionStatus::Busy,
+                AgentAdmissionStatus::Blocked,
                 "the input box holds a draft that was not set aside".to_string(),
             ));
         }
@@ -568,7 +648,9 @@ impl Mux {
             ));
         };
         self.record_agent_input_generation(candidate.pane_id, "prompt");
-        pane.send_prompt(&candidate.request.prompt, candidate.request.paste)?;
+        // Gemini leaves a bracketed paste unsubmitted.
+        let paste = candidate.request.paste && candidate.runtime.harness != AgentHarness::Gemini;
+        pane.send_prompt(&candidate.request.prompt, paste)?;
         Ok(())
     }
 
@@ -592,6 +674,7 @@ impl Mux {
         let pane = self
             .get_pane(candidate.pane_id)
             .with_context(|| format!("target pane {} disappeared", candidate.pane_id))?;
+        self.note_codex_steer(candidate.pane_id);
         pane.writer().write_all(b"\r")?;
         self.mark_agent_prompt_submitted(candidate.pane_id);
         Ok(())
@@ -658,6 +741,28 @@ impl Mux {
     }
 }
 
+fn working(runtime: &AgentRuntimeSnapshot) -> bool {
+    matches!(runtime.turn_state, AgentTurnState::WaitingOnAgent)
+        || (matches!(runtime.turn_state, AgentTurnState::Unknown)
+            && matches!(runtime.status, AgentStatus::Busy))
+}
+
+/// Whether a message submitted during a turn of this harness is read by that
+/// turn after its current step, as each of these did when tested live. agy
+/// does once its send-now key is pressed for the message it holds. Gemini
+/// CLI holds the message until the turn ends, and the others are untested.
+pub fn steers_running_turn(harness: &AgentHarness) -> bool {
+    matches!(
+        harness,
+        AgentHarness::Claude
+            | AgentHarness::Codex
+            | AgentHarness::Agy
+            | AgentHarness::Devin
+            | AgentHarness::Muse
+            | AgentHarness::Opencode
+    )
+}
+
 fn classify_runtime(
     request: &AgentPromptAdmissionRequest,
     runtime: &AgentRuntimeSnapshot,
@@ -672,7 +777,8 @@ fn classify_runtime(
     // A managed active-turn boundary is sufficient to reject idle admission
     // as busy, even when an observer error makes the derived status Errored.
     // Callers may then use their explicit steering path; no prompt is written.
-    if matches!(runtime.harness, AgentHarness::Codex)
+    if request.mode == AgentPromptMode::Idle
+        && matches!(runtime.harness, AgentHarness::Codex)
         && matches!(runtime.transport, AgentTransport::CodexAppServerTui)
         && matches!(runtime.turn_state, AgentTurnState::WaitingOnAgent)
     {
@@ -693,8 +799,25 @@ fn classify_runtime(
     if let Some(reason) = crate::agent::input_blocked_reason(runtime) {
         return Some(AgentAdmissionReceipt::rejected(
             request,
-            AgentAdmissionStatus::Busy,
+            AgentAdmissionStatus::Blocked,
             reason,
+        ));
+    }
+    if working(runtime) && request.mode != AgentPromptMode::Idle {
+        let refusal = match request.mode {
+            AgentPromptMode::Steer if !steers_running_turn(&runtime.harness) => {
+                "holds a message sent during a turn until the turn ends, or is untested; \
+                 use the mode idle or now"
+            }
+            AgentPromptMode::Now if crate::agent::stop_hint(&runtime.harness).is_none() => {
+                "has no known way to stop a turn; use the mode idle"
+            }
+            _ => return None,
+        };
+        return Some(AgentAdmissionReceipt::rejected(
+            request,
+            AgentAdmissionStatus::Unsupported,
+            format!("{} {refusal}", runtime.harness.name()),
         ));
     }
     if !matches!(runtime.turn_state, AgentTurnState::WaitingOnUser) {
@@ -1029,6 +1152,12 @@ fn admission_fingerprint(request: &AgentPromptAdmissionRequest) -> String {
     digest.update(request.prompt.as_bytes());
     digest.update([request.paste as u8, request.return_final as u8]);
     digest.update(request.timeout_ms.to_le_bytes());
+    // An idle request keeps the fingerprint requests had before modes.
+    match request.mode {
+        AgentPromptMode::Idle => {}
+        AgentPromptMode::Steer => digest.update(b"steer"),
+        AgentPromptMode::Now => digest.update(b"now"),
+    }
     format!("{:x}", digest.finalize())
 }
 
@@ -1088,6 +1217,7 @@ mod tests {
             paste: true,
             return_final: false,
             timeout_ms: 0,
+            mode: AgentPromptMode::Idle,
         }
     }
 
@@ -1189,6 +1319,7 @@ mod tests {
             paste: false,
             return_final: false,
             timeout_ms: 0,
+            mode: AgentPromptMode::Idle,
         };
         assert!(matches!(
             store.claim(&request).unwrap(),
@@ -1216,11 +1347,71 @@ mod tests {
             let mut runtime = runtime();
             runtime.turn_phase = Some(phase.to_string());
             let receipt = classify_runtime(&request("blocked", "work"), &runtime).unwrap();
-            assert_eq!(receipt.status, AgentAdmissionStatus::Busy);
+            assert_eq!(receipt.status, AgentAdmissionStatus::Blocked);
             assert_eq!(receipt.prompt_written, Some(false));
             assert_eq!(receipt.detail.as_deref(), Some(detail));
         }
         assert!(classify_runtime(&request("idle", "work"), &runtime()).is_none());
+    }
+
+    #[test]
+    fn a_mode_means_the_same_on_every_harness_or_is_refused() {
+        let status = |harness: AgentHarness, turn_state: AgentTurnState, mode| {
+            let mut runtime = runtime();
+            runtime.harness = harness;
+            runtime.turn_state = turn_state;
+            let mut request = request("mode", "work");
+            request.mode = mode;
+            classify_runtime(&request, &runtime).map(|receipt| {
+                assert_eq!(receipt.prompt_written, Some(false));
+                receipt.status
+            })
+        };
+        use AgentPromptMode::{Idle, Now, Steer};
+        for harness in [
+            AgentHarness::Claude,
+            AgentHarness::Codex,
+            AgentHarness::Agy,
+            AgentHarness::Devin,
+            AgentHarness::Muse,
+            AgentHarness::Opencode,
+            AgentHarness::Gemini,
+            AgentHarness::Zcode,
+        ] {
+            for mode in [Steer, Idle, Now] {
+                let idle = status(harness.clone(), AgentTurnState::WaitingOnUser, mode);
+                assert_eq!(idle, None, "{harness:?} {mode:?}");
+            }
+            assert_eq!(
+                status(harness.clone(), AgentTurnState::WaitingOnAgent, Idle),
+                Some(AgentAdmissionStatus::Busy)
+            );
+            let working = |mode| status(harness.clone(), AgentTurnState::WaitingOnAgent, mode);
+            let unsupported = Some(AgentAdmissionStatus::Unsupported);
+            let (steer, now) = match harness {
+                AgentHarness::Gemini => (unsupported, None),
+                AgentHarness::Zcode => (unsupported.clone(), unsupported),
+                _ => (None, None),
+            };
+            assert_eq!(working(Steer), steer, "{harness:?}");
+            assert_eq!(working(Now), now, "{harness:?}");
+        }
+    }
+
+    #[test]
+    fn a_request_id_names_one_mode_and_old_receipts_still_read() {
+        let mut steer = request("same", "work");
+        let idle = admission_fingerprint(&steer);
+        steer.mode = AgentPromptMode::Steer;
+        assert_ne!(admission_fingerprint(&steer), idle);
+        let mut stored =
+            serde_json::to_value(AgentAdmissionReceipt::accepted(&steer, None)).unwrap();
+        let fields = stored.as_object_mut().unwrap();
+        fields.remove("mode");
+        fields.remove("interrupted");
+        let read: AgentAdmissionReceipt = serde_json::from_value(stored).unwrap();
+        assert_eq!(read.mode, AgentPromptMode::Idle);
+        assert!(!read.interrupted);
     }
 
     #[test]
@@ -1648,6 +1839,19 @@ mod tests {
                     assert_eq!(receipt.status, AgentAdmissionStatus::Busy);
                     assert!(receipt.definitive);
                     assert_eq!(receipt.prompt_written, Some(false));
+                }
+                "blocked" => {
+                    assert_eq!(receipt.status, AgentAdmissionStatus::Blocked);
+                    assert_eq!(receipt.prompt_written, Some(false));
+                }
+                "unsupported" => {
+                    assert_eq!(receipt.status, AgentAdmissionStatus::Unsupported);
+                    assert_eq!(receipt.prompt_written, Some(false));
+                }
+                "accepted_after_interrupt" => {
+                    assert_eq!(receipt.status, AgentAdmissionStatus::Accepted);
+                    assert_eq!(receipt.mode, AgentPromptMode::Now);
+                    assert!(receipt.interrupted);
                 }
                 "unavailable" => {
                     assert_eq!(receipt.status, AgentAdmissionStatus::Unavailable);

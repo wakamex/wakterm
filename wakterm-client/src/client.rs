@@ -1796,11 +1796,6 @@ impl Client {
         ListAgentsCached = (),
         ListAgentsCachedResponse
     );
-    rpc!(
-        submit_agent_request,
-        SubmitAgentRequest,
-        SubmitAgentRequestResponse
-    );
     rpc!(get_agent_request, GetAgentRequest, GetAgentRequestResponse);
     rpc!(
         list_agent_request_events,
@@ -1829,6 +1824,7 @@ impl Client {
         AdmitAgentPrompt,
         AdmitAgentPromptResponse
     );
+    rpc!(interrupt_agent, InterruptAgent, InterruptAgentResponse);
     rpc!(spawn_v2, SpawnV2, SpawnResponse);
     rpc!(split_pane, SplitPane, SpawnResponse);
     rpc!(
@@ -1837,16 +1833,6 @@ impl Client {
         MovePaneToNewTabResponse
     );
     rpc!(write_to_pane, WriteToPane, UnitResponse);
-    rpc!(
-        submit_typed_input,
-        SubmitTypedInput,
-        SubmitTypedInputResponse
-    );
-    rpc!(
-        prepare_agent_input_box,
-        PrepareAgentInputBox,
-        PrepareAgentInputBoxResponse
-    );
     rpc!(
         create_agent_reminder,
         CreateAgentReminder,

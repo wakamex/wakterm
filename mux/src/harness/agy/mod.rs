@@ -248,6 +248,17 @@ pub struct InputBox {
     /// The messages agy holds for its next turn, from the `▸` rows it draws
     /// right above the box, as far as each row shows.
     pub queued_inputs: Vec<String>,
+    /// The key that sends the held messages into the running turn, as the
+    /// lowest `▸` row that offers one names it: "(alt+m to send
+    /// immediately)". A message already being sent offers none.
+    pub send_now_key: Option<String>,
+}
+
+/// The hint agy ends a held message's row with, split from the message.
+fn send_now_hint(row: &str) -> (&str, Option<&str>) {
+    row.strip_suffix(" to send immediately)")
+        .and_then(|row| row.rsplit_once('('))
+        .map_or((row, None), |(message, key)| (message.trim(), Some(key)))
 }
 
 /// The rows of agy's input box: the lowest line that starts with `>` right
@@ -322,18 +333,16 @@ pub fn input_box(lines: &[wakterm_term::Line]) -> Option<InputBox> {
     let working = footer.contains("esc to cancel");
     let idle = footer.contains("? for shortcuts");
     let queued = footer.contains("to edit queued messages");
-    let mut queued_inputs: Vec<String> = lines[..prompt - 1]
+    let held = lines[..prompt - 1]
         .iter()
         .rev()
+        // A message being sent has a line under it that says so.
+        .filter(|line| !line.trim_start().starts_with('\u{23bf}'))
         .map_while(|line| line.trim_start().strip_prefix('\u{25b8}'))
-        .map(|row| {
-            row.trim()
-                .trim_end_matches("(alt+m to send immediately)")
-                .trim()
-                .to_string()
-        })
-        .collect();
-    queued_inputs.reverse();
+        .map(|row| send_now_hint(row.trim()))
+        .collect::<Vec<_>>();
+    let send_now_key = held.iter().find_map(|(_, key)| key.map(str::to_string));
+    let queued_inputs = held.iter().rev().map(|(row, _)| row.to_string()).collect();
     Some(InputBox {
         rows: content.len(),
         text: content.join("\n").trim().to_string(),
@@ -341,6 +350,7 @@ pub fn input_box(lines: &[wakterm_term::Line]) -> Option<InputBox> {
         idle,
         queued,
         queued_inputs,
+        send_now_key,
     })
 }
 

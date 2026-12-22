@@ -6,9 +6,6 @@ Arguments:
   <TARGET>  Agent name, stable id, or pane id
 
 Options:
-      --ack-timeout-ms <ACK_TIMEOUT_MS>
-          Maximum time to wait for observer-backed acknowledgement [default: 2000]
-      --ack-poll-ms <ACK_POLL_MS>
-          Poll interval while waiting for acknowledgement [default: 50]
-  -h, --help
-          Print help
+      --incarnation <INCARNATION>  Refuse unless the agent is still this process, by its incarnation from `agent catalog`
+      --exact-agent-id             Treat TARGET as a stable agent id without looking it up
+  -h, --help                       Print help

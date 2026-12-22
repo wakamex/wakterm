@@ -1,5 +1,5 @@
 {
-  "codec_version": 78,
+  "codec_version": 79,
   "shapes": {
     "AcknowledgeAgentAttention": {
       "STRUCT": [
@@ -98,6 +98,14 @@
           "detail": {
             "OPTION": "STR"
           }
+        },
+        {
+          "mode": {
+            "TYPENAME": "AgentPromptMode"
+          }
+        },
+        {
+          "interrupted": "BOOL"
         }
       ]
     },
@@ -110,24 +118,27 @@
           "busy": "UNIT"
         },
         "2": {
-          "unsupported": "UNIT"
+          "blocked": "UNIT"
         },
         "3": {
-          "unavailable": "UNIT"
+          "unsupported": "UNIT"
         },
         "4": {
-          "stale_incarnation": "UNIT"
+          "unavailable": "UNIT"
         },
         "5": {
-          "invalid": "UNIT"
+          "stale_incarnation": "UNIT"
         },
         "6": {
-          "observer_failure": "UNIT"
+          "invalid": "UNIT"
         },
         "7": {
-          "internal_failure": "UNIT"
+          "observer_failure": "UNIT"
         },
         "8": {
+          "internal_failure": "UNIT"
+        },
+        "9": {
           "indeterminate": "UNIT"
         }
       }
@@ -570,6 +581,54 @@
         }
       }
     },
+    "AgentInterruptReceipt": {
+      "STRUCT": [
+        {
+          "schema": "STR"
+        },
+        {
+          "status": {
+            "TYPENAME": "AgentInterruptStatus"
+          }
+        },
+        {
+          "agent_id": "STR"
+        },
+        {
+          "incarnation_id": "STR"
+        },
+        {
+          "detail": {
+            "OPTION": "STR"
+          }
+        }
+      ]
+    },
+    "AgentInterruptStatus": {
+      "ENUM": {
+        "0": {
+          "interrupted": "UNIT"
+        },
+        "1": {
+          "already_idle": "UNIT"
+        },
+        "2": {
+          "blocked": "UNIT"
+        },
+        "3": {
+          "unsupported": "UNIT"
+        },
+        "4": {
+          "unavailable": "UNIT"
+        },
+        "5": {
+          "stale_incarnation": "UNIT"
+        },
+        "6": {
+          "unconfirmed": "UNIT"
+        }
+      }
+    },
     "AgentMetadata": {
       "STRUCT": [
         {
@@ -818,8 +877,26 @@
         },
         {
           "timeout_ms": "U64"
+        },
+        {
+          "mode": {
+            "TYPENAME": "AgentPromptMode"
+          }
         }
       ]
+    },
+    "AgentPromptMode": {
+      "ENUM": {
+        "0": {
+          "steer": "UNIT"
+        },
+        "1": {
+          "idle": "UNIT"
+        },
+        "2": {
+          "now": "UNIT"
+        }
+      }
     },
     "AgentReminder": {
       "STRUCT": [
@@ -2091,6 +2168,25 @@
     "InputSerial": {
       "NEWTYPESTRUCT": "U64"
     },
+    "InterruptAgent": {
+      "STRUCT": [
+        {
+          "agent_id": "STR"
+        },
+        {
+          "incarnation_id": "STR"
+        }
+      ]
+    },
+    "InterruptAgentResponse": {
+      "STRUCT": [
+        {
+          "receipt": {
+            "TYPENAME": "AgentInterruptReceipt"
+          }
+        }
+      ]
+    },
     "KeyCode": {
       "ENUM": {
         "0": {
@@ -2808,25 +2904,6 @@
     },
     "Pong": {
       "STRUCT": []
-    },
-    "PrepareAgentInputBox": {
-      "STRUCT": [
-        {
-          "pane_id": "U64"
-        }
-      ]
-    },
-    "PrepareAgentInputBoxResponse": {
-      "STRUCT": [
-        {
-          "blocked": {
-            "OPTION": "STR"
-          }
-        },
-        {
-          "draft_stashed": "BOOL"
-        }
-      ]
     },
     "PrepareCodexLaunch": {
       "STRUCT": [
@@ -3560,50 +3637,6 @@
         {
           "visibility": {
             "TYPENAME": "CursorVisibility"
-          }
-        }
-      ]
-    },
-    "SubmitAgentRequest": {
-      "STRUCT": [
-        {
-          "pane_id": "U64"
-        },
-        {
-          "request_id": "STR"
-        },
-        {
-          "prompt": "STR"
-        },
-        {
-          "paste": "BOOL"
-        },
-        {
-          "timeout_ms": "U64"
-        }
-      ]
-    },
-    "SubmitAgentRequestResponse": {
-      "STRUCT": [
-        {
-          "request": {
-            "TYPENAME": "AgentRequest"
-          }
-        }
-      ]
-    },
-    "SubmitTypedInput": {
-      "STRUCT": [
-        {
-          "pane_id": "U64"
-        }
-      ]
-    },
-    "SubmitTypedInputResponse": {
-      "STRUCT": [
-        {
-          "taken_back": {
-            "OPTION": "STR"
           }
         }
       ]

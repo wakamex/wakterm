@@ -15,7 +15,8 @@ use anyhow::{bail, Context as _, Error};
 use config::keyassignment::{PaneDirection, ScrollbackEraseMode};
 use mux::agent::{AgentMetadata, AgentSnapshot, AgentTabBadgeState};
 use mux::agent_admission::{
-    AgentAdmissionReceipt, AgentApiCapabilities, AgentCatalog, AgentPromptAdmissionRequest,
+    AgentAdmissionReceipt, AgentApiCapabilities, AgentCatalog, AgentInterruptReceipt,
+    AgentPromptAdmissionRequest,
 };
 use mux::agent_approval::{AgentApprovalResolution, AgentApprovalResolutionRequest};
 use mux::agent_event::AgentEventPage;
@@ -531,7 +532,7 @@ macro_rules! pdu {
 /// The overall version of the codec.
 /// This must be bumped when backwards incompatible changes
 /// are made to the types and protocol.
-pub const CODEC_VERSION: usize = 78;
+pub const CODEC_VERSION: usize = 79;
 
 /// Maximum size of a single PDU in bytes (64 MiB).
 /// Rejects PDUs with a length field larger than this before allocating,
@@ -608,8 +609,6 @@ pdu! {
     ListAgentsCachedResponse: 71,
     SetTabOrder: 72,
     TabOrderChanged: 73,
-    SubmitAgentRequest: 74,
-    SubmitAgentRequestResponse: 75,
     GetAgentRequest: 76,
     GetAgentRequestResponse: 77,
     ListAgentRequestEvents: 78,
@@ -637,17 +636,15 @@ pdu! {
     PromoteCodexAppServer: 100,
     ResolveAgentApproval: 101,
     ResolveAgentApprovalResponse: 102,
-    SubmitTypedInput: 103,
     CreateAgentReminder: 104,
     AgentReminderResponse: 105,
     ListAgentReminders: 106,
     ListAgentRemindersResponse: 107,
     CancelAgentReminder: 108,
     CancelAgentReminderResponse: 109,
-    PrepareAgentInputBox: 110,
-    PrepareAgentInputBoxResponse: 111,
-    SubmitTypedInputResponse: 112,
     SetWindowSize: 113,
+    InterruptAgent: 114,
+    InterruptAgentResponse: 115,
 }
 
 impl Pdu {
@@ -670,8 +667,8 @@ impl Pdu {
             | Self::SpawnV2(_)
             | Self::SetAgentMetadata(_)
             | Self::ClearAgentMetadata(_)
-            | Self::SubmitAgentRequest(_)
             | Self::AdmitAgentPrompt(_)
+            | Self::InterruptAgent(_)
             | Self::CancelAgentRequest(_)
             | Self::PrepareCodexLaunch(_)
             | Self::PromoteCodexAppServer(_)
@@ -851,20 +848,6 @@ pub struct ListAgentsCachedResponse {
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Debug)]
-pub struct SubmitAgentRequest {
-    pub pane_id: PaneId,
-    pub request_id: String,
-    pub prompt: String,
-    pub paste: bool,
-    pub timeout_ms: u64,
-}
-
-#[derive(Deserialize, Serialize, PartialEq, Debug)]
-pub struct SubmitAgentRequestResponse {
-    pub request: AgentRequest,
-}
-
-#[derive(Deserialize, Serialize, PartialEq, Debug)]
 pub struct GetAgentRequest {
     pub request_id: String,
 }
@@ -931,6 +914,18 @@ pub struct AdmitAgentPrompt {
 #[derive(Deserialize, Serialize, PartialEq, Debug)]
 pub struct AdmitAgentPromptResponse {
     pub receipt: AgentAdmissionReceipt,
+}
+
+/// Stops the turn running in exactly this agent process.
+#[derive(Deserialize, Serialize, PartialEq, Debug)]
+pub struct InterruptAgent {
+    pub agent_id: String,
+    pub incarnation_id: String,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Debug)]
+pub struct InterruptAgentResponse {
+    pub receipt: AgentInterruptReceipt,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Debug)]
@@ -1132,38 +1127,6 @@ pub struct CancelAgentReminder {
 #[derive(Deserialize, Serialize, PartialEq, Debug)]
 pub struct CancelAgentReminderResponse {
     pub cancelled: bool,
-}
-
-/// Asks whether a message written to an agent's pane now would arrive alone
-/// in its input box, and sets aside a draft that nobody is typing.
-#[derive(Deserialize, Serialize, PartialEq, Debug)]
-pub struct PrepareAgentInputBox {
-    pub pane_id: PaneId,
-}
-
-#[derive(Deserialize, Serialize, PartialEq, Debug)]
-pub struct PrepareAgentInputBoxResponse {
-    /// Why nothing may be written, or None when the box is ready.
-    pub blocked: Option<String>,
-    /// Whether a draft was moved out of the box. The harness restores it
-    /// after the next prompt is submitted.
-    pub draft_stashed: bool,
-}
-
-/// The answer to `SubmitTypedInput`.
-#[derive(Deserialize, Serialize, PartialEq, Debug)]
-pub struct SubmitTypedInputResponse {
-    /// Why Enter was not pressed and the typed text was taken back out of
-    /// the input box, leaving nothing delivered, or None once Enter was
-    /// pressed.
-    pub taken_back: Option<String>,
-}
-
-/// Presses Enter in a pane once it has redrawn what was just typed into it,
-/// so that the program has finished taking the typed input.
-#[derive(Deserialize, Serialize, PartialEq, Debug)]
-pub struct SubmitTypedInput {
-    pub pane_id: PaneId,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Debug)]
@@ -2210,52 +2173,6 @@ mod test {
     }
 
     #[test]
-    fn prepare_agent_input_box_round_trips() {
-        for pdu in [
-            Pdu::PrepareAgentInputBox(PrepareAgentInputBox { pane_id: 7 }),
-            Pdu::PrepareAgentInputBoxResponse(PrepareAgentInputBoxResponse {
-                blocked: None,
-                draft_stashed: false,
-            }),
-            Pdu::PrepareAgentInputBoxResponse(PrepareAgentInputBoxResponse {
-                blocked: Some("the input box holds text the user is typing".to_string()),
-                draft_stashed: true,
-            }),
-        ] {
-            let mut encoded = Vec::new();
-            pdu.encode(&mut encoded, 42).unwrap();
-            assert_eq!(
-                Pdu::decode(encoded.as_slice()).unwrap(),
-                DecodedPdu { serial: 42, pdu }
-            );
-        }
-    }
-
-    #[test]
-    fn submit_typed_input_response_round_trips() {
-        for taken_back in [None, Some("agy started a turn".to_string())] {
-            let pdu = Pdu::SubmitTypedInputResponse(SubmitTypedInputResponse { taken_back });
-            let mut encoded = Vec::new();
-            pdu.encode(&mut encoded, 42).unwrap();
-            assert_eq!(
-                Pdu::decode(encoded.as_slice()).unwrap(),
-                DecodedPdu { serial: 42, pdu }
-            );
-        }
-    }
-
-    #[test]
-    fn submit_typed_input_round_trips() {
-        let pdu = Pdu::SubmitTypedInput(SubmitTypedInput { pane_id: 7 });
-        let mut encoded = Vec::new();
-        pdu.encode(&mut encoded, 42).unwrap();
-        assert_eq!(
-            Pdu::decode(encoded.as_slice()).unwrap(),
-            DecodedPdu { serial: 42, pdu }
-        );
-    }
-
-    #[test]
     fn agent_output_pdus_round_trip() {
         for pdu in [
             Pdu::ReadAgentOutput(ReadAgentOutput {
@@ -2359,6 +2276,7 @@ mod test {
             paste: true,
             return_final: false,
             timeout_ms: 0,
+            mode: mux::agent_admission::AgentPromptMode::Now,
         };
         for pdu in [
             Pdu::GetAgentApiCapabilities(GetAgentApiCapabilities {}),
@@ -2375,6 +2293,19 @@ mod test {
                     mux::agent_admission::AgentAdmissionStatus::Busy,
                     "busy",
                 ),
+            }),
+            Pdu::InterruptAgent(InterruptAgent {
+                agent_id: "agent-1".to_string(),
+                incarnation_id: "incarnation-1".to_string(),
+            }),
+            Pdu::InterruptAgentResponse(InterruptAgentResponse {
+                receipt: mux::agent_admission::AgentInterruptReceipt {
+                    schema: mux::agent_admission::AGENT_API_SCHEMA.to_string(),
+                    status: mux::agent_admission::AgentInterruptStatus::Interrupted,
+                    agent_id: "agent-1".to_string(),
+                    incarnation_id: "incarnation-1".to_string(),
+                    detail: None,
+                },
             }),
             Pdu::ReadAgentEvents(ReadAgentEvents {
                 after_sequence: 12,

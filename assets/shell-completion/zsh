@@ -345,20 +345,6 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help]' \
 && ret=0
 ;;
-(admit)
-_arguments "${_arguments_options[@]}" : \
-'--incarnation=[Opaque process incarnation from \`agent catalog\`]:INCARNATION:_default' \
-'--request-id=[Durable idempotency key]:REQUEST_ID:_default' \
-'--final-timeout-ms=[Asynchronous return-final deadline; zero disables the deadline]:FINAL_TIMEOUT_MS:_default' \
-'--exact-agent-id[Treat TARGET as an opaque agent id and bypass current catalog lookup]' \
-'--no-paste[Send the text directly rather than as a bracketed paste]' \
-'--return-final[Preserve the existing return-final terminal request stream]' \
-'-h[Print help]' \
-'--help[Print help]' \
-':target -- Current agent id or unique display name from `agent catalog`:_default' \
-'::text -- Prompt text; reads stdin when omitted:_default' \
-&& ret=0
-;;
 (approval)
 _arguments "${_arguments_options[@]}" : \
 '--request-id=[Opaque request id from an approval_requested Agent API event]:REQUEST_ID:_default' \
@@ -372,15 +358,17 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (send)
 _arguments "${_arguments_options[@]}" : \
-'--request-id=[Stable idempotency and correlation id. Generated when omitted]:REQUEST_ID:_default' \
-'--ack-timeout-ms=[Maximum time to wait for the agent to record the input. The command returns as soon as it does]:ACK_TIMEOUT_MS:_default' \
-'--ack-poll-ms=[Poll interval while waiting for acknowledgement]:ACK_POLL_MS:_default' \
+'--incarnation=[Refuse unless the agent is still this process, by its incarnation from \`agent catalog\`]:INCARNATION:_default' \
+'--mode=[When an agent whose turn is running reads the message. An idle agent starts a turn with it in every mode]:MODE:((steer\:"By the running turn, after its current step"
+idle\:"Not until the turn ends\: the message is refused as \`busy\` meanwhile"
+now\:"At once\: the running turn is stopped first"))' \
+'--request-id=[Idempotency key\: repeating a send with the same key and message returns its receipt instead of sending again. Generated when omitted]:REQUEST_ID:_default' \
 '--final-timeout-ms=[Asynchronous final-response deadline. Zero disables the deadline]:FINAL_TIMEOUT_MS:_default' \
+'--exact-agent-id[Treat TARGET as a stable agent id without looking it up]' \
+'--return-final[Durably return this prompt'\''s final response through the request event stream. Needs \`--mode idle\`]' \
 '--no-paste[Send the text directly, rather than as a bracketed paste]' \
-'--no-submit[Do not press Enter after sending the text]' \
-'(--no-submit)--return-final[Durably return this prompt'\''s final response through the request event stream]' \
-'-h[Print help]' \
-'--help[Print help]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
 ':target -- Agent name, stable id, or pane id:_default' \
 '::text -- The text to send. If omitted, reads from stdin:_default' \
 && ret=0
@@ -534,8 +522,8 @@ esac
 ;;
 (interrupt)
 _arguments "${_arguments_options[@]}" : \
-'--ack-timeout-ms=[Maximum time to wait for observer-backed acknowledgement]:ACK_TIMEOUT_MS:_default' \
-'--ack-poll-ms=[Poll interval while waiting for acknowledgement]:ACK_POLL_MS:_default' \
+'--incarnation=[Refuse unless the agent is still this process, by its incarnation from \`agent catalog\`]:INCARNATION:_default' \
+'--exact-agent-id[Treat TARGET as a stable agent id without looking it up]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':target -- Agent name, stable id, or pane id:_default' \
@@ -644,10 +632,6 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (caller)
-_arguments "${_arguments_options[@]}" : \
-&& ret=0
-;;
-(admit)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -1025,10 +1009,6 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
-(admit)
-_arguments "${_arguments_options[@]}" : \
-&& ret=0
-;;
 (approval)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -1401,20 +1381,6 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help]' \
 && ret=0
 ;;
-(admit)
-_arguments "${_arguments_options[@]}" : \
-'--incarnation=[Opaque process incarnation from \`agent catalog\`]:INCARNATION:_default' \
-'--request-id=[Durable idempotency key]:REQUEST_ID:_default' \
-'--final-timeout-ms=[Asynchronous return-final deadline; zero disables the deadline]:FINAL_TIMEOUT_MS:_default' \
-'--exact-agent-id[Treat TARGET as an opaque agent id and bypass current catalog lookup]' \
-'--no-paste[Send the text directly rather than as a bracketed paste]' \
-'--return-final[Preserve the existing return-final terminal request stream]' \
-'-h[Print help]' \
-'--help[Print help]' \
-':target -- Current agent id or unique display name from `agent catalog`:_default' \
-'::text -- Prompt text; reads stdin when omitted:_default' \
-&& ret=0
-;;
 (approval)
 _arguments "${_arguments_options[@]}" : \
 '--request-id=[Opaque request id from an approval_requested Agent API event]:REQUEST_ID:_default' \
@@ -1428,15 +1394,17 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (send)
 _arguments "${_arguments_options[@]}" : \
-'--request-id=[Stable idempotency and correlation id. Generated when omitted]:REQUEST_ID:_default' \
-'--ack-timeout-ms=[Maximum time to wait for the agent to record the input. The command returns as soon as it does]:ACK_TIMEOUT_MS:_default' \
-'--ack-poll-ms=[Poll interval while waiting for acknowledgement]:ACK_POLL_MS:_default' \
+'--incarnation=[Refuse unless the agent is still this process, by its incarnation from \`agent catalog\`]:INCARNATION:_default' \
+'--mode=[When an agent whose turn is running reads the message. An idle agent starts a turn with it in every mode]:MODE:((steer\:"By the running turn, after its current step"
+idle\:"Not until the turn ends\: the message is refused as \`busy\` meanwhile"
+now\:"At once\: the running turn is stopped first"))' \
+'--request-id=[Idempotency key\: repeating a send with the same key and message returns its receipt instead of sending again. Generated when omitted]:REQUEST_ID:_default' \
 '--final-timeout-ms=[Asynchronous final-response deadline. Zero disables the deadline]:FINAL_TIMEOUT_MS:_default' \
+'--exact-agent-id[Treat TARGET as a stable agent id without looking it up]' \
+'--return-final[Durably return this prompt'\''s final response through the request event stream. Needs \`--mode idle\`]' \
 '--no-paste[Send the text directly, rather than as a bracketed paste]' \
-'--no-submit[Do not press Enter after sending the text]' \
-'(--no-submit)--return-final[Durably return this prompt'\''s final response through the request event stream]' \
-'-h[Print help]' \
-'--help[Print help]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
 ':target -- Agent name, stable id, or pane id:_default' \
 '::text -- The text to send. If omitted, reads from stdin:_default' \
 && ret=0
@@ -1590,8 +1558,8 @@ esac
 ;;
 (interrupt)
 _arguments "${_arguments_options[@]}" : \
-'--ack-timeout-ms=[Maximum time to wait for observer-backed acknowledgement]:ACK_TIMEOUT_MS:_default' \
-'--ack-poll-ms=[Poll interval while waiting for acknowledgement]:ACK_POLL_MS:_default' \
+'--incarnation=[Refuse unless the agent is still this process, by its incarnation from \`agent catalog\`]:INCARNATION:_default' \
+'--exact-agent-id[Treat TARGET as a stable agent id without looking it up]' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':target -- Agent name, stable id, or pane id:_default' \
@@ -1700,10 +1668,6 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (caller)
-_arguments "${_arguments_options[@]}" : \
-&& ret=0
-;;
-(admit)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -1990,10 +1954,6 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
-(admit)
-_arguments "${_arguments_options[@]}" : \
-&& ret=0
-;;
 (approval)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -2242,10 +2202,6 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
-(admit)
-_arguments "${_arguments_options[@]}" : \
-&& ret=0
-;;
 (approval)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -2397,7 +2353,6 @@ _wakterm__agent_commands() {
 'capabilities:print the versioned Wakterm Agent API capabilities' \
 'catalog:print the narrow Wakterm Agent API catalog' \
 'caller:print the catalog entry of the agent this command runs for' \
-'admit:atomically admit and submit an agent prompt' \
 'approval:resolve an exact pending agent approval' \
 'send:send a message to an agent pane' \
 'request:inspect and stream durable agent return requests' \
@@ -2408,11 +2363,6 @@ _wakterm__agent_commands() {
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'wakterm agent commands' commands "$@"
-}
-(( $+functions[_wakterm__agent__admit_commands] )) ||
-_wakterm__agent__admit_commands() {
-    local commands; commands=()
-    _describe -t commands 'wakterm agent admit commands' commands "$@"
 }
 (( $+functions[_wakterm__agent__adopt_commands] )) ||
 _wakterm__agent__adopt_commands() {
@@ -2471,7 +2421,6 @@ _wakterm__agent__help_commands() {
 'capabilities:print the versioned Wakterm Agent API capabilities' \
 'catalog:print the narrow Wakterm Agent API catalog' \
 'caller:print the catalog entry of the agent this command runs for' \
-'admit:atomically admit and submit an agent prompt' \
 'approval:resolve an exact pending agent approval' \
 'send:send a message to an agent pane' \
 'request:inspect and stream durable agent return requests' \
@@ -2482,11 +2431,6 @@ _wakterm__agent__help_commands() {
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'wakterm agent help commands' commands "$@"
-}
-(( $+functions[_wakterm__agent__help__admit_commands] )) ||
-_wakterm__agent__help__admit_commands() {
-    local commands; commands=()
-    _describe -t commands 'wakterm agent help admit commands' commands "$@"
 }
 (( $+functions[_wakterm__agent__help__adopt_commands] )) ||
 _wakterm__agent__help__adopt_commands() {
@@ -2905,7 +2849,6 @@ _wakterm__cli__agent_commands() {
 'capabilities:print the versioned Wakterm Agent API capabilities' \
 'catalog:print the narrow Wakterm Agent API catalog' \
 'caller:print the catalog entry of the agent this command runs for' \
-'admit:atomically admit and submit an agent prompt' \
 'approval:resolve an exact pending agent approval' \
 'send:send a message to an agent pane' \
 'request:inspect and stream durable agent return requests' \
@@ -2916,11 +2859,6 @@ _wakterm__cli__agent_commands() {
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'wakterm cli agent commands' commands "$@"
-}
-(( $+functions[_wakterm__cli__agent__admit_commands] )) ||
-_wakterm__cli__agent__admit_commands() {
-    local commands; commands=()
-    _describe -t commands 'wakterm cli agent admit commands' commands "$@"
 }
 (( $+functions[_wakterm__cli__agent__adopt_commands] )) ||
 _wakterm__cli__agent__adopt_commands() {
@@ -2979,7 +2917,6 @@ _wakterm__cli__agent__help_commands() {
 'capabilities:print the versioned Wakterm Agent API capabilities' \
 'catalog:print the narrow Wakterm Agent API catalog' \
 'caller:print the catalog entry of the agent this command runs for' \
-'admit:atomically admit and submit an agent prompt' \
 'approval:resolve an exact pending agent approval' \
 'send:send a message to an agent pane' \
 'request:inspect and stream durable agent return requests' \
@@ -2990,11 +2927,6 @@ _wakterm__cli__agent__help_commands() {
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'wakterm cli agent help commands' commands "$@"
-}
-(( $+functions[_wakterm__cli__agent__help__admit_commands] )) ||
-_wakterm__cli__agent__help__admit_commands() {
-    local commands; commands=()
-    _describe -t commands 'wakterm cli agent help admit commands' commands "$@"
 }
 (( $+functions[_wakterm__cli__agent__help__adopt_commands] )) ||
 _wakterm__cli__agent__help__adopt_commands() {
@@ -3418,7 +3350,6 @@ _wakterm__cli__help__agent_commands() {
 'capabilities:print the versioned Wakterm Agent API capabilities' \
 'catalog:print the narrow Wakterm Agent API catalog' \
 'caller:print the catalog entry of the agent this command runs for' \
-'admit:atomically admit and submit an agent prompt' \
 'approval:resolve an exact pending agent approval' \
 'send:send a message to an agent pane' \
 'request:inspect and stream durable agent return requests' \
@@ -3428,11 +3359,6 @@ _wakterm__cli__help__agent_commands() {
 'clear:remove agent metadata from a pane' \
     )
     _describe -t commands 'wakterm cli help agent commands' commands "$@"
-}
-(( $+functions[_wakterm__cli__help__agent__admit_commands] )) ||
-_wakterm__cli__help__agent__admit_commands() {
-    local commands; commands=()
-    _describe -t commands 'wakterm cli help agent admit commands' commands "$@"
 }
 (( $+functions[_wakterm__cli__help__agent__adopt_commands] )) ||
 _wakterm__cli__help__agent__adopt_commands() {
@@ -3792,7 +3718,6 @@ _wakterm__help__agent_commands() {
 'capabilities:print the versioned Wakterm Agent API capabilities' \
 'catalog:print the narrow Wakterm Agent API catalog' \
 'caller:print the catalog entry of the agent this command runs for' \
-'admit:atomically admit and submit an agent prompt' \
 'approval:resolve an exact pending agent approval' \
 'send:send a message to an agent pane' \
 'request:inspect and stream durable agent return requests' \
@@ -3802,11 +3727,6 @@ _wakterm__help__agent_commands() {
 'clear:remove agent metadata from a pane' \
     )
     _describe -t commands 'wakterm help agent commands' commands "$@"
-}
-(( $+functions[_wakterm__help__agent__admit_commands] )) ||
-_wakterm__help__agent__admit_commands() {
-    local commands; commands=()
-    _describe -t commands 'wakterm help agent admit commands' commands "$@"
 }
 (( $+functions[_wakterm__help__agent__adopt_commands] )) ||
 _wakterm__help__agent__adopt_commands() {
@@ -4028,7 +3948,6 @@ _wakterm__help__cli__agent_commands() {
 'capabilities:print the versioned Wakterm Agent API capabilities' \
 'catalog:print the narrow Wakterm Agent API catalog' \
 'caller:print the catalog entry of the agent this command runs for' \
-'admit:atomically admit and submit an agent prompt' \
 'approval:resolve an exact pending agent approval' \
 'send:send a message to an agent pane' \
 'request:inspect and stream durable agent return requests' \
@@ -4038,11 +3957,6 @@ _wakterm__help__cli__agent_commands() {
 'clear:remove agent metadata from a pane' \
     )
     _describe -t commands 'wakterm help cli agent commands' commands "$@"
-}
-(( $+functions[_wakterm__help__cli__agent__admit_commands] )) ||
-_wakterm__help__cli__agent__admit_commands() {
-    local commands; commands=()
-    _describe -t commands 'wakterm help cli agent admit commands' commands "$@"
 }
 (( $+functions[_wakterm__help__cli__agent__adopt_commands] )) ||
 _wakterm__help__cli__agent__adopt_commands() {

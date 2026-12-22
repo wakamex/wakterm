@@ -3,23 +3,42 @@ send a message to an agent pane
 Usage: wakterm agent send [OPTIONS] <TARGET> [TEXT]
 
 Arguments:
-  <TARGET>  Agent name, stable id, or pane id
-  [TEXT]    The text to send. If omitted, reads from stdin
+  <TARGET>
+          Agent name, stable id, or pane id
+
+  [TEXT]
+          The text to send. If omitted, reads from stdin
 
 Options:
+      --incarnation <INCARNATION>
+          Refuse unless the agent is still this process, by its incarnation from `agent catalog`
+
+      --exact-agent-id
+          Treat TARGET as a stable agent id without looking it up
+
+      --mode <MODE>
+          When an agent whose turn is running reads the message. An idle agent starts a turn with it in every mode
+
+          Possible values:
+          - steer: By the running turn, after its current step
+          - idle:  Not until the turn ends: the message is refused as `busy` meanwhile
+          - now:   At once: the running turn is stopped first
+
+          [default: steer]
+
+      --request-id <REQUEST_ID>
+          Idempotency key: repeating a send with the same key and message returns its receipt instead of sending again. Generated when omitted
+
+      --return-final
+          Durably return this prompt's final response through the request event stream. Needs `--mode idle`
+
+      --final-timeout-ms <FINAL_TIMEOUT_MS>
+          Asynchronous final-response deadline. Zero disables the deadline
+
+          [default: 0]
+
       --no-paste
           Send the text directly, rather than as a bracketed paste
-      --no-submit
-          Do not press Enter after sending the text
-      --return-final
-          Durably return this prompt's final response through the request event stream
-      --request-id <REQUEST_ID>
-          Stable idempotency and correlation id. Generated when omitted
-      --ack-timeout-ms <ACK_TIMEOUT_MS>
-          Maximum time to wait for the agent to record the input. The command returns as soon as it does [default: 10000]
-      --ack-poll-ms <ACK_POLL_MS>
-          Poll interval while waiting for acknowledgement [default: 50]
-      --final-timeout-ms <FINAL_TIMEOUT_MS>
-          Asynchronous final-response deadline. Zero disables the deadline [default: 0]
+
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
