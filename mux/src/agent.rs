@@ -4450,6 +4450,65 @@ pub fn note_claude_transcript_at_restore(
     }
 }
 
+/// Resumes a Claude at the `max` effort level when its session last used it.
+/// Claude saves every other level itself, but keeps `max` for one process
+/// only. A level chosen later with `/effort` still wins over the option.
+pub(crate) fn keep_claude_max_effort(command: &mut CommandBuilder, cwd: &str, session_id: &str) {
+    let level = claude_sessions_root().and_then(|root| {
+        let path = root
+            .join(claude_project_dir_name(cwd))
+            .join(format!("{session_id}.jsonl"));
+        claude_effort_level(&path).unwrap_or_else(|err| {
+            log::warn!(
+                "could not read the effort level of {}: {err:#}",
+                path.display()
+            );
+            None
+        })
+    });
+    if level.as_deref() == Some("max") {
+        let argv = command.get_argv_mut();
+        if let Some(launched) = argv.iter().position(|arg| arg == "--effort") {
+            argv.drain(launched..(launched + 2).min(argv.len()));
+        }
+        argv.retain(|arg| !arg.to_string_lossy().starts_with("--effort="));
+        argv.extend(["--effort".into(), "max".into()]);
+    }
+}
+
+/// The effort level of a Claude transcript's session: the one its last reply
+/// used, or the one `/effort` set since. One set during a turn is recorded
+/// only with the next turn's replies.
+fn claude_effort_level(path: &Path) -> anyhow::Result<Option<String>> {
+    const SET: &str = "<local-command-stdout>Set effort level to ";
+    let mut level = None;
+    visit_lines_reverse(path, |line| {
+        if !line.contains("\"effort\"") && !line.contains(SET) {
+            return Ok(false);
+        }
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            return Ok(false);
+        };
+        if record["isSidechain"] == true {
+            return Ok(false);
+        }
+        level = match record["type"].as_str() {
+            Some("assistant") => record["effort"].as_str().map(str::to_string),
+            Some("user") => record["message"]["content"]
+                .as_str()
+                .and_then(|text| text.strip_prefix(SET))
+                .map(|rest| {
+                    rest.chars()
+                        .take_while(|c| c.is_ascii_alphanumeric())
+                        .collect()
+                }),
+            _ => None,
+        };
+        Ok(level.is_some())
+    })?;
+    Ok(level)
+}
+
 /// When a process started, from its start time in clock ticks since boot,
 /// as `/proc/<pid>/stat` gives it; Linux only.
 fn started_at_from_boot_ticks(ticks: u64) -> Option<DateTime<Utc>> {
@@ -7110,6 +7169,64 @@ mod test {
             shell_words::split(&metadata.launch_cmd).unwrap()
         );
         assert!(native_resume_command(&AgentHarness::Endchat, "endchat serve main", "x").is_err());
+    }
+
+    #[test]
+    fn a_claude_resumes_at_max_effort_when_its_session_last_used_it() {
+        let _env = env_lock();
+        let home = tempfile::tempdir().unwrap();
+        set_env_path("WAKTERM_AGENT_CLAUDE_DIR", home.path());
+        let session = "4f9a1c2e-0d3b-4c5a-9e8f-7a6b5c4d3e2f";
+        let project = home.path().join(claude_project_dir_name("/code/sch"));
+        fs::create_dir_all(&project).unwrap();
+        let reply = |effort: &str, sidechain: bool| {
+            serde_json::json!({"type": "assistant", "effort": effort, "isSidechain": sidechain,
+                "message": {"role": "assistant", "content": []}})
+        };
+        let set = |text: &str| {
+            serde_json::json!({"type": "user", "message": {"role": "user", "content":
+                format!("<local-command-stdout>Set effort level to {text}</local-command-stdout>")}})
+        };
+        let max = "max (this session only): Maximum capability";
+        let high = "high (saved as your default for new sessions): Comprehensive";
+        let quoted = serde_json::json!({"type": "user", "message": {"role": "user", "content":
+            format!("it said <local-command-stdout>Set effort level to {max}")}});
+        let resumed = |records: &[Value]| {
+            let text: String = records.iter().map(|record| format!("{record}\n")).collect();
+            fs::write(project.join(format!("{session}.jsonl")), text).unwrap();
+            let mut command =
+                native_resume_command(&AgentHarness::Claude, "claude --effort low", session)
+                    .unwrap();
+            keep_claude_max_effort(&mut command, "/code/sch", session);
+            command
+                .get_argv()
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let plain = format!("claude --effort low --resume {session}");
+        let at_max = format!("claude --resume {session} --effort max");
+        // The last reply's level, or the one set since.
+        assert_eq!(
+            resumed(&[reply("high", false), reply("max", false)]),
+            at_max
+        );
+        assert_eq!(resumed(&[reply("high", false), set(max)]), at_max);
+        // Claude restores the levels it saves itself.
+        assert_eq!(resumed(&[reply("max", false), set(high)]), plain);
+        assert_eq!(resumed(&[set(max), reply("high", false)]), plain);
+        // A subagent's level and a quoted message are not the session's.
+        assert_eq!(
+            resumed(&[reply("high", false), reply("max", true), quoted]),
+            plain
+        );
+        assert_eq!(resumed(&[]), plain);
+        fs::remove_file(project.join(format!("{session}.jsonl"))).unwrap();
+        let mut command = native_resume_command(&AgentHarness::Claude, "claude", session).unwrap();
+        keep_claude_max_effort(&mut command, "/code/sch", session);
+        assert_eq!(command.get_argv().len(), 3);
+        remove_env_var("WAKTERM_AGENT_CLAUDE_DIR");
     }
 
     #[test]

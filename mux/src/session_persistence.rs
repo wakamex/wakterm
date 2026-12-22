@@ -1438,18 +1438,23 @@ fn prepare_agent_restore(
                 &intent.session_id,
             );
         }
-        return Ok(PreparedAgentRestore {
-            command: native_resume_command(
-                &harness,
-                &intent.metadata.launch_cmd,
+        let mut command =
+            native_resume_command(&harness, &intent.metadata.launch_cmd, &intent.session_id)
+                .with_context(|| {
+                    format!(
+                        "building {:?} native restore for session {}",
+                        harness, intent.session_id
+                    )
+                })?;
+        if harness == crate::agent::AgentHarness::Claude {
+            crate::agent::keep_claude_max_effort(
+                &mut command,
+                &intent.metadata.declared_cwd,
                 &intent.session_id,
-            )
-            .with_context(|| {
-                format!(
-                    "building {:?} native restore for session {}",
-                    harness, intent.session_id
-                )
-            })?,
+            );
+        }
+        return Ok(PreparedAgentRestore {
+            command,
             intent: intent.clone(),
         });
     }
