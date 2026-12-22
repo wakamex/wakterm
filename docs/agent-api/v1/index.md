@@ -227,7 +227,7 @@ not finals. OpenCode finals use the provider completion timestamp and never the
 earlier assistant-message creation time. Explicit Claude and Gemini provider
 errors emit `observer_failure`; they do not synthesize a terminal outcome.
 
-The default retention bound is 100,000 events. A reader whose sequence precedes
+At most the newest 100,000 events are kept by default. A reader whose sequence precedes
 retained history receives `cursor_too_old` and must take a fresh catalog
 snapshot. Wakterm records previously available incarnations as unavailable
 with reason `mux_restarted` when a new mux runtime opens the store, then emits a

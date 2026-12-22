@@ -26,7 +26,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -449,24 +449,67 @@ fn parse_message(
     })
 }
 
+/// The first row of each message ID in a session, read up to a row.
+#[derive(Default)]
+struct FirstRows {
+    through: i64,
+    rows: HashMap<String, i64>,
+}
+
 /// Whether the message was already in the session at row `seen_through`,
 /// which makes this row a copy that compaction made of it. Rows Devin wrote
 /// for the message since then are the same write.
+///
+/// The message ID is inside each row's JSON, which a long session has
+/// hundreds of megabytes of, and compaction or a resume copies hundreds of
+/// messages at once. So each row is read for its ID only once.
 pub(crate) fn seen_before(
     connection: &Connection,
+    db_path: &Path,
     session_id: &str,
     message: &Message,
     seen_through: i64,
 ) -> anyhow::Result<bool> {
+    static SESSIONS: Mutex<BTreeMap<(PathBuf, String), FirstRows>> = Mutex::new(BTreeMap::new());
     let Some(message_id) = message.message_id.as_deref() else {
         return Ok(false);
     };
-    Ok(connection.query_row(
-        "select exists(select 1 from message_nodes where session_id = ?1 and row_id <= ?2 \
-         and json_extract(chat_message, '$.message_id') = ?3)",
-        rusqlite::params![session_id, seen_through, message_id],
-        |row| row.get(0),
-    )?)
+    let mut sessions = SESSIONS.lock().unwrap();
+    let first_rows = sessions
+        .entry((db_path.to_path_buf(), session_id.to_string()))
+        .or_default();
+    first_rows.read(connection, session_id, seen_through)?;
+    Ok(first_rows
+        .rows
+        .get(message_id)
+        .is_some_and(|first| *first <= seen_through))
+}
+
+impl FirstRows {
+    /// Reads the rows up to `through` that have not been read yet.
+    fn read(
+        &mut self,
+        connection: &Connection,
+        session_id: &str,
+        through: i64,
+    ) -> anyhow::Result<()> {
+        if through <= self.through {
+            return Ok(());
+        }
+        let mut statement = connection.prepare_cached(
+            "select row_id, json_extract(chat_message, '$.message_id') from message_nodes \
+             where session_id = ?1 and row_id > ?2 and row_id <= ?3 order by row_id",
+        )?;
+        let mut rows = statement.query(rusqlite::params![session_id, self.through, through])?;
+        while let Some(row) = rows.next()? {
+            if let Ok(message_id) = row.get_ref(1)?.as_str() {
+                let first = row.get(0)?;
+                self.rows.entry(message_id.to_string()).or_insert(first);
+            }
+        }
+        self.through = through;
+        Ok(())
+    }
 }
 
 /// Devin's input box as its pane shows it.
@@ -730,7 +773,7 @@ pub(crate) fn project(
             continue;
         }
         cursor.last_row_id = cursor.last_row_id.max(message.row_id);
-        if seen_before(&connection, &source_id, message, seen_through)? {
+        if seen_before(&connection, &db_path, &source_id, message, seen_through)? {
             continue;
         }
         let record_key = format!("devin:{source_id}:{}", message.node_id);
@@ -1181,6 +1224,39 @@ mod test {
             reader.failures[1].detail,
             "Devin stopped the turn with an error."
         );
+    }
+
+    #[test]
+    fn a_rows_message_id_is_read_once() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let db = temp.path().join("sessions.db");
+        let mut fixture = fixture::Fixture::create(&db, "dirt-walk", "/code/ghost");
+        fixture.user("u1", "hello");
+        let connection = open(&db).unwrap();
+        let last_row = || -> i64 {
+            connection
+                .query_row("select max(row_id) from message_nodes", [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        let mut first_rows = FirstRows::default();
+        let through = last_row();
+        first_rows.read(&connection, "dirt-walk", through).unwrap();
+        let first = first_rows.rows["u1"];
+
+        // Rows read before are not parsed again, which would fail here.
+        Connection::open(&db)
+            .unwrap()
+            .execute("update message_nodes set chat_message = 'not json'", [])
+            .unwrap();
+        fixture.user("u1", "hello");
+        fixture.user("u2", "more");
+        first_rows
+            .read(&connection, "dirt-walk", last_row())
+            .unwrap();
+        assert_eq!(first_rows.rows["u1"], first);
+        assert!(first_rows.rows["u2"] > through);
     }
 
     #[test]

@@ -298,6 +298,9 @@ pub struct Mux {
 
 const BUFSIZE: usize = 1024 * 1024;
 const AGENT_HARNESS_REFRESH_THROTTLE: Duration = Duration::from_millis(250);
+/// How long one agent's observation can take before it is logged. One thread
+/// observes every agent, so the others wait for it.
+const AGENT_OBSERVATION_SLOW: Duration = Duration::from_secs(3);
 const AGENT_ARTIFACT_HINT_DEBOUNCE: Duration = Duration::from_millis(25);
 /// How often agents' session files are checked for writes their observer
 /// has not read. Unit tests drive refreshes themselves and check their
@@ -1549,6 +1552,13 @@ fn run_agent_observer_worker(rx: Receiver<AgentObserverCommand>, event_store: Ag
                     }
                 }
                 let refresh_elapsed = started.elapsed();
+                if refresh_elapsed >= AGENT_OBSERVATION_SLOW {
+                    log::warn!(
+                        "observing agent {} took {:.1} s, which delayed every other agent's events",
+                        request.metadata.name,
+                        refresh_elapsed.as_secs_f64()
+                    );
+                }
                 let queue_delay = started.saturating_duration_since(request.requested_at);
                 histogram!("mux.agent_observer.refresh.latency").record(refresh_elapsed);
                 histogram!("mux.agent_observer.refresh.queue_delay").record(queue_delay);

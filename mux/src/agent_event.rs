@@ -1919,21 +1919,18 @@ fn write_event(
     Ok((inserted == 1).then_some(event.sequence))
 }
 
+/// Deletes events more than `retention_limit` sequences behind the newest.
+/// Sequences can have gaps, so this can keep fewer events than the limit.
+/// Counting them instead would read the whole index at every write.
 fn apply_retention(tx: &Transaction<'_>, retention_limit: usize) -> anyhow::Result<()> {
-    let count: usize = tx.query_row("SELECT COUNT(*) FROM agent_event_v1", [], |row| row.get(0))?;
-    if count <= retention_limit {
-        return Ok(());
-    }
-    let remove = count - retention_limit;
-    let cutoff: u64 = tx.query_row(
-        "SELECT sequence FROM agent_event_v1 ORDER BY sequence LIMIT 1 OFFSET ?1",
-        params![(remove - 1) as u64],
-        |row| row.get(0),
-    )?;
-    tx.execute(
+    let cutoff = latest_sequence(tx)?.saturating_sub(retention_limit as u64);
+    let removed = tx.execute(
         "DELETE FROM agent_event_v1 WHERE sequence <= ?1",
         params![cutoff],
     )?;
+    if removed == 0 {
+        return Ok(());
+    }
     tx.execute(
         "INSERT INTO agent_event_meta_v1(key, value)
          VALUES ('pruned_through_sequence', ?1)
