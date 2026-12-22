@@ -3967,6 +3967,18 @@ impl Mux {
         {
             return None;
         }
+        // A pane whose agent is being restored takes that agent back, or
+        // stays pending or fails; adopting it here would give it a new
+        // identity and drop the turn, reminders and requests of the old one.
+        if self
+            .pending_agent_restores
+            .read()
+            .contains_key(&candidate.pane_id)
+        {
+            let pane_id = candidate.pane_id;
+            self.complete_pending_agent_restore(pane_id, candidate, runtime);
+            return self.get_agent_metadata_for_pane(pane_id);
+        }
         // A session belongs to one agent: a second process with the session
         // a live registered agent follows is left detected until that agent
         // ends, rather than projecting one session as two agents.
@@ -13841,6 +13853,7 @@ mod test {
     fn claude_restore_handshake_binds_the_exact_provider_session() {
         let _test_lock = TEST_MUX_LOCK.lock();
         let _executor = promise::spawn::SimpleExecutor::new();
+        let _config = TestConfigGuard::new_with_auto_adopt("identity", "", true);
         let domain = Arc::new(FakeDomain::new());
         let mux = Arc::new(Mux::new(Some(Arc::clone(&domain) as Arc<dyn Domain>)));
         Mux::set_mux(&mux);
@@ -13892,9 +13905,7 @@ mod test {
         runtime.harness = AgentHarness::Claude;
         runtime.transport = crate::agent::AgentTransport::ObservedPty;
         runtime.session_path = Some(session_path.to_string_lossy().into_owned());
-        mux.agent_runtime_by_pane
-            .write()
-            .insert(pane_id, runtime.clone());
+        mux.agent_runtime_by_pane.write().insert(pane_id, runtime);
         let candidate = AgentAdoptionCandidate {
             pane_id,
             harness: AgentHarness::Claude,
@@ -13912,12 +13923,14 @@ mod test {
         };
         mux.agent_adoption_candidates
             .write()
-            .insert(pane_id, candidate.clone());
+            .insert(pane_id, candidate);
 
-        assert_eq!(
-            mux.complete_pending_agent_restore(pane_id, candidate, runtime),
-            AgentRestoreOutcome::Completed
-        );
+        // Listing the agents before the restore completes finds the same
+        // session, and completes the restore rather than adopting the pane as
+        // a new agent, which would drop the restored one.
+        let listed = mux.list_agents();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].metadata.agent_id, metadata.agent_id);
         assert_eq!(
             mux.get_agent_metadata_for_pane(pane_id)
                 .as_deref()
