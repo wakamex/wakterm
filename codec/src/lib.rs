@@ -531,7 +531,7 @@ macro_rules! pdu {
 /// The overall version of the codec.
 /// This must be bumped when backwards incompatible changes
 /// are made to the types and protocol.
-pub const CODEC_VERSION: usize = 79;
+pub const CODEC_VERSION: usize = 78;
 
 /// Maximum size of a single PDU in bytes (64 MiB).
 /// Rejects PDUs with a length field larger than this before allocating,
@@ -648,8 +648,6 @@ pdu! {
     PrepareAgentInputBoxResponse: 111,
     SubmitTypedInputResponse: 112,
     SetWindowSize: 113,
-    SendQueuedNow: 114,
-    SendQueuedNowResponse: 115,
 }
 
 impl Pdu {
@@ -1166,22 +1164,6 @@ pub struct SubmitTypedInputResponse {
 #[derive(Deserialize, Serialize, PartialEq, Debug)]
 pub struct SubmitTypedInput {
     pub pane_id: PaneId,
-}
-
-/// Asks for the message with this hash, submitted to an agent during a turn
-/// and queued by it, to be read by that turn at once rather than after its
-/// running tool calls, where the harness has a key for that.
-#[derive(Deserialize, Serialize, PartialEq, Debug)]
-pub struct SendQueuedNow {
-    pub pane_id: PaneId,
-    pub input_sha256: String,
-}
-
-#[derive(Deserialize, Serialize, PartialEq, Debug)]
-pub struct SendQueuedNowResponse {
-    /// Why the key was not pressed, leaving the message as it was, or None
-    /// once it was pressed.
-    pub not_pressed: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Debug)]
@@ -2238,27 +2220,6 @@ mod test {
             Pdu::PrepareAgentInputBoxResponse(PrepareAgentInputBoxResponse {
                 blocked: Some("the input box holds text the user is typing".to_string()),
                 draft_stashed: true,
-            }),
-        ] {
-            let mut encoded = Vec::new();
-            pdu.encode(&mut encoded, 42).unwrap();
-            assert_eq!(
-                Pdu::decode(encoded.as_slice()).unwrap(),
-                DecodedPdu { serial: 42, pdu }
-            );
-        }
-    }
-
-    #[test]
-    fn send_queued_now_round_trips() {
-        for pdu in [
-            Pdu::SendQueuedNow(SendQueuedNow {
-                pane_id: 7,
-                input_sha256: "c84eba96".to_string(),
-            }),
-            Pdu::SendQueuedNowResponse(SendQueuedNowResponse { not_pressed: None }),
-            Pdu::SendQueuedNowResponse(SendQueuedNowResponse {
-                not_pressed: Some("Claude is not running a turn".to_string()),
             }),
         ] {
             let mut encoded = Vec::new();

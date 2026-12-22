@@ -1,5 +1,5 @@
 {
-  "codec_version": 79,
+  "codec_version": 78,
   "shapes": {
     "AcknowledgeAgentAttention": {
       "STRUCT": [
@@ -3156,25 +3156,6 @@
         },
         {
           "data": "STR"
-        }
-      ]
-    },
-    "SendQueuedNow": {
-      "STRUCT": [
-        {
-          "pane_id": "U64"
-        },
-        {
-          "input_sha256": "STR"
-        }
-      ]
-    },
-    "SendQueuedNowResponse": {
-      "STRUCT": [
-        {
-          "not_pressed": {
-            "OPTION": "STR"
-          }
         }
       ]
     },

@@ -5139,31 +5139,6 @@ impl Mux {
         Ok(())
     }
 
-    /// The session record the agent in the pane was last observed in.
-    pub fn agent_session_path(&self, pane_id: PaneId) -> Option<String> {
-        self.agent_runtime_by_pane
-            .read()
-            .get(&pane_id)
-            .and_then(|runtime| runtime.session_path.clone())
-    }
-
-    /// Why Claude's send-now key may not be pressed in the pane, judged from
-    /// its screen: the key would act on another view, or send the draft in
-    /// the box along with what Claude has queued.
-    pub fn claude_send_now_blocked(&self, pane_id: PaneId) -> Option<&'static str> {
-        let on_screen = self.get_pane(pane_id).is_some_and(|pane| {
-            let dims = pane.get_dimensions();
-            let top = dims.physical_top;
-            let (_, lines) = pane.get_lines(top..top + dims.viewport_rows as isize);
-            agent::claude_prompt_row(&lines).is_some()
-        });
-        if !on_screen {
-            return Some("Claude's input box is not on screen");
-        }
-        (!matches!(self.agent_input_box(pane_id), AgentInputBox::Ready))
-            .then_some("Claude's input box holds a draft, which the key would send too")
-    }
-
     /// Presses End in Claude's input box, which moves the caret only past
     /// text the box really holds. Returns whether the pane had to be thawed.
     pub fn press_end_in_claude_box(&self, pane_id: PaneId) -> anyhow::Result<bool> {
@@ -12033,18 +12008,6 @@ mod test {
         );
 
         assert_eq!(mux.agent_input_box(empty), AgentInputBox::Ready);
-        // A screen without the box, such as another view, is not known to
-        // hold a draft, but the send-now key would act on that view.
-        assert_eq!(
-            mux.claude_send_now_blocked(empty),
-            Some("Claude's input box is not on screen")
-        );
-        for draft in [stale, drafting] {
-            assert_eq!(
-                mux.claude_send_now_blocked(draft),
-                Some("Claude's input box holds a draft, which the key would send too")
-            );
-        }
         // Text after a caret at the start of the box may be a draft, and
         // is one while someone is at the pane.
         let shown = "half a thought".to_string();
@@ -12067,7 +12030,6 @@ mod test {
         // box; any other text is looked at again.
         mux.note_claude_stale_box_text(stale, shown);
         assert_eq!(mux.agent_input_box(stale), AgentInputBox::Ready);
-        assert_eq!(mux.claude_send_now_blocked(stale), None);
         mux.note_claude_stale_box_text(stale, "other text".to_string());
         assert!(matches!(
             mux.agent_input_box(stale),

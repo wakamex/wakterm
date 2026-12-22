@@ -2761,133 +2761,27 @@ pub(crate) fn claude_dialog_keys_rebound() -> bool {
         .any(|context| text.contains(context))
 }
 
-/// An action of Claude's input box that Wakterm presses the key of.
-struct ClaudeAction {
-    /// Its name in `keybindings.json`.
-    name: &'static str,
-    /// The key it has by default. One Wakterm cannot send, such as the
-    /// send-now action's Ctrl+Enter, is left out.
-    default_key: &'static str,
-    /// What messages call it.
-    label: &'static str,
-}
-
-const CLAUDE_STASH: ClaudeAction = ClaudeAction {
-    name: "chat:stash",
-    default_key: "ctrl+s",
-    label: "stash",
-};
-
-const CLAUDE_SEND_NOW: ClaudeAction = ClaudeAction {
-    name: "chat:sendNow",
-    default_key: "ctrl+x ctrl+s",
-    label: "send-now",
-};
-
-/// The first Claude Code version whose send-now action moves a running shell
-/// command or subagent to the background, where it keeps running, so that
-/// Claude reads its queued messages in the same turn. 2.1.275, which added
-/// the action, interrupted the turn instead.
-const CLAUDE_SEND_NOW_SINCE: [u32; 3] = [2, 1, 281];
-
-/// Whether a Claude Code version such as "2.1.355" has the send-now action
-/// that `CLAUDE_SEND_NOW_SINCE` describes.
-fn claude_version_sends_now(version: &str) -> bool {
-    let release = version.split(['-', '+', ' ']).next().unwrap_or_default();
-    release
-        .split('.')
-        .map(|part| part.parse::<u32>().ok())
-        .collect::<Option<Vec<_>>>()
-        .is_some_and(|parts| parts.as_slice() >= CLAUDE_SEND_NOW_SINCE.as_slice())
-}
-
-/// The bytes that press Claude's send-now key for the message with this
-/// hash, or why the key should not be pressed: the key sends whatever Claude
-/// has queued, so it is only for a message Claude reports queued behind a
-/// running turn. Reads files, so it should run off the main thread.
-pub fn claude_send_now_key(
-    metadata: &AgentMetadata,
-    transcript: &Path,
-    input_sha256: &str,
-) -> Result<Vec<u8>, String> {
-    let status = claude_reported_status(metadata)
-        .ok_or_else(|| "Claude reports no status for the process".to_string())?;
-    let config = claude_keybindings();
-    claude_send_now_key_from(&status, transcript, input_sha256, config.as_deref())
-}
-
-fn claude_send_now_key_from(
-    status: &ClaudeReportedStatus,
-    transcript: &Path,
-    input_sha256: &str,
-    config: Option<&str>,
-) -> Result<Vec<u8>, String> {
-    match status.version.as_deref() {
-        Some(version) if claude_version_sends_now(version) => {}
-        version => {
-            let [major, minor, patch] = CLAUDE_SEND_NOW_SINCE;
-            return Err(format!(
-                "Claude Code {} cannot take a queued message into its turn at once, which \
-                 needs {major}.{minor}.{patch} or later",
-                version.unwrap_or("of an unknown version")
-            ));
-        }
-    }
-    match status.status.as_str() {
-        "busy" => {}
-        "waiting" => {
-            return Err(format!(
-                "Claude is waiting for {}",
-                status.waiting_for.as_deref().unwrap_or("the user")
-            ))
-        }
-        _ => return Err("Claude is not running a turn".to_string()),
-    }
-    let started_at = status
-        .started_at
-        .ok_or_else(|| "Claude does not report when its process started".to_string())?;
-    let queued = fs::metadata(transcript)
-        .map_err(anyhow::Error::from)
-        .and_then(|file| claude_unread_queued_input(transcript, file.len(), started_at))
-        .map_err(|err| format!("Claude's queue could not be read: {err:#}"))?;
-    let Some(message) = queued
-        .iter()
-        .map(|content| unwrap_claude_paste(content))
-        .find(|content| message_sha256(content) == input_sha256)
-    else {
-        return Err("the message is not waiting in Claude's queue".to_string());
-    };
-    // The key interrupts the turn for one of these rather than letting
-    // Claude read it in the turn.
-    if message.starts_with(['/', '!']) {
-        return Err("Claude runs a queued command only once its turn ends".to_string());
-    }
-    claude_action_key(&CLAUDE_SEND_NOW, config)
-}
-
-/// The user's Claude `keybindings.json`, if there is one.
-fn claude_keybindings() -> Option<String> {
-    claude_sessions_root()
-        .and_then(|projects| projects.parent().map(|root| root.join("keybindings.json")))
-        .and_then(|path| fs::read_to_string(path).ok())
-}
+/// The action Claude's stash key runs, and the key it has by default.
+const CLAUDE_STASH_ACTION: &str = "chat:stash";
+const CLAUDE_STASH_DEFAULT_KEY: &str = "ctrl+s";
 
 /// The bytes that press the key Claude's stash action is bound to, read
 /// from the user's `keybindings.json` on each use. The error says why no
-/// key can be pressed, as `claude_action_key` does.
+/// key can be pressed: the action has none, or its key is not one that can
+/// be sent as input.
 pub(crate) fn claude_stash_key() -> Result<Vec<u8>, String> {
-    claude_action_key(&CLAUDE_STASH, claude_keybindings().as_deref())
+    let config = claude_sessions_root()
+        .and_then(|projects| projects.parent().map(|root| root.join("keybindings.json")))
+        .and_then(|path| fs::read_to_string(path).ok());
+    claude_stash_key_from(config.as_deref())
 }
 
-/// The bytes that press the key an action is bound to, given the user's
-/// `keybindings.json`. The error says why no key can be pressed: the action
-/// has none, or its key is not one that can be sent as input.
-fn claude_action_key(action: &ClaudeAction, config: Option<&str>) -> Result<Vec<u8>, String> {
+fn claude_stash_key_from(config: Option<&str>) -> Result<Vec<u8>, String> {
     // Claude appends the user's bindings to its defaults, and the last
     // binding of a key wins. A file it cannot use leaves the defaults.
     let mut bindings: Vec<(String, Option<String>)> = vec![(
-        action.default_key.to_string(),
-        Some(action.name.to_string()),
+        CLAUDE_STASH_DEFAULT_KEY.to_string(),
+        Some(CLAUDE_STASH_ACTION.to_string()),
     )];
     let user_blocks = config
         .and_then(|text| serde_json::from_str::<Value>(text).ok())
@@ -2904,15 +2798,15 @@ fn claude_action_key(action: &ClaudeAction, config: Option<&str>) -> Result<Vec<
         let Some(block_bindings) = block.get("bindings").and_then(Value::as_object) else {
             continue;
         };
-        for (key, bound_to) in block_bindings {
+        for (key, action) in block_bindings {
             let key = claude_key_name(key);
             bindings.retain(|(bound, _)| *bound != key);
-            bindings.push((key, bound_to.as_str().map(str::to_string)));
+            bindings.push((key, action.as_str().map(str::to_string)));
         }
     }
     let mut unsendable = None;
-    for (key, bound_to) in bindings.iter().rev() {
-        if bound_to.as_deref() != Some(action.name) {
+    for (key, action) in bindings.iter().rev() {
+        if action.as_deref() != Some(CLAUDE_STASH_ACTION) {
             continue;
         }
         match claude_key_bytes(key) {
@@ -2922,13 +2816,9 @@ fn claude_action_key(action: &ClaudeAction, config: Option<&str>) -> Result<Vec<
     }
     Err(match unsendable {
         Some(key) => format!(
-            "Claude's {} action is bound to {key}, which Wakterm cannot send as key input",
-            action.label
+            "Claude's stash action is bound to {key}, which Wakterm cannot send as key input"
         ),
-        None => format!(
-            "Claude's {} action has no key in keybindings.json",
-            action.label
-        ),
+        None => "Claude's stash action has no key in keybindings.json".to_string(),
     })
 }
 
@@ -3083,10 +2973,6 @@ struct ClaudeReportedStatus {
     /// Whether the process accepts messages from other Claude sessions on
     /// its own socket.
     peer_messaging: bool,
-    /// The Claude Code version the process runs, such as "2.1.355".
-    version: Option<String>,
-    /// When the process started.
-    started_at: Option<DateTime<Utc>>,
 }
 
 /// The session a stopped or dead background job was running.
@@ -3177,14 +3063,6 @@ fn claude_record_status(record: &Value) -> Option<ClaudeReportedStatus> {
         peer_messaging: record
             .get("messagingSocketPath")
             .is_some_and(|path| !path.is_null()),
-        version: record
-            .get("version")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        started_at: record
-            .get("startedAt")
-            .and_then(Value::as_i64)
-            .and_then(DateTime::<Utc>::from_timestamp_millis),
     })
 }
 
@@ -6754,13 +6632,13 @@ mod test {
 
     #[test]
     fn claude_stash_key_follows_the_users_keybindings() {
-        let key = |config: &str| claude_action_key(&CLAUDE_STASH, Some(config));
+        let key = |config: &str| claude_stash_key_from(Some(config));
         let chat = |bindings: &str| {
             format!(r#"{{"bindings":[{{"context":"Chat","bindings":{bindings}}}]}}"#)
         };
 
         // The default, with no file, an unusable file, or unrelated bindings.
-        assert_eq!(claude_action_key(&CLAUDE_STASH, None), Ok(vec![0x13]));
+        assert_eq!(claude_stash_key_from(None), Ok(vec![0x13]));
         assert_eq!(key("not json"), Ok(vec![0x13]));
         assert_eq!(key(&chat(r#"{"ctrl+l":"chat:submit"}"#)), Ok(vec![0x13]));
         // Ctrl+S bound in a context that is not active at the prompt.
@@ -6800,122 +6678,6 @@ mod test {
         );
         assert_eq!(claude_key_bytes("ctrl+m"), None);
         assert_eq!(claude_key_bytes("s"), None);
-    }
-
-    #[test]
-    fn claude_send_now_is_only_for_a_message_queued_behind_a_running_turn() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("session.jsonl");
-        let queue = |operation: &str, content: &str| {
-            format!(
-                "{}\n",
-                serde_json::json!({"type": "queue-operation", "operation": operation,
-                    "content": content, "timestamp": "2026-12-22T18:00:00Z"})
-            )
-        };
-        let status = |status: &str, version: &str| {
-            claude_record_status(&serde_json::json!({
-                "status": status,
-                "waitingFor": "dialog open",
-                "version": version,
-                "startedAt": 1_797_800_000_000i64,
-            }))
-            .unwrap()
-        };
-        let busy = status("busy", "2.1.355");
-        let key = |status: &ClaudeReportedStatus, message: &str| {
-            claude_send_now_key_from(status, &path, &message_sha256(message), None)
-        };
-        let refused = |why: &str| Err(why.to_string());
-        let pasted = "<pasted_content id=\"1661\">\nunder attack\n</pasted_content id=\"1661\">";
-
-        // Queued as typed, or inside the wrapper Claude gives a paste.
-        std::fs::write(
-            &path,
-            [queue("enqueue", "look at this"), queue("enqueue", pasted)].concat(),
-        )
-        .unwrap();
-        assert_eq!(key(&busy, "look at this"), Ok(vec![0x18, 0x13]));
-        assert_eq!(key(&busy, "under attack"), Ok(vec![0x18, 0x13]));
-
-        // A dialog, no turn, or a version whose key would stop the command.
-        assert_eq!(
-            key(&status("waiting", "2.1.355"), "under attack"),
-            refused("Claude is waiting for dialog open")
-        );
-        for idle in ["idle", "shell"] {
-            assert_eq!(
-                key(&status(idle, "2.1.355"), "under attack"),
-                refused("Claude is not running a turn")
-            );
-        }
-        assert_eq!(
-            key(&status("busy", "2.1.280"), "under attack"),
-            refused(
-                "Claude Code 2.1.280 cannot take a queued message into its turn at once, \
-                 which needs 2.1.281 or later"
-            )
-        );
-
-        // A key the user moved.
-        assert_eq!(
-            claude_send_now_key_from(
-                &busy,
-                &path,
-                &message_sha256("under attack"),
-                Some(
-                    r#"{"bindings":[{"context":"Chat","bindings":{"ctrl+x ctrl+s":null,"alt+n":"chat:sendNow"}}]}"#
-                ),
-            ),
-            Ok(vec![0x1b, b'n'])
-        );
-
-        // Already read by the turn, never queued, or a command.
-        std::fs::write(
-            &path,
-            [
-                queue("enqueue", pasted),
-                queue("remove", pasted),
-                queue("enqueue", "/compact"),
-                queue("enqueue", "! make"),
-            ]
-            .concat(),
-        )
-        .unwrap();
-        for message in ["under attack", "something else"] {
-            assert_eq!(
-                key(&busy, message),
-                refused("the message is not waiting in Claude's queue")
-            );
-        }
-        for command in ["/compact", "! make"] {
-            assert_eq!(
-                key(&busy, command),
-                refused("Claude runs a queued command only once its turn ends")
-            );
-        }
-        // The same text sent again after the first was read is queued.
-        std::fs::write(
-            &path,
-            [
-                queue("enqueue", pasted),
-                queue("remove", pasted),
-                queue("enqueue", pasted),
-            ]
-            .concat(),
-        )
-        .unwrap();
-        assert_eq!(key(&busy, "under attack"), Ok(vec![0x18, 0x13]));
-    }
-
-    #[test]
-    fn claude_versions_that_send_now_without_stopping_the_turn() {
-        for version in ["2.1.281", "2.1.355", "2.2.0", "3.0.0", "2.1.300-beta.1"] {
-            assert!(claude_version_sends_now(version), "{version}");
-        }
-        for version in ["2.1.275", "2.1.280", "2.0.999", "1.9.400", "", "unknown"] {
-            assert!(!claude_version_sends_now(version), "{version}");
-        }
     }
 
     #[test]

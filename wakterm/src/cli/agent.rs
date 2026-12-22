@@ -1814,13 +1814,6 @@ pub struct SendAgentCommand {
     #[arg(long)]
     no_submit: bool,
 
-    /// Have a running turn read the message at once, rather than after its
-    /// current tool calls. Claude does this by moving a running command to the
-    /// background, and sends everything it has queued. Elsewhere the message
-    /// is sent as usual, and `send_now` in the result says why.
-    #[arg(long, conflicts_with_all = ["no_submit", "return_final"])]
-    now: bool,
-
     /// Durably return this prompt's final response through the request event stream.
     #[arg(long, conflicts_with = "no_submit")]
     return_final: bool,
@@ -1883,13 +1876,7 @@ impl SendAgentCommand {
                 .await
                 .map(|response| response.page),
         );
-        // Read once here, since the send-now request names the message too.
-        let text = self.read_text()?;
-        let command = Self {
-            text: Some(text.clone()),
-            ..self.clone()
-        };
-        let mut result = command
+        let result = self
             .run_with(
                 || client.list_agents(),
                 |request| client.write_to_pane(request),
@@ -1961,14 +1948,6 @@ impl SendAgentCommand {
                 },
             )
             .await?;
-        if self.now {
-            result.send_now = Some(
-                send_now(&result, mux::agent::message_sha256(&text), |request| {
-                    client.send_queued_now(request)
-                })
-                .await,
-            );
-        }
         write_json(&result)
     }
 
@@ -2049,7 +2028,6 @@ impl SendAgentCommand {
                 reason: AgentSendRefusalReason::InputBlocked,
                 detail,
             }),
-            send_now: None,
         };
         if let Some(detail) = blocked {
             return Ok(refused(detail));
@@ -2142,7 +2120,6 @@ impl SendAgentCommand {
                         ..acknowledgement
                     },
                     refusal: None,
-                    send_now: None,
                 });
             }
             if let Some(mut acknowledgement) = last {
@@ -2155,7 +2132,6 @@ impl SendAgentCommand {
                     submitted,
                     acknowledgement,
                     refusal: None,
-                    send_now: None,
                 });
             }
         }
@@ -2215,7 +2191,6 @@ impl SendAgentCommand {
                     submitted,
                     acknowledgement,
                     refusal: None,
-                    send_now: None,
                 });
             }
         }
@@ -2241,7 +2216,6 @@ impl SendAgentCommand {
             submitted,
             acknowledgement,
             refusal: None,
-            send_now: None,
         })
     }
 
@@ -2534,45 +2508,6 @@ impl WatchAgentRequestsCommand {
 /// Enter again, and how many times it does.
 const CLAUDE_RESUBMIT_AFTER: Duration = Duration::from_secs(2);
 const CLAUDE_RESUBMIT_ATTEMPTS: u32 = 3;
-
-/// Has the turn the message was sent into read it at once. The message is
-/// already sent, so a failure here is reported in the result rather than as
-/// the command's own.
-async fn send_now<SendQueuedNowFn, SendQueuedNowFut>(
-    sent: &AgentSendResult,
-    input_sha256: String,
-    send_queued_now: SendQueuedNowFn,
-) -> AgentSendNow
-where
-    SendQueuedNowFn: FnOnce(codec::SendQueuedNow) -> SendQueuedNowFut,
-    SendQueuedNowFut: Future<Output = anyhow::Result<codec::SendQueuedNowResponse>>,
-{
-    let not_pressed = |detail: String| AgentSendNow {
-        pressed: false,
-        detail: Some(detail),
-    };
-    if !sent.submitted {
-        return not_pressed("the message was not sent".to_string());
-    }
-    match send_queued_now(codec::SendQueuedNow {
-        pane_id: sent.pane_id,
-        input_sha256,
-    })
-    .await
-    {
-        Ok(response) => match response.not_pressed {
-            Some(why) => not_pressed(why),
-            None => AgentSendNow {
-                pressed: true,
-                detail: None,
-            },
-        },
-        Err(err) => AgentSendNow {
-            pressed: false,
-            detail: Some(format!("whether the key was pressed is unknown: {err:#}")),
-        },
-    }
-}
 
 fn prefers_raw_input(harness: &AgentHarness) -> bool {
     matches!(harness, AgentHarness::Gemini)
@@ -3131,16 +3066,6 @@ struct AgentSendResult {
     /// Set when nothing was written because the text would not reach the
     /// agent's prompt. Callers can retry once the agent is idle.
     refusal: Option<AgentSendRefusal>,
-    /// What `--now` did, or null without it.
-    send_now: Option<AgentSendNow>,
-}
-
-#[derive(Debug, Serialize, PartialEq, Eq)]
-struct AgentSendNow {
-    /// Whether the harness's key for sending queued messages now was pressed.
-    pressed: bool,
-    /// Why it was not. The message then stays as an ordinary send leaves it.
-    detail: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -4324,7 +4249,6 @@ mod test {
             target: "reviewer".to_string(),
             no_paste: false,
             no_submit: false,
-            now: false,
             return_final: false,
             request_id: None,
             ack_timeout_ms: 0,
@@ -4474,7 +4398,6 @@ mod test {
                 target: "reviewer".to_string(),
                 no_paste: false,
                 no_submit: false,
-                now: false,
                 return_final: false,
                 request_id: None,
                 ack_timeout_ms: 10_000,
@@ -4567,7 +4490,6 @@ mod test {
             target: "reviewer".to_string(),
             no_paste: false,
             no_submit: false,
-            now: false,
             return_final: false,
             request_id: None,
             ack_timeout_ms: 0,
@@ -4625,83 +4547,6 @@ mod test {
     }
 
     #[test]
-    fn send_now_asks_only_for_a_sent_message_and_reports_why_it_was_not_pressed() {
-        let sent = |submitted: bool| AgentSendResult {
-            agent_id: "agent-30".to_string(),
-            agent_name: "reviewer".to_string(),
-            pane_id: 30,
-            transport: AgentTransport::ObservedPty,
-            submitted,
-            acknowledgement: AgentSendAcknowledgement {
-                kind: AgentAckKind::InputAccepted,
-                acknowledged: submitted,
-                latency_ms: None,
-                session_path: None,
-                detail: None,
-            },
-            refusal: None,
-            send_now: None,
-        };
-        let ask = |submitted: bool, answer: anyhow::Result<Option<String>>| {
-            let asked = RefCell::new(None);
-            let result = promise::spawn::block_on(send_now(
-                &sent(submitted),
-                "c84eba96".to_string(),
-                |request| {
-                    *asked.borrow_mut() = Some(request);
-                    async { answer.map(|not_pressed| codec::SendQueuedNowResponse { not_pressed }) }
-                },
-            ));
-            (result, asked.into_inner())
-        };
-        let request = Some(codec::SendQueuedNow {
-            pane_id: 30,
-            input_sha256: "c84eba96".to_string(),
-        });
-
-        let (result, asked) = ask(true, Ok(None));
-        assert_eq!(asked, request);
-        assert_eq!(
-            serde_json::to_value(&result).unwrap(),
-            serde_json::json!({"pressed": true, "detail": null})
-        );
-
-        let (result, asked) = ask(true, Ok(Some("Claude is not running a turn".to_string())));
-        assert_eq!(asked, request);
-        assert_eq!(
-            serde_json::to_value(&result).unwrap(),
-            serde_json::json!({"pressed": false, "detail": "Claude is not running a turn"})
-        );
-
-        // The message is sent by then, so an error is reported, not raised.
-        let (result, _) = ask(true, Err(anyhow::anyhow!("connection lost")));
-        assert!(!result.pressed);
-        assert_eq!(
-            result.detail.as_deref(),
-            Some("whether the key was pressed is unknown: connection lost")
-        );
-
-        let (result, asked) = ask(false, Ok(None));
-        assert_eq!(asked, None);
-        assert_eq!(result.detail.as_deref(), Some("the message was not sent"));
-    }
-
-    #[test]
-    fn send_now_is_only_for_a_message_that_is_submitted() {
-        assert!(
-            SendAgentCommand::try_parse_from(["send", "reviewer", "hi", "--now"])
-                .unwrap()
-                .now
-        );
-        for other in ["--no-submit", "--return-final"] {
-            assert!(
-                SendAgentCommand::try_parse_from(["send", "reviewer", "hi", "--now", other])
-                    .is_err()
-            );
-        }
-    }
-
-    #[test]
     fn send_refuses_without_writing_when_the_input_box_cannot_take_a_message() {
         for detail in [
             "the input box holds text the user is typing",
@@ -4712,7 +4557,6 @@ mod test {
                 target: "reviewer".to_string(),
                 no_paste: false,
                 no_submit: false,
-                now: false,
                 return_final: false,
                 request_id: None,
                 ack_timeout_ms: 0,
@@ -4775,7 +4619,6 @@ mod test {
             target: "reviewer".to_string(),
             no_paste: false,
             no_submit: false,
-            now: false,
             return_final: false,
             request_id: None,
             ack_timeout_ms: 2000,
@@ -4865,7 +4708,6 @@ mod test {
             target: "reviewer".to_string(),
             no_paste: false,
             no_submit: false,
-            now: false,
             return_final: false,
             request_id: None,
             ack_timeout_ms: 50,
@@ -4914,7 +4756,6 @@ mod test {
             target: "reviewer".to_string(),
             no_paste: false,
             no_submit: false,
-            now: false,
             return_final: false,
             request_id: None,
             ack_timeout_ms: 0,
@@ -4962,7 +4803,6 @@ mod test {
             target: "reviewer".to_string(),
             no_paste: false,
             no_submit: true,
-            now: false,
             return_final: false,
             request_id: None,
             ack_timeout_ms: 0,
@@ -5581,7 +5421,6 @@ mod test {
             target: "reviewer".to_string(),
             no_paste: true,
             no_submit: false,
-            now: false,
             return_final: false,
             request_id: None,
             ack_timeout_ms: 0,
@@ -5664,7 +5503,6 @@ mod test {
             target: "reviewer".to_string(),
             no_paste: true,
             no_submit: false,
-            now: false,
             return_final: false,
             request_id: None,
             ack_timeout_ms: 0,
@@ -5728,7 +5566,6 @@ mod test {
             target: "reviewer".to_string(),
             no_paste: false,
             no_submit: true,
-            now: false,
             return_final: false,
             request_id: None,
             ack_timeout_ms: 1000,

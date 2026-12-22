@@ -356,7 +356,6 @@ complete -c wakterm -n "__fish_wakterm_using_subcommand agent; and __fish_seen_s
 complete -c wakterm -n "__fish_wakterm_using_subcommand agent; and __fish_seen_subcommand_from send" -l final-timeout-ms -d 'Asynchronous final-response deadline. Zero disables the deadline' -r
 complete -c wakterm -n "__fish_wakterm_using_subcommand agent; and __fish_seen_subcommand_from send" -l no-paste -d 'Send the text directly, rather than as a bracketed paste'
 complete -c wakterm -n "__fish_wakterm_using_subcommand agent; and __fish_seen_subcommand_from send" -l no-submit -d 'Do not press Enter after sending the text'
-complete -c wakterm -n "__fish_wakterm_using_subcommand agent; and __fish_seen_subcommand_from send" -l now -d 'Have a running turn read the message at once, rather than after its current tool calls. Claude does this by moving a running command to the background, and sends everything it has queued. Elsewhere the message is sent as usual, and `send_now` in the result says why'
 complete -c wakterm -n "__fish_wakterm_using_subcommand agent; and __fish_seen_subcommand_from send" -l return-final -d 'Durably return this prompt\'s final response through the request event stream'
 complete -c wakterm -n "__fish_wakterm_using_subcommand agent; and __fish_seen_subcommand_from send" -s h -l help -d 'Print help'
 complete -c wakterm -n "__fish_wakterm_using_subcommand agent; and __fish_seen_subcommand_from request" -s h -l help -d 'Print help'
