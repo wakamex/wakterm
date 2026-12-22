@@ -14434,6 +14434,9 @@ mod test {
             },
             "parked window rebound to job session B",
         );
+        // A write before the new session's watch is in place is seen only by
+        // the slower poll, which tests do not run.
+        mux.agent_artifact_watcher.lock().flush();
         let baseline = mux.agent_event_store.latest_sequence();
         append(
             &path_a,
