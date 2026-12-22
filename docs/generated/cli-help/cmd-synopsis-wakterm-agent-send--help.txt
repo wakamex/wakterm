@@ -11,6 +11,8 @@ Options:
           Send the text directly, rather than as a bracketed paste
       --no-submit
           Do not press Enter after sending the text
+      --now
+          Have a running turn read the message at once, rather than after its current tool calls. Claude does this by moving a running command to the background, and sends everything it has queued. Elsewhere the message is sent as usual, and `send_now` in the result says why
       --return-final
           Durably return this prompt's final response through the request event stream
       --request-id <REQUEST_ID>

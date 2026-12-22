@@ -968,6 +968,19 @@ impl SessionHandler {
                 })
                 .detach();
             }
+            Pdu::SendQueuedNow(SendQueuedNow {
+                pane_id,
+                input_sha256,
+            }) => {
+                spawn_into_main_thread(async move {
+                    send_response(send_queued_now(pane_id, input_sha256).await.map(
+                        |not_pressed| {
+                            Pdu::SendQueuedNowResponse(SendQueuedNowResponse { not_pressed })
+                        },
+                    ));
+                })
+                .detach();
+            }
             Pdu::AdmitAgentPrompt(AdmitAgentPrompt { request }) => {
                 schedule_agent_prompt_admission(request, move |result| {
                     send_response(result.map(|receipt| {
@@ -2032,6 +2045,7 @@ impl SessionHandler {
             | Pdu::CancelAgentReminderResponse { .. }
             | Pdu::PrepareAgentInputBoxResponse { .. }
             | Pdu::SubmitTypedInputResponse { .. }
+            | Pdu::SendQueuedNowResponse { .. }
             | Pdu::PreparedCodexLaunch { .. }
             | Pdu::SetClipboard { .. }
             | Pdu::NotifyAlert { .. }
@@ -2722,6 +2736,62 @@ async fn wait_while_agy_screen_shows_turn(pane_id: mux::pane::PaneId) -> bool {
     .await
 }
 
+/// How long Claude has to take a submitted message off its input box on
+/// screen, once it has recorded the message as queued.
+const CLAUDE_QUEUED_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Has the running turn of the agent in the pane read the message with this
+/// hash at once, by pressing Claude's send-now key when Claude has the
+/// message queued. Returns why the key was not pressed, or None once it was.
+async fn send_queued_now(
+    pane_id: mux::pane::PaneId,
+    input_sha256: String,
+) -> anyhow::Result<Option<String>> {
+    let harness = Mux::get().cached_agent_harness_for_pane(pane_id);
+    if harness != Some(mux::agent::AgentHarness::Claude) {
+        return Ok(Some(
+            "only Claude has a key that sends queued messages now".to_string(),
+        ));
+    }
+    // Another sender's text in the box would be sent with the message.
+    let _held = match mux::agent_input_lease::hold(pane_id).await {
+        Ok(held) => held,
+        Err(busy) => return Ok(Some(busy)),
+    };
+    wait_while(
+        || Mux::get().claude_send_now_blocked(pane_id).is_some(),
+        CLAUDE_QUEUED_CATCH_UP,
+    )
+    .await;
+    let mux = Mux::get();
+    let (Some(metadata), Some(transcript)) = (
+        mux.get_agent_metadata_for_pane(pane_id),
+        mux.agent_session_path(pane_id),
+    ) else {
+        return Ok(Some(
+            "the pane has no agent with a known session".to_string(),
+        ));
+    };
+    let key = smol::unblock(move || {
+        mux::agent::claude_send_now_key(&metadata, std::path::Path::new(&transcript), &input_sha256)
+    })
+    .await;
+    let key = match key {
+        Ok(key) => key,
+        Err(why) => return Ok(Some(why)),
+    };
+    // Checked last, with nothing awaited before the key is written.
+    let mux = Mux::get();
+    if let Some(why) = mux.claude_send_now_blocked(pane_id) {
+        return Ok(Some(why.to_string()));
+    }
+    let pane = mux
+        .get_pane(pane_id)
+        .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
+    pane.writer().write_all(&key)?;
+    Ok(None)
+}
+
 /// Checks `holds` every 50 ms while it holds, up to `limit`, returning
 /// whether it still holds.
 async fn wait_while(mut holds: impl FnMut() -> bool, limit: std::time::Duration) -> bool {
@@ -2755,6 +2825,7 @@ const WAITING_REQUESTS: &[&str] = &[
     "ReadAgentOutput",
     "PrepareAgentInputBox",
     "SubmitTypedInput",
+    "SendQueuedNow",
     "ResolveAgentApproval",
 ];
 

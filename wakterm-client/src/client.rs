@@ -1847,6 +1847,7 @@ impl Client {
         PrepareAgentInputBox,
         PrepareAgentInputBoxResponse
     );
+    rpc!(send_queued_now, SendQueuedNow, SendQueuedNowResponse);
     rpc!(
         create_agent_reminder,
         CreateAgentReminder,

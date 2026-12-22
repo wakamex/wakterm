@@ -207,6 +207,9 @@ For idle Agy, Claude, and Codex agents, `--return-final` enables durable asynchr
 # Send prompt to an agent pane
 wakterm agent send zola "Run test suite"
 
+# Have a running Claude turn read the message now, moving a long command to the background
+wakterm agent send zola --now "Stop and look at the alarm"
+
 # Asynchronous prompt with durable return correlation
 wakterm agent send zola --return-final "Refactor module"
 ```

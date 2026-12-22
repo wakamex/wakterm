@@ -378,6 +378,7 @@ _arguments "${_arguments_options[@]}" : \
 '--final-timeout-ms=[Asynchronous final-response deadline. Zero disables the deadline]:FINAL_TIMEOUT_MS:_default' \
 '--no-paste[Send the text directly, rather than as a bracketed paste]' \
 '--no-submit[Do not press Enter after sending the text]' \
+'(--no-submit --return-final)--now[Have a running turn read the message at once, rather than after its current tool calls. Claude does this by moving a running command to the background, and sends everything it has queued. Elsewhere the message is sent as usual, and \`send_now\` in the result says why]' \
 '(--no-submit)--return-final[Durably return this prompt'\''s final response through the request event stream]' \
 '-h[Print help]' \
 '--help[Print help]' \
@@ -1434,6 +1435,7 @@ _arguments "${_arguments_options[@]}" : \
 '--final-timeout-ms=[Asynchronous final-response deadline. Zero disables the deadline]:FINAL_TIMEOUT_MS:_default' \
 '--no-paste[Send the text directly, rather than as a bracketed paste]' \
 '--no-submit[Do not press Enter after sending the text]' \
+'(--no-submit --return-final)--now[Have a running turn read the message at once, rather than after its current tool calls. Claude does this by moving a running command to the background, and sends everything it has queued. Elsewhere the message is sent as usual, and \`send_now\` in the result says why]' \
 '(--no-submit)--return-final[Durably return this prompt'\''s final response through the request event stream]' \
 '-h[Print help]' \
 '--help[Print help]' \
