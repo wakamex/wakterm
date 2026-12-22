@@ -108,3 +108,4 @@ clear and convenient.
   - [TogglePaneZoomState](TogglePaneZoomState.md)
   - [ToggleTabActivityOrder](ToggleTabActivityOrder.md)
   - [ToggleTabBarPosition](ToggleTabBarPosition.md)
+  - [ToggleUnparkOnTurnEnd](ToggleUnparkOnTurnEnd.md)
