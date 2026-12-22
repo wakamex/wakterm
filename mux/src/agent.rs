@@ -1638,17 +1638,35 @@ pub(crate) fn hinted_key_bytes(key: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// Whether Claude still holds `prompt`, queued since `since`, for after its
-/// current step or for its next turn.
-pub fn claude_holds_queued(
+/// What Claude's transcript says about a prompt sent to it during a turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaudeQueuedPrompt {
+    /// Claude has not recorded queuing it.
+    NotRecorded,
+    /// Claude holds it for after its current step or for its next turn.
+    Held,
+    /// Claude has taken it out of its queue.
+    Taken,
+}
+
+/// Looks for `prompt`, queued since `since`, in the transcript's records
+/// from byte `from` on.
+pub fn claude_queued_prompt(
     transcript: &Path,
+    from: u64,
     prompt: &str,
     since: DateTime<Utc>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<ClaudeQueuedPrompt> {
     let end = fs::metadata(transcript)?.len();
-    Ok(claude_unread_queued_input(transcript, end, since)?
-        .iter()
-        .any(|queued| unwrap_claude_paste(queued).trim() == prompt.trim()))
+    let queue = read_claude_queue(transcript, from, end, since)?;
+    let named = |queued: &String| unwrap_claude_paste(queued).trim() == prompt.trim();
+    Ok(if queue.unread.iter().any(named) {
+        ClaudeQueuedPrompt::Held
+    } else if queue.queued.iter().any(named) {
+        ClaudeQueuedPrompt::Taken
+    } else {
+        ClaudeQueuedPrompt::NotRecorded
+    })
 }
 
 /// Why a message written to the harness's pane would not arrive in an empty
@@ -4569,16 +4587,44 @@ pub fn claude_unread_queued_input(
     end: u64,
     stopped_process_started: DateTime<Utc>,
 ) -> anyhow::Result<Vec<String>> {
-    let mut file = fs::File::open(transcript)?;
     let start = end.saturating_sub(CLAUDE_QUEUE_TAIL_BYTES);
-    file.seek(SeekFrom::Start(start))?;
-    let mut reader = BufReader::new(file.take(end - start));
+    Ok(
+        read_claude_queue(transcript, start, end, stopped_process_started)?
+            .unread
+            .into_iter()
+            .filter(|content| !content.starts_with("<task-notification>"))
+            .collect(),
+    )
+}
+
+/// The messages Claude queued in a part of its transcript.
+struct ClaudeQueue {
+    /// Every one, oldest first.
+    queued: Vec<String>,
+    /// Those it had not taken out of its queue by the end of the part.
+    unread: std::collections::VecDeque<String>,
+}
+
+/// Reads the messages queued since `since` from the lines of the transcript
+/// that start between bytes `start` and `end`.
+fn read_claude_queue(
+    transcript: &Path,
+    start: u64,
+    end: u64,
+    since: DateTime<Utc>,
+) -> anyhow::Result<ClaudeQueue> {
+    let mut file = fs::File::open(transcript)?;
+    // From the byte before, so that only a line cut off at `start` is
+    // skipped, not one that starts there.
+    let from = start.saturating_sub(1);
+    file.seek(SeekFrom::Start(from))?;
+    let mut reader = BufReader::new(file.take(end.saturating_sub(from)));
     if start > 0 {
-        // The first line read is cut off.
         reader.read_until(b'\n', &mut Vec::new())?;
     }
+    let mut queued = Vec::new();
     let mut queue: std::collections::VecDeque<String> = Default::default();
-    let mut retire = |queue: &mut std::collections::VecDeque<String>, text: &str| {
+    let retire = |queue: &mut std::collections::VecDeque<String>, text: &str| {
         let text = text.trim();
         if let Some(position) = queue.iter().position(|queued| queued.trim() == text) {
             queue.remove(position);
@@ -4593,13 +4639,11 @@ pub fn claude_unread_queued_input(
             Some("queue-operation") => {
                 let content = record.get("content").and_then(Value::as_str);
                 match (record.get("operation").and_then(Value::as_str), content) {
-                    // A message queued before the stopped process started
-                    // was not in its memory.
                     (Some("enqueue"), Some(content))
-                        if parse_record_timestamp(&record)
-                            .is_some_and(|at| at >= stopped_process_started) =>
+                        if parse_record_timestamp(&record).is_some_and(|at| at >= since) =>
                     {
-                        queue.push_back(content.to_string())
+                        queued.push(content.to_string());
+                        queue.push_back(content.to_string());
                     }
                     (Some("remove"), Some(content)) => retire(&mut queue, content),
                     (Some("dequeue"), _) => dequeued = true,
@@ -4644,10 +4688,10 @@ pub fn claude_unread_queued_input(
             _ => {}
         }
     }
-    Ok(queue
-        .into_iter()
-        .filter(|content| !content.starts_with("<task-notification>"))
-        .collect())
+    Ok(ClaudeQueue {
+        queued,
+        unread: queue,
+    })
 }
 
 /// The questions of the AskUserQuestion calls a Claude process left
@@ -5550,7 +5594,6 @@ mod test {
     use std::collections::HashMap;
     use std::io::Write;
     use std::path::PathBuf;
-    use std::sync::Mutex;
     use tempfile::TempDir;
 
     #[test]
@@ -6857,11 +6900,22 @@ mod test {
             "timestamp": at, "content": "stop that"});
         let taken = serde_json::json!({"type": "queue-operation", "operation": "remove",
             "timestamp": at, "content": "stop that", "reason": "absorbed_mid_turn"});
-        fs::write(&path, format!("{queued}\n")).unwrap();
-        assert!(claude_holds_queued(&path, "stop that\n", since).unwrap());
-        assert!(!claude_holds_queued(&path, "another", since).unwrap());
-        fs::write(&path, format!("{queued}\n{taken}\n")).unwrap();
-        assert!(!claude_holds_queued(&path, "stop that", since).unwrap());
+        let earlier = format!("{queued}\n");
+        let from = earlier.len() as u64;
+        let state = |from, prompt: &str| claude_queued_prompt(&path, from, prompt, since).unwrap();
+        use ClaudeQueuedPrompt::{Held, NotRecorded, Taken};
+
+        fs::write(&path, &earlier).unwrap();
+        assert_eq!(state(0, "stop that\n"), Held);
+        assert_eq!(state(0, "another"), NotRecorded);
+        // The same text queued before the part read is another message.
+        assert_eq!(state(from, "stop that"), NotRecorded);
+        assert_eq!(state(from - 5, "stop that"), NotRecorded);
+        fs::write(&path, format!("{earlier}{queued}\n")).unwrap();
+        assert_eq!(state(from, "stop that"), Held);
+        assert_eq!(state(from - 5, "stop that"), Held);
+        fs::write(&path, format!("{earlier}{queued}\n{taken}\n")).unwrap();
+        assert_eq!(state(from, "stop that"), Taken);
     }
 
     #[test]

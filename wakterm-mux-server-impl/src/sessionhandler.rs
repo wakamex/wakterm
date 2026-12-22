@@ -2288,6 +2288,13 @@ async fn deliver_agent_prompt(
         return_request = Some(stored);
     }
 
+    // A working Claude is stopped once it holds the message.
+    let claude_held = if claude && request.mode == AgentPromptMode::Now && candidate.working() {
+        Some(ClaudeHeldPrompt::new(&candidate).await)
+    } else {
+        None
+    };
+
     // agy records a turn's end before its screen stops showing the turn; a
     // prompt typed meanwhile would be taken back at Enter, and no later idle
     // event would tell the sender to try again. So the screen is given time
@@ -2381,14 +2388,29 @@ async fn deliver_agent_prompt(
                 let confirmed = match taken {
                     Some(taken) => Ok(taken),
                     None => {
-                        confirm_admitted_input(
+                        let confirmed = confirm_admitted_input(
                             &candidate,
                             &event_store,
                             events_before_write,
                             written_at,
-                        )
-                        .await
+                        );
+                        match &claude_held {
+                            // Events can lag while the turn to stop runs on.
+                            Some(Ok(held)) => {
+                                smol::future::or(confirmed, async {
+                                    held.recorded(written_at).await;
+                                    Ok(AdmittedInput::Recorded)
+                                })
+                                .await
+                            }
+                            _ => confirmed.await,
+                        }
                     }
+                };
+                let not_stopped = if claude_held.is_some() {
+                    ". Its turn was not stopped"
+                } else {
+                    ""
                 };
                 let mut receipt = match confirmed {
                     Ok(AdmittedInput::Held(detail)) => {
@@ -2397,12 +2419,12 @@ async fn deliver_agent_prompt(
                         receipt.prompt_written = Some(true);
                         receipt
                     }
-                    Ok(AdmittedInput::Recorded)
-                        if claude
-                            && request.mode == AgentPromptMode::Now
-                            && candidate.working() =>
-                    {
-                        match stop_claude_holding(&candidate, written_at).await {
+                    Ok(AdmittedInput::Recorded) if claude_held.is_some() => {
+                        let stopped = match claude_held.expect("checked above") {
+                            Ok(held) => held.stop_turn(candidate.pane_id, written_at).await,
+                            Err(err) => Err(err),
+                        };
+                        match stopped {
                             Ok(stopped) => {
                                 interrupted.store(stopped, Ordering::Relaxed);
                                 AgentAdmissionReceipt::accepted(&request, None)
@@ -2483,8 +2505,11 @@ async fn deliver_agent_prompt(
                                 ADMISSION_TURN_CONFIRMATION.as_secs()
                             )
                         };
-                        let mut receipt =
-                            AgentAdmissionReceipt::indeterminate(&request, None, detail);
+                        let mut receipt = AgentAdmissionReceipt::indeterminate(
+                            &request,
+                            None,
+                            detail + not_stopped,
+                        );
                         receipt.prompt_written = Some(true);
                         receipt
                     }
@@ -2493,7 +2518,8 @@ async fn deliver_agent_prompt(
                             &request,
                             None,
                             format!(
-                                "prompt was written, but its turn could not be observed: {err:#}"
+                                "prompt was written, but its turn could not be observed: \
+                                 {err:#}{not_stopped}"
                             ),
                         );
                         receipt.prompt_written = Some(true);
@@ -2621,42 +2647,86 @@ async fn stop_turn(
     }
 }
 
-/// Stops a Claude that holds the candidate's prompt, which it then sends at
-/// once. Returns whether it had to be stopped: a prompt that its turn has
-/// already read, or that started a turn, is left alone.
-async fn stop_claude_holding(
-    candidate: &mux::agent_admission::AgentAdmissionCandidate,
-    written_at: std::time::SystemTime,
-) -> anyhow::Result<bool> {
-    let transcript = std::path::PathBuf::from(
-        candidate
-            .runtime
-            .session_path
-            .as_ref()
-            .context("Claude's transcript is not known")?,
-    );
-    let since = chrono::DateTime::<chrono::Utc>::from(written_at);
-    let prompt = candidate.request.prompt.clone();
-    let holds = move || {
-        let (transcript, prompt) = (transcript.clone(), prompt.clone());
-        promise::spawn::spawn_into_new_thread(move || {
-            mux::agent::claude_holds_queued(&transcript, &prompt, since)
-        })
-    };
-    if !holds().await? {
-        return Ok(false);
-    }
-    press_stop_key(candidate.pane_id).await?;
-    let deadline = std::time::Instant::now() + TURN_STOP_LIMIT;
-    while holds().await? {
-        anyhow::ensure!(
-            std::time::Instant::now() < deadline,
-            "Claude still holds it {} s after the key was pressed",
-            TURN_STOP_LIMIT.as_secs()
+/// Follows a prompt sent to a working Claude in Claude's transcript, which
+/// says whether Claude still holds it sooner than the agent's events can.
+struct ClaudeHeldPrompt {
+    transcript: std::path::PathBuf,
+    /// The transcript's length before the prompt was written.
+    from: u64,
+    prompt: String,
+}
+
+impl ClaudeHeldPrompt {
+    /// Call it before the prompt is written.
+    async fn new(
+        candidate: &mux::agent_admission::AgentAdmissionCandidate,
+    ) -> anyhow::Result<Self> {
+        let transcript = std::path::PathBuf::from(
+            candidate
+                .runtime
+                .session_path
+                .as_ref()
+                .context("Claude's transcript is not known")?,
         );
-        smol::Timer::after(std::time::Duration::from_millis(100)).await;
+        let path = transcript.clone();
+        let from =
+            promise::spawn::spawn_into_new_thread(move || Ok(std::fs::metadata(path)?.len()))
+                .await
+                .context("Claude's transcript could not be read")?;
+        Ok(Self {
+            transcript,
+            from,
+            prompt: candidate.request.prompt.clone(),
+        })
     }
-    Ok(true)
+
+    async fn state(
+        &self,
+        written_at: std::time::SystemTime,
+    ) -> anyhow::Result<mux::agent::ClaudeQueuedPrompt> {
+        let (transcript, from, prompt) = (self.transcript.clone(), self.from, self.prompt.clone());
+        promise::spawn::spawn_into_new_thread(move || {
+            mux::agent::claude_queued_prompt(&transcript, from, &prompt, written_at.into())
+        })
+        .await
+    }
+
+    /// Returns once Claude has recorded queuing the prompt.
+    async fn recorded(&self, written_at: std::time::SystemTime) {
+        loop {
+            match self.state(written_at).await {
+                Ok(mux::agent::ClaudeQueuedPrompt::NotRecorded) => {}
+                Ok(_) => return,
+                Err(err) => log::debug!("reading {}: {err:#}", self.transcript.display()),
+            }
+            smol::Timer::after(std::time::Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Stops Claude if it holds the prompt, which it then sends at once.
+    /// Returns whether it had to be stopped: a prompt that its turn has
+    /// already read, or that started a turn, is left alone.
+    async fn stop_turn(
+        &self,
+        pane_id: mux::pane::PaneId,
+        written_at: std::time::SystemTime,
+    ) -> anyhow::Result<bool> {
+        use mux::agent::ClaudeQueuedPrompt::Held;
+        if self.state(written_at).await? != Held {
+            return Ok(false);
+        }
+        press_stop_key(pane_id).await?;
+        let deadline = std::time::Instant::now() + TURN_STOP_LIMIT;
+        while self.state(written_at).await? == Held {
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "Claude still holds it {} s after the key was pressed",
+                TURN_STOP_LIMIT.as_secs()
+            );
+            smol::Timer::after(std::time::Duration::from_millis(100)).await;
+        }
+        Ok(true)
+    }
 }
 
 /// How long agy has to show a message submitted during a turn as held, and
