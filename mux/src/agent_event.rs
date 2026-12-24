@@ -2709,6 +2709,29 @@ fn claude_input_accepted(
     Some(accepted)
 }
 
+/// The note to the user that a Claude thinking block holds, if it holds one.
+/// Claude writes what it tells the user between tool calls as a thinking
+/// block whose signature labels it "narration", in place of the "thinking"
+/// that labels its reasoning. The label is a length-prefixed string near the
+/// signature's start. Any other block is taken for reasoning, which is never
+/// reported, even if it holds text.
+fn claude_visible_note(block: &Value) -> Option<&str> {
+    use base64::Engine;
+    const LABEL: &[u8] = b"\x42\x09narration";
+    let signature = block.get("signature")?.as_str()?;
+    let start = base64::engine::general_purpose::STANDARD
+        .decode(signature.get(..64)?)
+        .ok()?;
+    if !start.windows(LABEL.len()).any(|bytes| bytes == LABEL) {
+        return None;
+    }
+    block
+        .get("thinking")?
+        .as_str()
+        .map(str::trim)
+        .filter(|note| !note.is_empty())
+}
+
 /// Whether a Claude assistant record is a reply that ends its turn.
 fn claude_reply_ends_turn(record: &Value) -> bool {
     record.get("type").and_then(Value::as_str) == Some("assistant")
@@ -2790,6 +2813,10 @@ fn project_claude(
     // only together with its answer, which needs no approval.
     let mut answered = std::collections::HashSet::<String>::new();
     let events = match read_new_jsonl(path, &mut cursor, |offset, record, cursor| {
+        // A subagent's records are not part of the agent's own conversation.
+        if record.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+            return Ok(Vec::new());
+        }
         let timestamp = event_time(record);
         let uuid = record
             .get("uuid")
@@ -3021,6 +3048,18 @@ fn project_claude(
                             .filter(|text| !text.is_empty())
                         {
                             text_parts.push(text.to_string());
+                        }
+                    }
+                    Some("thinking") => {
+                        if let Some(note) = claude_visible_note(block) {
+                            let mut event = PendingEvent::new(
+                                format!("{record_key}:note:{index}"),
+                                AgentEventKind::AssistantMessage,
+                                timestamp,
+                            );
+                            event.turn_id = Some(turn_id.clone());
+                            event.text = Some(note.to_string());
+                            events.push(event);
                         }
                     }
                     Some("tool_use")
@@ -7644,6 +7683,104 @@ mod tests {
 
     fn turn(id: &str, what: &str) -> (String, String) {
         (id.to_string(), what.to_string())
+    }
+
+    /// A thinking block whose signature labels it `label`, as Claude 2.1.357
+    /// writes it.
+    fn claude_thinking(label: &str, text: &str) -> serde_json::Value {
+        use base64::Engine;
+        let mut header = b"\x08\x24\x18\x02\x38\x01\x42".to_vec();
+        header.push(label.len() as u8);
+        header.extend(label.bytes());
+        let mut signature = b"\x08\x04\x12\xe0\x07\n".to_vec();
+        signature.push(header.len() as u8);
+        signature.extend(header);
+        signature.extend([0x12, 0x0c]);
+        signature.extend([0xa5; 200]);
+        serde_json::json!({"type": "thinking", "thinking": text,
+            "signature": base64::engine::general_purpose::STANDARD.encode(signature)})
+    }
+
+    #[test]
+    fn claude_notes_shown_to_the_user_are_messages_and_its_reasoning_is_not() {
+        let temp = TempDir::new().unwrap();
+        let session = temp.path().join("claude.jsonl");
+        let step = |uuid: &str, stop: &str, block: serde_json::Value| {
+            format!("{}\n", claude_reply(uuid, stop, serde_json::json!([block])))
+        };
+        // Notes from before the session is followed are not reported.
+        fs::write(
+            &session,
+            step("old", "tool_use", claude_thinking("narration", "old note")),
+        )
+        .unwrap();
+        let store = AgentEventStore::new(temp.path().join("events.sqlite3"));
+        let metadata = metadata("claude");
+        let runtime = runtime(
+            &metadata,
+            AgentHarness::Claude,
+            session.to_string_lossy().into(),
+        );
+        store.observe_agent(&metadata, &runtime).unwrap();
+
+        let mut unlabeled = claude_thinking("narration", "private");
+        unlabeled["signature"] = "".into();
+        let mut sidechain = claude_reply(
+            "side",
+            "tool_use",
+            serde_json::json!([claude_thinking("narration", "subagent note")]),
+        );
+        sidechain["isSidechain"] = true.into();
+        let text = serde_json::json!({"type": "text", "text": "Checking."});
+        for lines in [
+            format!(
+                "{}\n",
+                claude_user("ask", serde_json::json!("which Claude"))
+            ),
+            step(
+                "n1",
+                "tool_use",
+                claude_thinking("narration", "I'm Opus.\n\n"),
+            ),
+            format!("{}\n", claude_tool_call("call")),
+            format!("{}\n", claude_tool_result("result", "call")),
+            step("t1", "tool_use", text),
+            step("r1", "tool_use", claude_thinking("thinking", "private")),
+            step(
+                "r2",
+                "tool_use",
+                claude_thinking("other", "narration private"),
+            ),
+            step("r3", "tool_use", unlabeled),
+            step("n2", "tool_use", claude_thinking("narration", "  ")),
+            format!("{sidechain}\n"),
+            // A note does not end the turn; the reply after it does.
+            step("n3", "end_turn", claude_thinking("narration", "Last step.")),
+            format!("{}\n", claude_answer("answer")),
+        ] {
+            append(&session, &lines);
+            store.observe_agent(&metadata, &runtime).unwrap();
+        }
+        store.observe_agent(&metadata, &runtime).unwrap();
+
+        let events = store.read_page(0, 100).unwrap().events;
+        let texts = |kind: AgentEventKind| {
+            events
+                .iter()
+                .filter(|event| event.kind == kind)
+                .map(|event| (event.turn_id.clone().unwrap(), event.text.clone().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            texts(AgentEventKind::AssistantMessage),
+            [
+                turn("ask", "I'm Opus."),
+                turn("ask", "Checking."),
+                turn("ask", "Last step."),
+                turn("ask", "done"),
+            ]
+        );
+        assert_eq!(texts(AgentEventKind::TurnFinal), [turn("ask", "done")]);
     }
 
     #[test]

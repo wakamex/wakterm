@@ -220,7 +220,11 @@ Gemini observation accepts both legacy JSON conversation snapshots and the
 current append-only JSONL format. Duplicate JSONL records update the same
 durable provider message, incomplete trailing records wait for the next
 refresh, and a legacy session that migrates to its `.jsonl` sibling keeps the
-same provider session and cursor. Claude can persist separate thinking and text
+same provider session and cursor. Claude records many of the notes it shows the
+user between tool calls as thinking blocks whose signature labels them
+`narration`. Each is an `assistant_message`, and never the turn's final. Every
+other thinking block is private reasoning and is not reported, even if it holds
+text. Claude can persist separate thinking and text
 records with `end_turn` on both; only the user-visible text record produces the
 turn final. Gemini messages with `toolCalls` are intermediate assistant output,
 not finals. OpenCode finals use the provider completion timestamp and never the
