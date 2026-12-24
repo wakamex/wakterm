@@ -353,7 +353,8 @@ pub(crate) fn read_last_observation(
 
     // The latest turn, and the message that ended it if one has, by the
     // rule the event projector follows: a turn is a user message, and ends
-    // with a reply to it that stopped, or a provider failure.
+    // with a reply to it that stopped, or a provider failure. While it runs,
+    // the latest end is an earlier turn's.
     let mut latest_end: Option<(String, bool, Option<DateTime<Utc>>)> = None;
     let mut ends = Vec::new();
     let mut turn: Option<(String, Option<DateTime<Utc>>)> = None;
@@ -386,8 +387,10 @@ pub(crate) fn read_last_observation(
                 latest_end = Some(end.clone());
             }
             ends.push(end);
-        } else if starts_turn(&message) {
+        } else if turn.is_none() && starts_turn(&message) {
             turn = Some((message_id, parse_unix_millis(time_created)));
+        }
+        if turn.is_some() && latest_end.is_some() {
             break;
         }
     }

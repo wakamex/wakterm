@@ -331,6 +331,8 @@ pub(crate) struct TurnView {
     /// Whether the turn ended, and whether it completed.
     pub ended: Option<bool>,
     pub ended_at: Option<DateTime<Utc>>,
+    /// When the latest turn before it ended.
+    pub previous_ended_at: Option<DateTime<Utc>>,
     /// Permission requests of the turn without a decision.
     pub pending_approvals: Vec<String>,
     pub updated_at: Option<DateTime<Utc>>,
@@ -420,7 +422,7 @@ pub(crate) fn observe(
         turn_phase: Some(turn_phase),
         updated_at: view.updated_at,
         turn_state,
-        last_turn_completed_at: view.ended_at,
+        last_turn_completed_at: view.ended_at.or(view.previous_ended_at),
         observed_turn: Some(crate::agent::AgentObservedTurn {
             provider_turn_id: turn_id,
             outcome,
@@ -677,6 +679,7 @@ pub(crate) fn read_turn(log: &Path) -> anyhow::Result<TurnView> {
                     input: Some(text),
                     started_at: at,
                     inputs: 1,
+                    previous_ended_at: view.ended_at.or(view.previous_ended_at),
                     updated_at: at,
                     ..TurnView::default()
                 };
@@ -933,9 +936,12 @@ mod test {
         log.input("r1", "first");
         log.reply("r1", "one");
         log.end("r1", "completed");
+        let first_end = read_turn(&path).unwrap().ended_at;
+        assert!(first_end.is_some());
         log.input("r2", "Run the tests");
         log.approval("r2", "a1", false);
         let view = read_turn(&path).unwrap();
+        assert_eq!((view.ended_at, view.previous_ended_at), (None, first_end));
         assert_eq!(view.turn_id.as_deref(), Some("r2"));
         assert_eq!(view.input.as_deref(), Some("Run the tests"));
         assert_eq!(view.ended, None);

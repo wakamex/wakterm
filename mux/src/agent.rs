@@ -7080,6 +7080,11 @@ mod test {
         set_env_path("WAKTERM_AGENT_DEVIN_DB", &db);
         fixture.user("u2", "Run `sleep 60; echo done` and reply done");
         fixture.tool_step("a3");
+        // While it runs, the latest completed turn is still the one before.
+        let running = observe();
+        assert_eq!(running.turn_state, AgentTurnState::WaitingOnAgent);
+        assert!(done.last_turn_completed_at.is_some());
+        assert_eq!(running.last_turn_completed_at, done.last_turn_completed_at);
         fixture.interrupt("i1");
         let interrupted =
             crate::harness::devin::observe("/code/concord", None, None, None, None, None)
@@ -11178,8 +11183,12 @@ mod test {
         assert_eq!(done.turn_phase, None);
 
         // A provider failure ends the next turn without an answer.
+        // While it runs, the latest completed turn is still the one before.
         message("u2", 1_773_711_603_000, r#"{"role":"user"}"#);
-        assert_eq!(observe().turn_state, AgentTurnState::WaitingOnAgent);
+        let running = observe();
+        assert_eq!(running.turn_state, AgentTurnState::WaitingOnAgent);
+        assert!(done.last_turn_completed_at.is_some());
+        assert_eq!(running.last_turn_completed_at, done.last_turn_completed_at);
         message(
             "a3",
             1_773_711_604_000,

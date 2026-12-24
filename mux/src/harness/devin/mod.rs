@@ -669,7 +669,7 @@ pub(crate) fn observe(
         turn_phase: Some(turn_phase.to_string()),
         updated_at: Some(latest.created_at),
         turn_state,
-        last_turn_completed_at: completed_at,
+        last_turn_completed_at: completed_at.or(turn.previous_end_at),
         observed_turn: Some(crate::agent::AgentObservedTurn {
             provider_turn_id: turn_id(&session_id, user),
             outcome,
@@ -958,13 +958,14 @@ fn timeline<'a>(messages: &'a [Message], failures: &'a [PromptFailure]) -> Vec<E
 
 /// The latest turn in a conversation: the index of the message that started
 /// it, how many user messages it took, steers included, when it last took
-/// input, and what ended it, if anything has.
+/// input, what ended it, if anything has, and when the turn before it ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LatestTurn {
     pub start: usize,
     pub user_messages: u32,
     pub input_at: DateTime<Utc>,
     pub end: Option<TurnEnd>,
+    pub previous_end_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -995,6 +996,10 @@ pub(crate) fn latest_turn(messages: &[Message], failures: &[PromptFailure]) -> O
                     user_messages: u32::from(message.user_input),
                     input_at: message.created_at,
                     end: None,
+                    previous_end_at: latest.and_then(|turn| match turn.end? {
+                        TurnEnd::Message(end) => Some(messages[end].created_at),
+                        TurnEnd::Failed(at) => Some(at),
+                    }),
                 })
             }
             (TurnStep::Steered, Some(turn)) => {
