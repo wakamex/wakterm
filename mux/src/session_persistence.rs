@@ -489,7 +489,8 @@ fn collect_agent_restore_intents(
 
 /// Whether the agent in the pane has not started a session: Wakterm saw no
 /// turn and no transcript for it, as with a harness that starts its session
-/// only with its first input. Starting it again loses nothing. A launch
+/// only with its first input, or after `/clear`, when its latest completed
+/// turn is from the session before. Starting it again loses nothing. A launch
 /// supervisor, such as a sandbox, needs its own recipe to start again.
 fn started_no_session(mux: &Mux, pane_id: PaneId, metadata: &AgentMetadata) -> bool {
     if metadata
@@ -508,7 +509,6 @@ fn started_no_session(mux: &Mux, pane_id: PaneId, metadata: &AgentMetadata) -> b
             // with its launch command would replace that silently.
             runtime.observer_error.is_none()
                 && runtime.observed_turn.is_none()
-                && runtime.last_turn_completed_at.is_none()
                 && runtime
                     .session_path
                     .as_deref()
@@ -3078,16 +3078,21 @@ mod test {
         let _executor = promise::spawn::SimpleExecutor::new();
         // agy and OpenCode both start their session only with the first
         // input, so a fresh tab of either has seen no turn and no transcript.
-        fresh_tab_starts_again(&["agy", "--model", "gemini-4-carbon-medium"]);
-        fresh_tab_starts_again(&[
-            "opencode",
-            "--auto",
-            "--model",
-            "opencode-go/deepseek-v4.1-flash",
-        ]);
+        fresh_tab_starts_again(&["agy", "--model", "gemini-4-carbon-medium"], false);
+        fresh_tab_starts_again(
+            &[
+                "opencode",
+                "--auto",
+                "--model",
+                "opencode-go/deepseek-v4.1-flash",
+            ],
+            false,
+        );
+        // After `/clear`, Claude names a session it has written nothing to.
+        fresh_tab_starts_again(&["claude"], true);
     }
 
-    fn fresh_tab_starts_again(argv: &[&str]) {
+    fn fresh_tab_starts_again(argv: &[&str], cleared: bool) {
         let source_mux = Arc::new(Mux::new(None));
         Mux::set_mux(&source_mux);
 
@@ -3106,6 +3111,12 @@ mod test {
         source_mux
             .set_agent_metadata(pane_id, metadata.clone())
             .unwrap();
+        if cleared {
+            let mut runtimes = source_mux.agent_runtime_by_pane.write();
+            let runtime = runtimes.get_mut(&pane_id).unwrap();
+            runtime.session_path = Some("/nonexistent/cleared.jsonl".to_string());
+            runtime.last_turn_completed_at = Some(chrono::Utc::now());
+        }
 
         let saved_session = build_saved_session(&source_mux);
         assert_eq!(saved_session.agent_restore_intents.len(), 1);

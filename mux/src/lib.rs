@@ -2113,10 +2113,12 @@ impl Mux {
             runtime.attention_reason = None;
             runtime.progress_summary = None;
             runtime.observed_turn = None;
-            runtime.last_turn_completed_at = None;
+            // Kept when the new thread has no completed turn yet.
+            let last_turn = runtime.last_turn_completed_at.take();
             runtime.observer_error = None;
             runtime.observed_at = Utc::now();
             self.codex_app_server.prime_runtime(new_thread_id, runtime);
+            runtime.last_turn_completed_at = runtime.last_turn_completed_at.or(last_turn);
             finalize_runtime_snapshot(runtime);
             runtime.status = derive_runtime_status(runtime);
         }
@@ -4365,7 +4367,13 @@ impl Mux {
             runtime.harness_mode = update.runtime.harness_mode;
             runtime.turn_phase = update.runtime.turn_phase;
             runtime.turn_state = update.runtime.turn_state;
-            runtime.last_turn_completed_at = update.runtime.last_turn_completed_at;
+            // A session the agent switched to, as with `/clear` or `/new`,
+            // has no completed turn yet; the agent's latest is still the one
+            // from before.
+            runtime.last_turn_completed_at = update
+                .runtime
+                .last_turn_completed_at
+                .or(runtime.last_turn_completed_at);
             runtime.observed_turn = update.runtime.observed_turn;
             runtime.observer_error = observer_error;
             // Derived from this observation, so that a dialog that closed
@@ -11656,6 +11664,85 @@ mod test {
         assert!(!mux.agy_screen_shows_turn(idle));
         assert!(!mux.withdraw_typed_input_if_agent_working(idle).unwrap());
         assert!(mux.withdraw_typed_input_if_agent_working(working).unwrap());
+    }
+
+    #[test]
+    fn an_agent_keeps_its_latest_completed_turn_in_a_new_session() {
+        let _test_lock = TEST_MUX_LOCK.lock();
+        let _executor = promise::spawn::SimpleExecutor::new();
+        let domain = Arc::new(FakeDomain::new());
+        let mux = Arc::new(Mux::new(Some(Arc::clone(&domain) as Arc<dyn Domain>)));
+        Mux::set_mux(&mux);
+        let _guard = TestMuxGuard;
+        let size = TerminalSize::default();
+        let window_id = *mux.new_empty_window(Some(DEFAULT_WORKSPACE.to_string()), None);
+        let pane = FakePane::new_detected(
+            165,
+            size,
+            domain.id,
+            "claude",
+            "/tmp",
+            "claude",
+            &["claude"],
+        );
+        let pane_id = pane.pane_id();
+        let tab = Arc::new(Tab::new(&size));
+        tab.assign_pane(&pane);
+        mux.add_tab_and_active_pane(&tab).unwrap();
+        mux.add_tab_to_window(&tab, window_id).unwrap();
+        let mut metadata = sample_agent_metadata("cleared");
+        metadata.launch_cmd = "claude".to_string();
+        mux.set_agent_metadata(pane_id, metadata).unwrap();
+
+        let observe = |session: Option<&str>, completed: Option<DateTime<Utc>>| {
+            let mut runtime = mux.agent_runtime_by_pane.read()[&pane_id].clone();
+            runtime.session_path = session.map(str::to_string);
+            runtime.turn_state = crate::agent::AgentTurnState::WaitingOnUser;
+            runtime.last_turn_completed_at = completed;
+            mux.agent_observer_state_by_pane
+                .write()
+                .entry(pane_id)
+                .or_default();
+            mux.apply_agent_observer_update(AgentObserverUpdate {
+                pane_id,
+                generation: 1,
+                process: mux.observed_process(pane_id),
+                runtime,
+                queue_delay: Duration::ZERO,
+                refresh_elapsed: Duration::ZERO,
+                schedule_trailing_refresh: false,
+                observed_stamps: None,
+            });
+            let runtime = mux.agent_runtime_by_pane.read()[&pane_id].clone();
+            (runtime.session_path, runtime.last_turn_completed_at)
+        };
+        let first = Utc::now() - chrono::Duration::hours(1);
+        let second = Utc::now();
+        observe(Some("/tmp/one.jsonl"), Some(first));
+        // Between sessions, and in the new one, until it completes a turn.
+        assert_eq!(observe(None, None), (None, Some(first)));
+        let two = Some("/tmp/two.jsonl".to_string());
+        assert_eq!(observe(two.as_deref(), None), (two.clone(), Some(first)));
+        assert_eq!(observe(two.as_deref(), Some(second)), (two, Some(second)));
+
+        // A managed Codex that switches to a thread without a turn.
+        let mut metadata = (*mux.get_agent_metadata_for_pane(pane_id).unwrap()).clone();
+        metadata.codex_app_server = Some(crate::agent::CodexAppServerSession {
+            thread_id: "one".to_string(),
+            session_id: "one".to_string(),
+            executable: "codex".to_string(),
+            version: "test".to_string(),
+            tui_args: vec![],
+        });
+        mux.agent_metadata_by_pane
+            .write()
+            .insert(pane_id, Arc::new(metadata));
+        mux.rebind_codex_app_server_pane("one", "two", "two", &serde_json::json!({}))
+            .unwrap();
+        assert_eq!(
+            mux.agent_runtime_by_pane.read()[&pane_id].last_turn_completed_at,
+            Some(second)
+        );
     }
 
     #[test]
