@@ -261,6 +261,7 @@ pub struct Mux {
     /// latest input until they get some.
     agent_freeze_started: Mutex<Option<Instant>>,
     agent_attention_seen_at: RwLock<HashMap<PaneId, DateTime<Utc>>>,
+    opencode_panes: Mutex<HashMap<PaneId, OpencodePane>>,
     windows: RwLock<HashMap<WindowId, Window>>,
     default_domain: RwLock<Option<Arc<dyn Domain>>>,
     domains: RwLock<HashMap<DomainId, Arc<dyn Domain>>>,
@@ -848,6 +849,25 @@ fn may_freeze_after_turn(runtime: &AgentRuntimeSnapshot) -> bool {
 /// How long an idle agent must go without input before it is frozen.
 const AGENT_FREEZE_AFTER: Duration = Duration::from_secs(30);
 
+/// Signs of the session an OpenCode pane shows, kept until an observation
+/// finds that session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OpencodePane {
+    /// When the pane's title first changed since it last named the followed
+    /// session.
+    left_at: Option<DateTime<Utc>>,
+    /// The hash of the text Wakterm last submitted, and when.
+    sent: Option<(String, DateTime<Utc>)>,
+    /// The same, kept after it was used, to tell panes sent one text apart.
+    last_sent: Option<(String, DateTime<Utc>)>,
+}
+
+/// How far apart two panes can be sent the same text for either's record of
+/// it to be taken for the other's.
+const SAME_TEXT_SENT_WITHIN: Duration = Duration::from_secs(60);
+
+type OpencodeView = crate::harness::opencode::PaneView;
+
 #[derive(Clone)]
 struct AgentObserverRequest {
     pane_id: PaneId,
@@ -856,6 +876,7 @@ struct AgentObserverRequest {
     metadata: AgentMetadata,
     runtime: AgentRuntimeSnapshot,
     expected_session: Option<ExpectedAgentSession>,
+    opencode_view: Option<OpencodeView>,
     adopted: bool,
     schedule_trailing_refresh: bool,
 }
@@ -919,6 +940,8 @@ struct AgentObserverUpdate {
     /// it read them; None when its session changed during it, or its events
     /// could not be saved, so what it read does not count as read.
     observed_stamps: Option<Vec<(PathBuf, ArtifactStamp)>>,
+    /// The signs that found an OpenCode pane's session, now used up.
+    opencode_settled: Option<OpencodePane>,
 }
 
 #[derive(Default)]
@@ -1532,14 +1555,44 @@ fn run_agent_observer_worker(rx: Receiver<AgentObserverCommand>, event_store: Ag
                 let stamps_before = session_before.as_deref().map(|session| {
                     artifact_stamps(agent_observer_artifact_paths(&runtime.harness, session))
                 });
+                let mut expected_session = request.expected_session;
+                let mut entered_session_at = None;
+                let mut opencode_settled = None;
+                if let (None, Some(view)) = (&expected_session, &request.opencode_view) {
+                    match crate::harness::opencode::shown_session(
+                        crate::harness::opencode::db_path(request.metadata.adopted_pid),
+                        &request.metadata.declared_cwd,
+                        runtime.session_path.as_deref(),
+                        view,
+                    ) {
+                        Ok(Some(session)) => {
+                            entered_session_at = session.entered_at;
+                            opencode_settled = session.shown.then(|| OpencodePane {
+                                left_at: view.left_at,
+                                sent: view.sent.clone(),
+                                last_sent: None,
+                            });
+                            expected_session = Some(ExpectedAgentSession {
+                                harness: AgentHarness::Opencode,
+                                session_id: session.session_id,
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(err) => log::debug!(
+                            "finding the session agent {} shows: {err:#}",
+                            request.metadata.name
+                        ),
+                    }
+                }
                 refresh_runtime_from_harness_with_expected_session(
                     &mut runtime,
                     &request.metadata,
-                    request.expected_session.as_ref(),
+                    expected_session.as_ref(),
                 );
                 if request.adopted {
                     if let Some(writer) = event_writer.as_mut() {
-                        match writer.observe_agent(&request.metadata, &runtime) {
+                        match writer.observe_agent(&request.metadata, &runtime, entered_session_at)
+                        {
                             Ok(Some(update)) => {
                                 apply_agent_event_runtime_update(&mut runtime, update)
                             }
@@ -1577,6 +1630,7 @@ fn run_agent_observer_worker(rx: Receiver<AgentObserverCommand>, event_store: Ag
                     refresh_elapsed,
                     schedule_trailing_refresh: request.schedule_trailing_refresh,
                     observed_stamps,
+                    opencode_settled,
                 };
 
                 promise::spawn::spawn_into_main_thread(async move {
@@ -1594,7 +1648,7 @@ fn run_agent_observer_worker(rx: Receiver<AgentObserverCommand>, event_store: Ag
                 let result = event_writer
                     .as_mut()
                     .context("agent event writer is unavailable")
-                    .and_then(|writer| writer.observe_agent(&metadata, &runtime).map(|_| ()));
+                    .and_then(|writer| writer.observe_agent(&metadata, &runtime, None).map(|_| ()));
                 writer_failed = result.is_err();
                 let _ = result_tx.send(result);
             }
@@ -1898,6 +1952,7 @@ impl Mux {
             codex_steers: Mutex::new(HashMap::new()),
             agent_freeze_started: Mutex::new(None),
             agent_attention_seen_at: RwLock::new(HashMap::new()),
+            opencode_panes: Mutex::new(HashMap::new()),
             windows: RwLock::new(HashMap::new()),
             default_domain: RwLock::new(default_domain),
             domains_by_name: RwLock::new(domains_by_name),
@@ -3084,6 +3139,7 @@ impl Mux {
         self.agent_artifact_watcher.lock().unwatch_pane(pane_id);
         self.agent_observer_state_by_pane.write().remove(&pane_id);
         self.agent_input_by_pane.write().remove(&pane_id);
+        self.opencode_panes.lock().remove(&pane_id);
         self.claude_stale_box_text.write().remove(&pane_id);
         self.agent_attention_seen_at.write().remove(&pane_id);
         crate::session_persistence::request_session_save();
@@ -4157,6 +4213,9 @@ impl Mux {
             .get(&pane_id)
             .copied()
             .unwrap_or_default();
+        let opencode_view = (runtime.harness == AgentHarness::Opencode)
+            .then(|| self.opencode_view(pane_id))
+            .flatten();
         let mut schedule_rate_limited_trailing_refresh = false;
         let request = {
             let mut observer_state_by_pane = self.agent_observer_state_by_pane.write();
@@ -4199,6 +4258,7 @@ impl Mux {
                                     session_id,
                                 })
                         }),
+                    opencode_view,
                     adopted,
                     schedule_trailing_refresh: schedule_trailing_refresh
                         && requires_lossless_observation,
@@ -4228,6 +4288,88 @@ impl Mux {
 
         counter!("mux.agent_observer.refresh.scheduled.rate").increment(1);
         self.dispatch_agent_observer_request(request);
+    }
+
+    /// What the pane's OpenCode shows of its session, for an observation.
+    fn opencode_view(&self, pane_id: PaneId) -> Option<OpencodeView> {
+        let title = self.get_pane(pane_id)?.get_title();
+        let followed_by_others = self
+            .agent_runtime_by_pane
+            .read()
+            .iter()
+            .filter(|(other, runtime)| {
+                **other != pane_id && runtime.alive && runtime.harness == AgentHarness::Opencode
+            })
+            .filter_map(|(_, runtime)| runtime.session_path.clone())
+            .collect();
+        let panes = self.opencode_panes.lock();
+        let pane = panes.get(&pane_id).cloned().unwrap_or_default();
+        // A text also sent to another pane does not tell the two apart.
+        let sent = pane.sent.filter(|(sha256, at)| {
+            !panes.iter().any(|(other, other_pane)| {
+                *other != pane_id
+                    && other_pane
+                        .last_sent
+                        .as_ref()
+                        .is_some_and(|(other_sha256, other_at)| {
+                            other_sha256 == sha256
+                                && (*other_at - *at).abs().to_std().unwrap_or_default()
+                                    < SAME_TEXT_SENT_WITHIN
+                        })
+            })
+        });
+        Some(OpencodeView {
+            title,
+            left_at: pane.left_at,
+            sent,
+            followed_by_others,
+        })
+    }
+
+    fn is_opencode_pane(&self, pane_id: PaneId) -> bool {
+        self.agent_runtime_by_pane
+            .read()
+            .get(&pane_id)
+            .is_some_and(|runtime| runtime.harness == AgentHarness::Opencode)
+    }
+
+    /// Notes that the pane's title changed, which OpenCode does when its
+    /// user goes to another session, and observes the pane now.
+    pub(crate) fn note_opencode_title_change(&self, pane_id: PaneId) {
+        if !self.is_opencode_pane(pane_id) {
+            return;
+        }
+        self.opencode_panes
+            .lock()
+            .entry(pane_id)
+            .or_default()
+            .left_at
+            .get_or_insert_with(Utc::now);
+        self.observe_agent_now(pane_id);
+    }
+
+    /// Notes a text about to be submitted to the pane, which shows up in the
+    /// session its OpenCode shows.
+    pub(crate) fn note_opencode_send(&self, pane_id: PaneId, text: &str) {
+        if self.is_opencode_pane(pane_id) {
+            let sent = Some((crate::agent::message_sha256(text), Utc::now()));
+            let mut panes = self.opencode_panes.lock();
+            let pane = panes.entry(pane_id).or_default();
+            pane.sent = sent.clone();
+            pane.last_sent = sent;
+        }
+    }
+
+    /// Drops the signs an observation used, but not newer ones.
+    fn settle_opencode_pane(&self, pane_id: PaneId, used: &OpencodePane) {
+        if let Some(pane) = self.opencode_panes.lock().get_mut(&pane_id) {
+            if pane.left_at == used.left_at {
+                pane.left_at = None;
+            }
+            if pane.sent == used.sent {
+                pane.sent = None;
+            }
+        }
     }
 
     /// The process an observation of the pane must have been made for: the
@@ -4306,6 +4448,10 @@ impl Mux {
         {
             counter!("mux.agent_observer.refresh.dropped_missing_target.rate").increment(1);
             return;
+        }
+
+        if let Some(used) = &update.opencode_settled {
+            self.settle_opencode_pane(update.pane_id, used);
         }
 
         // Read before locking runtimes, which reading the pane must not nest
@@ -11712,6 +11858,7 @@ mod test {
                 refresh_elapsed: Duration::ZERO,
                 schedule_trailing_refresh: false,
                 observed_stamps: None,
+                opencode_settled: None,
             });
             let runtime = mux.agent_runtime_by_pane.read()[&pane_id].clone();
             (runtime.session_path, runtime.last_turn_completed_at)
@@ -11743,6 +11890,70 @@ mod test {
             mux.agent_runtime_by_pane.read()[&pane_id].last_turn_completed_at,
             Some(second)
         );
+    }
+
+    #[test]
+    fn signs_of_an_opencode_panes_session_last_until_an_observation_uses_them() {
+        let _test_lock = TEST_MUX_LOCK.lock();
+        let _executor = promise::spawn::SimpleExecutor::new();
+        let domain = Arc::new(FakeDomain::new());
+        let mux = Arc::new(Mux::new(Some(Arc::clone(&domain) as Arc<dyn Domain>)));
+        Mux::set_mux(&mux);
+        let _guard = TestMuxGuard;
+        let size = TerminalSize::default();
+        let window_id = *mux.new_empty_window(Some(DEFAULT_WORKSPACE.to_string()), None);
+        let add = |id: PaneId, name: &str| {
+            let pane =
+                FakePane::new_detected(id, size, domain.id, "OC | One", "/tmp", name, &[name]);
+            let tab = Arc::new(Tab::new(&size));
+            tab.assign_pane(&pane);
+            mux.add_tab_and_active_pane(&tab).unwrap();
+            mux.add_tab_to_window(&tab, window_id).unwrap();
+            let mut metadata = sample_agent_metadata(&format!("agent-{id}"));
+            metadata.launch_cmd = name.to_string();
+            mux.set_agent_metadata(id, metadata).unwrap();
+            id
+        };
+        let (one, two, claude) = (
+            add(191, "opencode"),
+            add(192, "opencode"),
+            add(193, "claude"),
+        );
+
+        mux.note_opencode_title_change(one);
+        let left_at = mux.opencode_view(one).unwrap().left_at;
+        assert!(left_at.is_some());
+        // The first change is when the pane left its session.
+        mux.note_opencode_title_change(one);
+        assert_eq!(mux.opencode_view(one).unwrap().left_at, left_at);
+        mux.note_opencode_send(one, "hello");
+        let view = mux.opencode_view(one).unwrap();
+        assert_eq!(view.title, "OC | One");
+        assert_eq!(
+            view.sent.as_ref().unwrap().0,
+            crate::agent::message_sha256("hello")
+        );
+
+        // A newer send outlives an observation that used the older one.
+        let used = mux.opencode_panes.lock()[&one].clone();
+        mux.note_opencode_send(one, "again");
+        mux.settle_opencode_pane(one, &used);
+        let view = mux.opencode_view(one).unwrap();
+        assert_eq!(view.left_at, None);
+        assert_eq!(
+            view.sent.as_ref().unwrap().0,
+            crate::agent::message_sha256("again")
+        );
+
+        // The same text sent to both, even once used, tells neither apart.
+        mux.note_opencode_send(two, "again");
+        let used = mux.opencode_panes.lock()[&two].clone();
+        mux.settle_opencode_pane(two, &used);
+        assert_eq!(mux.opencode_view(one).unwrap().sent, None);
+
+        mux.note_opencode_title_change(claude);
+        mux.note_opencode_send(claude, "hello");
+        assert!(!mux.opencode_panes.lock().contains_key(&claude));
     }
 
     #[test]
@@ -11810,6 +12021,7 @@ mod test {
                 refresh_elapsed: Duration::ZERO,
                 schedule_trailing_refresh: false,
                 observed_stamps: None,
+                opencode_settled: None,
             });
             mux.agent_runtime_by_pane.read()[&pane_id].clone()
         };
@@ -11994,6 +12206,7 @@ mod test {
                 refresh_elapsed: Duration::ZERO,
                 schedule_trailing_refresh: false,
                 observed_stamps: None,
+                opencode_settled: None,
             });
             mux.agent_runtime_by_pane.read()[&pane_id].clone()
         };
@@ -12240,6 +12453,7 @@ mod test {
                 refresh_elapsed: Duration::ZERO,
                 schedule_trailing_refresh: false,
                 observed_stamps: None,
+                opencode_settled: None,
             });
             mux.agent_runtime_by_pane.read()[&pane_id].clone()
         };
@@ -12318,6 +12532,7 @@ mod test {
                 refresh_elapsed: Duration::ZERO,
                 schedule_trailing_refresh: false,
                 observed_stamps: None,
+                opencode_settled: None,
             });
             mux.agent_runtime_by_pane
                 .read()
@@ -12417,6 +12632,7 @@ mod test {
             refresh_elapsed: Duration::ZERO,
             schedule_trailing_refresh: false,
             observed_stamps: None,
+            opencode_settled: None,
         });
 
         assert_eq!(*title_changes.lock(), 1);
@@ -12695,7 +12911,7 @@ mod test {
         mux.agent_event_store
             .writer()
             .unwrap()
-            .observe_agent(&metadata, &runtime)
+            .observe_agent(&metadata, &runtime, None)
             .unwrap();
         let baseline = mux.agent_event_store.latest_sequence();
         mux.agent_observer_state_by_pane
@@ -13426,6 +13642,7 @@ mod test {
             refresh_elapsed: Duration::ZERO,
             schedule_trailing_refresh: false,
             observed_stamps: None,
+            opencode_settled: None,
         };
 
         mux.apply_agent_observer_update(update);
@@ -13448,6 +13665,7 @@ mod test {
             refresh_elapsed: Duration::ZERO,
             schedule_trailing_refresh: false,
             observed_stamps: None,
+            opencode_settled: None,
         });
 
         assert!(mux.get_agent_metadata_for_pane(pane_id).is_some());
@@ -13535,6 +13753,7 @@ mod test {
             refresh_elapsed: Duration::ZERO,
             schedule_trailing_refresh: false,
             observed_stamps: None,
+            opencode_settled: None,
         });
 
         assert!(mux.get_agent_metadata_for_pane(pane_id).is_none());
@@ -13587,6 +13806,7 @@ mod test {
             refresh_elapsed: Duration::ZERO,
             schedule_trailing_refresh: false,
             observed_stamps: None,
+            opencode_settled: None,
         });
 
         assert!(mux.get_agent_metadata_for_pane(pane_id).is_none());
@@ -14234,6 +14454,7 @@ mod test {
                 refresh_elapsed: Duration::ZERO,
                 schedule_trailing_refresh: false,
                 observed_stamps: None,
+                opencode_settled: None,
             });
 
             let metadata = mux
@@ -15332,6 +15553,7 @@ mod test {
             refresh_elapsed: Duration::ZERO,
             schedule_trailing_refresh: false,
             observed_stamps: None,
+            opencode_settled: None,
         });
         assert_eq!(
             mux.agent_runtime_by_pane.read()[&pane_id]
@@ -15362,6 +15584,7 @@ mod test {
                 refresh_elapsed: Duration::ZERO,
                 schedule_trailing_refresh: false,
                 observed_stamps: None,
+                opencode_settled: None,
             });
             assert_eq!(
                 mux.agent_runtime_by_pane.read()[&pane_id].last_progress_at,
@@ -15382,6 +15605,7 @@ mod test {
             refresh_elapsed: Duration::ZERO,
             schedule_trailing_refresh: false,
             observed_stamps: None,
+            opencode_settled: None,
         });
         assert_eq!(
             mux.agent_runtime_by_pane.read()[&pane_id]
@@ -15487,7 +15711,7 @@ mod test {
         .unwrap();
 
         let mut writer = mux.agent_event_store.writer().unwrap();
-        writer.observe_agent(&metadata, &running).unwrap();
+        writer.observe_agent(&metadata, &running, None).unwrap();
         let baseline = mux.agent_event_store.latest_sequence();
 
         session_file
@@ -15502,7 +15726,7 @@ mod test {
         session_file.sync_data().unwrap();
 
         let update = writer
-            .observe_agent(&metadata, &running)
+            .observe_agent(&metadata, &running, None)
             .unwrap()
             .expect("durable provider transition");
         assert!(mux
@@ -15531,6 +15755,7 @@ mod test {
             refresh_elapsed: Duration::ZERO,
             schedule_trailing_refresh: false,
             observed_stamps: None,
+            opencode_settled: None,
         });
 
         let catalog_agent = mux
@@ -18266,6 +18491,7 @@ mod test {
             refresh_elapsed: Duration::ZERO,
             schedule_trailing_refresh: false,
             observed_stamps: None,
+            opencode_settled: None,
         });
 
         let runtime = mux.agent_runtime_by_pane.read()[&pane_id].clone();

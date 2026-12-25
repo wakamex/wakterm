@@ -675,6 +675,7 @@ impl Mux {
             .get_pane(candidate.pane_id)
             .with_context(|| format!("target pane {} disappeared", candidate.pane_id))?;
         self.note_codex_steer(candidate.pane_id);
+        self.note_opencode_send(candidate.pane_id, &candidate.request.prompt);
         pane.writer().write_all(b"\r")?;
         self.mark_agent_prompt_submitted(candidate.pane_id);
         Ok(())

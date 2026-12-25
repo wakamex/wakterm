@@ -1127,6 +1127,7 @@ impl AlertHandler for LocalPaneNotifHandler {
                             window.set_title(title);
                         }
                     }
+                    mux.note_opencode_title_change(pane_id);
                 }
                 Alert::TabTitleChanged(title) => {
                     if let Some((_domain, _window_id, tab_id)) = mux.resolve_pane_id(pane_id) {

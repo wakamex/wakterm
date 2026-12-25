@@ -227,7 +227,9 @@ other thinking block is private reasoning and is not reported, even if it holds
 text. Claude can persist separate thinking and text
 records with `end_turn` on both; only the user-visible text record produces the
 turn final. Gemini messages with `toolCalls` are intermediate assistant output,
-not finals. OpenCode finals use the provider completion timestamp and never the
+not finals. When an OpenCode pane goes to another session, its
+events continue from the moment it left the previous one, and what the new
+session held before is not reported. OpenCode finals use the provider completion timestamp and never the
 earlier assistant-message creation time. Explicit Claude and Gemini provider
 errors emit `observer_failure`; they do not synthesize a terminal outcome.
 

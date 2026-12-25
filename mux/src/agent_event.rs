@@ -501,7 +501,7 @@ impl AgentEventStore {
     ) -> anyhow::Result<()> {
         let result = (|| {
             let mut writer = self.writer()?;
-            writer.observe_agent(metadata, runtime).map(|_| ())
+            writer.observe_agent(metadata, runtime, None).map(|_| ())
         })();
         self.live.store(result.is_ok(), Ordering::Release);
         result
@@ -512,6 +512,7 @@ impl AgentEventStore {
         conn: &mut Connection,
         metadata: &AgentMetadata,
         runtime: &AgentRuntimeSnapshot,
+        entered_session_at: Option<DateTime<Utc>>,
     ) -> anyhow::Result<Option<AgentEventRuntimeUpdate>> {
         let Some(current_incarnation) = incarnation_id(metadata) else {
             return Ok(None);
@@ -605,6 +606,7 @@ impl AgentEventStore {
                     session_path,
                     state.cursor.clone(),
                     metadata,
+                    entered_session_at,
                 ) {
                     Ok(mut projected) => {
                         // A session followed for the first time is read from
@@ -1105,15 +1107,19 @@ fn read_page_from_snapshot(
 }
 
 impl AgentEventWriter {
+    /// Records what the agent's session gained since the last observation.
+    /// `entered_session_at` is when the agent switched to the session, where
+    /// that is known apart from the session's records, as for OpenCode.
     pub(crate) fn observe_agent(
         &mut self,
         metadata: &AgentMetadata,
         runtime: &AgentRuntimeSnapshot,
+        entered_session_at: Option<DateTime<Utc>>,
     ) -> anyhow::Result<Option<AgentEventRuntimeUpdate>> {
         let _blocking = crate::main_thread_blocking::blocking("writing agent events");
-        let result = self
-            .store
-            .observe_agent_inner(&mut self.conn, metadata, runtime);
+        let result =
+            self.store
+                .observe_agent_inner(&mut self.conn, metadata, runtime, entered_session_at);
         self.store.live.store(result.is_ok(), Ordering::Release);
         result
     }
@@ -1141,7 +1147,7 @@ impl AgentEventWriter {
         let _blocking = crate::main_thread_blocking::blocking("writing agent events");
         let result = (|| {
             self.store
-                .observe_agent_inner(&mut self.conn, metadata, runtime)?;
+                .observe_agent_inner(&mut self.conn, metadata, runtime, None)?;
             self.store.record_codex_app_server_notification_inner(
                 &mut self.conn,
                 metadata,
@@ -2036,6 +2042,7 @@ fn project_provider_events(
     session_path: &str,
     cursor: Option<ProviderCursor>,
     metadata: &AgentMetadata,
+    entered_session_at: Option<DateTime<Utc>>,
 ) -> anyhow::Result<ProjectedEvents> {
     match harness {
         AgentHarness::Agy => {
@@ -2051,7 +2058,9 @@ fn project_provider_events(
         AgentHarness::Codex => project_codex(Path::new(session_path), cursor),
         AgentHarness::Claude => project_claude(Path::new(session_path), cursor, metadata),
         AgentHarness::Gemini => project_gemini(Path::new(session_path), cursor),
-        AgentHarness::Opencode | AgentHarness::Zcode => project_opencode(session_path, cursor),
+        AgentHarness::Opencode | AgentHarness::Zcode => {
+            project_opencode(session_path, cursor, entered_session_at)
+        }
         AgentHarness::Devin => {
             let failures = crate::harness::devin::parse_session_url(session_path)
                 .map(|(db_path, _)| {
@@ -3317,12 +3326,13 @@ fn project_gemini(path: &Path, cursor: Option<ProviderCursor>) -> anyhow::Result
 fn project_opencode(
     session_path: &str,
     cursor: Option<ProviderCursor>,
+    entered_at: Option<DateTime<Utc>>,
 ) -> anyhow::Result<ProjectedEvents> {
     let cursor = match cursor {
         Some(ProviderCursor::Opencode(cursor)) => Some(cursor),
         _ => None,
     };
-    let (cursor, events) = crate::harness::opencode::project(session_path, cursor)?;
+    let (cursor, events) = crate::harness::opencode::project(session_path, cursor, entered_at)?;
     Ok(ProjectedEvents {
         cursor: ProviderCursor::Opencode(cursor),
         events,
@@ -3996,7 +4006,7 @@ mod tests {
             last_part_id: None,
             last_final_message_rowid: 0,
         });
-        let projected = project_opencode(&session_path, Some(from_start)).unwrap();
+        let projected = project_opencode(&session_path, Some(from_start), None).unwrap();
         let count = |kind| {
             projected
                 .events
@@ -4147,11 +4157,11 @@ mod tests {
         );
         let mut writer = store.writer().unwrap();
 
-        writer.observe_agent(&metadata, &runtime).unwrap();
+        writer.observe_agent(&metadata, &runtime, None).unwrap();
         let changes_after_first_observation = writer.conn.total_changes();
         assert!(wal.exists());
 
-        writer.observe_agent(&metadata, &runtime).unwrap();
+        writer.observe_agent(&metadata, &runtime, None).unwrap();
         assert_eq!(writer.conn.total_changes(), changes_after_first_observation);
         assert!(wal.exists());
     }
@@ -4168,7 +4178,7 @@ mod tests {
             "/tmp/unused-session".to_string(),
         );
         let mut writer = store.writer().unwrap();
-        writer.observe_agent(&metadata, &runtime).unwrap();
+        writer.observe_agent(&metadata, &runtime, None).unwrap();
         let first = store.read_page(0, 100).unwrap();
         let after = first.next_after_sequence.unwrap();
 
@@ -4195,7 +4205,7 @@ mod tests {
             "/tmp/unused-session".to_string(),
         );
         let mut writer = store.writer().unwrap();
-        writer.observe_agent(&metadata, &runtime).unwrap();
+        writer.observe_agent(&metadata, &runtime, None).unwrap();
 
         let reader = connect_reader(&path).unwrap();
         let tx = reader.unchecked_transaction().unwrap();
@@ -4229,7 +4239,7 @@ mod tests {
             "/tmp/unused-session".to_string(),
         );
         let mut writer = store.writer().unwrap();
-        writer.observe_agent(&metadata, &runtime).unwrap();
+        writer.observe_agent(&metadata, &runtime, None).unwrap();
         let after = store.latest_sequence();
         let ready = Arc::new(std::sync::Barrier::new(5));
         let readers = (0..4)
@@ -4333,7 +4343,7 @@ mod tests {
         );
         let incarnation = crate::agent_admission::incarnation_id(&metadata).unwrap();
         let mut writer = store.writer().unwrap();
-        writer.observe_agent(&metadata, &runtime).unwrap();
+        writer.observe_agent(&metadata, &runtime, None).unwrap();
         let work = crate::agent::message_sha256("work");
         let wait_for = |after: u64, agent_id: &str, incarnation_id: &str, sha256: &str| {
             promise::spawn::block_on(store.wait_for_input(
@@ -4362,7 +4372,7 @@ mod tests {
                 "{\"ordinal\":2,\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"work\"}]}}\n"
             ),
         );
-        writer.observe_agent(&metadata, &runtime).unwrap();
+        writer.observe_agent(&metadata, &runtime, None).unwrap();
         assert!(wait(before_write, &metadata.agent_id, &incarnation, short));
         assert!(!wait(
             before_write,
@@ -4421,7 +4431,7 @@ mod tests {
                 "{\"ordinal\":5,\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"more\"}]}}\n"
             ),
         );
-        writer.observe_agent(&metadata, &runtime).unwrap();
+        writer.observe_agent(&metadata, &runtime, None).unwrap();
         assert!(waiter.join().unwrap());
     }
 
@@ -6310,12 +6320,12 @@ mod tests {
             session.to_string_lossy().into(),
         );
         let mut writer = store.writer().unwrap();
-        writer.observe_agent(&metadata, &runtime).unwrap();
+        writer.observe_agent(&metadata, &runtime, None).unwrap();
         append(
             &session,
             "{\"type\":\"user\",\"uuid\":\"turn-paused\",\"sessionId\":\"session-claude\",\"timestamp\":\"2026-10-11T04:05:00Z\",\"message\":{\"content\":\"work\"}}\n",
         );
-        writer.observe_agent(&metadata, &runtime).unwrap();
+        writer.observe_agent(&metadata, &runtime, None).unwrap();
         let after = store.latest_sequence();
 
         let menu = crate::claude_menu::ClaudeMenu {
@@ -6374,9 +6384,9 @@ mod tests {
             crate::harness::devin::session_url(&db, "almondine-continent"),
         );
         let mut writer = store.writer().unwrap();
-        writer.observe_agent(&metadata, &runtime).unwrap();
+        writer.observe_agent(&metadata, &runtime, None).unwrap();
         fixture.user("u1", "Run `mkdir d1`");
-        writer.observe_agent(&metadata, &runtime).unwrap();
+        writer.observe_agent(&metadata, &runtime, None).unwrap();
         let after = store.latest_sequence();
 
         let prompt = crate::harness::devin::prompt::DevinPrompt {
@@ -7536,7 +7546,7 @@ mod tests {
         store.start_runtime_epoch().unwrap();
         let (metadata, runtime) = managed_codex_agent("thread-cut");
         let mut writer = store.writer().unwrap();
-        writer.observe_agent(&metadata, &runtime).unwrap();
+        writer.observe_agent(&metadata, &runtime, None).unwrap();
         for message in [
             codex_turn("turn/started", "thread-cut", "turn-done"),
             codex_turn("turn/completed", "thread-cut", "turn-done"),
@@ -7572,7 +7582,7 @@ mod tests {
         resumed.codex_app_server.as_mut().unwrap().session_id = "session-resumed".into();
         assert_ne!(incarnation_id(&resumed), incarnation_id(&metadata));
         let mut writer = restarted.writer().unwrap();
-        writer.observe_agent(&resumed, &runtime).unwrap();
+        writer.observe_agent(&resumed, &runtime, None).unwrap();
         for message in [
             codex_turn("turn/started", "thread-cut", "turn-cut"),
             codex_turn("turn/completed", "thread-cut", "turn-cut"),
@@ -8113,8 +8123,10 @@ mod tests {
         let (metadata, mut runtime) = managed_codex_agent("thread-exit");
         let (closed, closed_runtime) = managed_codex_agent("thread-closed");
         let mut writer = store.writer().unwrap();
-        writer.observe_agent(&metadata, &runtime).unwrap();
-        writer.observe_agent(&closed, &closed_runtime).unwrap();
+        writer.observe_agent(&metadata, &runtime, None).unwrap();
+        writer
+            .observe_agent(&closed, &closed_runtime, None)
+            .unwrap();
         writer
             .observe_codex_app_server_notification(
                 &metadata,
@@ -8131,12 +8143,12 @@ mod tests {
             .unwrap();
 
         runtime.alive = false;
-        writer.observe_agent(&metadata, &runtime).unwrap();
+        writer.observe_agent(&metadata, &runtime, None).unwrap();
         writer
             .record_unavailable(&closed, Utc::now(), "metadata_cleared")
             .unwrap();
         // Observing the dead process again adds nothing.
-        writer.observe_agent(&metadata, &runtime).unwrap();
+        writer.observe_agent(&metadata, &runtime, None).unwrap();
 
         let reason = Some("ended_with_agent".to_string());
         assert_eq!(

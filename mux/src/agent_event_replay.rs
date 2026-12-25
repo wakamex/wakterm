@@ -518,7 +518,7 @@ fn replay_opencode(harness: AgentHarness) -> Tally {
             .flatten()
             .collect::<Vec<_>>();
         let session_path = crate::harness::opencode::encode_session_path(&db_path, &session_id);
-        let Ok(start) = project_opencode(&session_path, None) else {
+        let Ok(start) = project_opencode(&session_path, None, None) else {
             continue;
         };
         let mut cursor = start.cursor;
@@ -537,7 +537,7 @@ fn replay_opencode(harness: AgentHarness) -> Tally {
                 params![message_id],
             )
             .unwrap();
-            let Ok(step) = project_opencode(&session_path, Some(cursor.clone())) else {
+            let Ok(step) = project_opencode(&session_path, Some(cursor.clone()), None) else {
                 continue;
             };
             projected.apply(&step.events);

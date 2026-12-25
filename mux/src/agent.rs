@@ -6286,7 +6286,7 @@ mod test {
         let incarnation = crate::agent_admission::incarnation_id(&metadata).unwrap();
         let mut runtime = AgentRuntimeSnapshot::new(&metadata);
         refreshed(&mut runtime);
-        writer.observe_agent(&metadata, &runtime).unwrap();
+        writer.observe_agent(&metadata, &runtime, None).unwrap();
         let prompt = "[Panetone cross-agent message]\nsummarize the logs";
         let request = |runtime: &AgentRuntimeSnapshot| {
             let mut request = AgentRequest::new(
@@ -6309,7 +6309,7 @@ mod test {
         // One mux observation pass, then one request reconcile pass.
         let mut observe = |runtime: &mut AgentRuntimeSnapshot, request: &mut AgentRequest| {
             refreshed(runtime);
-            writer.observe_agent(&metadata, runtime).unwrap();
+            writer.observe_agent(&metadata, runtime, None).unwrap();
             request.reconcile(Some(&metadata), Some(runtime), Utc::now());
             let page = store
                 .read_page(request.reconciled_event_sequence, 256)

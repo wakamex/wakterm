@@ -189,6 +189,174 @@ pub(crate) fn observe(
     read_last_observation(&connection, &db_path, &session_id, updated_after)
 }
 
+/// What Wakterm knows of the session a pane's OpenCode shows, beyond the
+/// session it was seen in before.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PaneView {
+    pub title: String,
+    /// When the pane's title first changed since it last named the followed
+    /// session.
+    pub left_at: Option<DateTime<Utc>>,
+    /// The hash of the text Wakterm last submitted to the pane, and when.
+    pub sent: Option<(String, DateTime<Utc>)>,
+    /// The sessions other live agents follow.
+    pub followed_by_others: Vec<String>,
+}
+
+/// The session a pane's OpenCode shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ShownSession {
+    pub session_id: String,
+    /// When the pane entered it, if it just replaced the followed session.
+    pub entered_at: Option<DateTime<Utc>>,
+    /// Whether the pane's title or the sent text shows it, rather than
+    /// nothing showing another.
+    pub shown: bool,
+}
+
+/// How long after Wakterm submits a text a user message that holds it can be
+/// that text.
+const SENT_TEXT_WINDOW_MS: i64 = 60_000;
+
+/// The title OpenCode 1.19.3 gives its terminal in a session: none of its
+/// own while the session has its default title, and the first 37 characters
+/// of a title longer than 40.
+fn terminal_title(session_title: &str) -> Option<String> {
+    let is_default = ["New session - ", "Child session - "]
+        .iter()
+        .filter_map(|prefix| session_title.strip_prefix(prefix))
+        .any(|rest| DateTime::parse_from_rfc3339(rest).is_ok());
+    if is_default {
+        return None;
+    }
+    let units = session_title.encode_utf16().collect::<Vec<_>>();
+    Some(if units.len() > 40 {
+        format!("OC | {}\u{2026}", String::from_utf16_lossy(&units[..37]))
+    } else {
+        format!("OC | {session_title}")
+    })
+}
+
+/// The session the pane's OpenCode shows, which its user can change at any
+/// time. OpenCode sets its terminal's title from the session it shows, so a
+/// title only one session of the project has names it. Where the title names
+/// none, as when the user turned titles off, or several, the session that
+/// recorded the text Wakterm just submitted to the pane is the one. Failing
+/// both, the pane is still in the followed session.
+pub(crate) fn shown_session(
+    db_path: Option<PathBuf>,
+    cwd: &str,
+    followed: Option<&str>,
+    view: &PaneView,
+) -> anyhow::Result<Option<ShownSession>> {
+    let _blocking = crate::main_thread_blocking::blocking("reading an OpenCode session database");
+    let Some(db_path) = db_path.filter(|path| path.is_file()) else {
+        return Ok(None);
+    };
+    let session_of = |path: &str| {
+        parse_session_path(path)
+            .filter(|(path, _)| *path == db_path)
+            .map(|(_, session_id)| session_id)
+    };
+    let followed = followed.and_then(session_of);
+    let others = view
+        .followed_by_others
+        .iter()
+        .filter_map(|path| session_of(path))
+        .collect::<Vec<_>>();
+    let connection =
+        Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(std::time::Duration::from_secs(2))?;
+
+    // The project's own sessions, without those of subagents, which OpenCode
+    // can show in the pane while the user stays in their parent.
+    let mut sessions = Vec::<(String, String, i64)>::new();
+    for directory in cwd_lookup_variants(cwd) {
+        let mut stmt = connection.prepare(
+            "SELECT id, title, time_updated FROM session
+             WHERE parent_id IS NULL
+               AND project_id IN (SELECT project_id FROM session WHERE directory = ?1)",
+        )?;
+        for row in stmt.query_map(params![directory], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })? {
+            let row = row?;
+            if !sessions.contains(&row) {
+                sessions.push(row);
+            }
+        }
+    }
+
+    let is_followed = |session_id: &String| followed.as_ref() == Some(session_id);
+    let stays = |shown: bool| {
+        followed.clone().map(|session_id| ShownSession {
+            session_id,
+            entered_at: None,
+            shown,
+        })
+    };
+    let titled = sessions
+        .iter()
+        .filter(|(_, title, _)| terminal_title(title).as_ref() == Some(&view.title))
+        .map(|(session_id, _, _)| session_id)
+        .collect::<Vec<_>>();
+    if titled.iter().any(|session_id| is_followed(session_id)) {
+        return Ok(stays(true));
+    }
+    if let [session_id] = titled[..] {
+        if others.contains(session_id) {
+            return Ok(stays(false));
+        }
+        return Ok(Some(ShownSession {
+            session_id: session_id.clone(),
+            entered_at: view.left_at,
+            shown: true,
+        }));
+    }
+
+    let Some((sent_sha256, sent_at)) = &view.sent else {
+        return Ok(stays(false));
+    };
+    let sent_millis = sent_at.timestamp_millis();
+    let mut recorded_in = Vec::new();
+    for (session_id, _, _) in sessions
+        .iter()
+        .filter(|(_, _, updated)| *updated >= sent_millis)
+    {
+        let mut stmt = connection.prepare(
+            "SELECT id, data FROM message
+             WHERE session_id = ?1 AND time_created BETWEEN ?2 AND ?3",
+        )?;
+        let messages = stmt
+            .query_map(
+                params![session_id, sent_millis, sent_millis + SENT_TEXT_WINDOW_MS],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (message_id, data) in messages {
+            if starts_turn(&serde_json::from_str(&data)?)
+                && user_text(&connection, &message_id)?
+                    .is_some_and(|text| crate::agent::message_sha256(&text) == *sent_sha256)
+            {
+                recorded_in.push(session_id);
+                break;
+            }
+        }
+    }
+    if recorded_in.iter().any(|session_id| is_followed(session_id)) {
+        return Ok(stays(true));
+    }
+    recorded_in.retain(|session_id| !others.contains(session_id));
+    Ok(match recorded_in[..] {
+        [session_id] => Some(ShownSession {
+            session_id: session_id.clone(),
+            entered_at: Some(view.left_at.map_or(*sent_at, |left| left.min(*sent_at))),
+            shown: true,
+        }),
+        _ => stays(false),
+    })
+}
+
 pub(crate) fn describe_pending(
     harness: &AgentHarness,
     pid: Option<u32>,
@@ -492,15 +660,20 @@ fn has_later_message(conn: &Connection, session_id: &str, rowid: i64) -> anyhow:
         .is_some())
 }
 
+/// Reports what the session gained since `cursor`. A session that replaced
+/// the cursor's is reported from `entered_at`, when the pane entered it, so
+/// what it held before is not reported as new; without that time, from its
+/// end.
 pub(crate) fn project(
     session_path: &str,
     cursor: Option<Cursor>,
+    entered_at: Option<DateTime<Utc>>,
 ) -> anyhow::Result<(Cursor, Vec<PendingEvent>)> {
     let (db_path, source_id) = parse_session_path(session_path)
         .with_context(|| format!("{session_path} does not name an OpenCode session"))?;
     let conn = Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(std::time::Duration::from_secs(2))?;
-    let maxima = maxima(&conn, &source_id)?;
+    let maxima = maxima_before(&conn, &source_id, None)?;
     let (message_max, part_max, final_message_max) = &maxima;
     let baseline_identity = digest(
         format!(
@@ -513,9 +686,29 @@ pub(crate) fn project(
         )
         .as_bytes(),
     );
-    let mut cursor = match cursor {
-        Some(cursor) if cursor.source_id == source_id => cursor,
-        Some(_) => {
+    let mut events = Vec::new();
+    let mut cursor = match (cursor, entered_at) {
+        (Some(cursor), _) if cursor.source_id == source_id => cursor,
+        (Some(_), Some(entered_at)) => {
+            let (message, part, final_message) =
+                maxima_before(&conn, &source_id, Some(entered_at))?;
+            events.push(observer_failure(
+                format!("opencode:{source_id}:baseline-reset:{baseline_identity}"),
+                Utc::now(),
+                None,
+                "confirmed OpenCode provider session changed; the new session is reported from \
+                 when the pane entered it",
+            ));
+            Cursor {
+                source_id: source_id.clone(),
+                last_message_rowid: message.0,
+                last_message_id: message.1,
+                last_part_rowid: part.0,
+                last_part_id: part.1,
+                last_final_message_rowid: final_message,
+            }
+        }
+        (Some(_), None) => {
             let detail =
                 "confirmed OpenCode provider session changed; a new tail baseline was armed";
             return Ok((
@@ -535,7 +728,7 @@ pub(crate) fn project(
                 )],
             ));
         }
-        None => {
+        (None, _) => {
             return Ok((
                 Cursor {
                     source_id,
@@ -568,7 +761,6 @@ pub(crate) fn project(
             )],
         ));
     }
-    let mut events = Vec::new();
     {
         let mut stmt = conn.prepare(
             "SELECT rowid, id, time_created, data FROM message
@@ -790,22 +982,28 @@ pub(crate) fn project(
     Ok((cursor, events))
 }
 
-fn maxima(
+/// The session's last message and part, by row, and its last finished reply,
+/// counting only those from before `before` when it is given.
+fn maxima_before(
     conn: &Connection,
     session_id: &str,
+    before: Option<DateTime<Utc>>,
 ) -> anyhow::Result<((i64, Option<String>), (i64, Option<String>), i64)> {
+    let before = before.map_or(i64::MAX, |before| before.timestamp_millis());
     let message = conn
         .query_row(
-            "SELECT rowid, id FROM message WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1",
-            params![session_id],
+            "SELECT rowid, id FROM message WHERE session_id = ?1 AND time_created < ?2
+             ORDER BY rowid DESC LIMIT 1",
+            params![session_id, before],
             |row| Ok((row.get(0)?, Some(row.get(1)?))),
         )
         .optional()?
         .unwrap_or((0, None));
     let part = conn
         .query_row(
-            "SELECT rowid, id FROM part WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1",
-            params![session_id],
+            "SELECT rowid, id FROM part WHERE session_id = ?1 AND time_created < ?2
+             ORDER BY rowid DESC LIMIT 1",
+            params![session_id, before],
             |row| Ok((row.get(0)?, Some(row.get(1)?))),
         )
         .optional()?
@@ -814,8 +1012,9 @@ fn maxima(
         "SELECT COALESCE(MAX(rowid), 0) FROM message
          WHERE session_id = ?1 AND json_extract(data, '$.role') = 'assistant'
            AND (json_extract(data, '$.finish') = 'stop'
-                OR json_extract(data, '$.error') IS NOT NULL)",
-        params![session_id],
+                OR json_extract(data, '$.error') IS NOT NULL)
+           AND COALESCE(json_extract(data, '$.time.completed'), time_created) < ?2",
+        params![session_id, before],
         |row| row.get(0),
     )?;
     Ok((message, part, final_message))
@@ -858,6 +1057,189 @@ mod test {
     use super::*;
     use wakterm_term::color::SrgbaTuple;
     use wakterm_term::{Cell, CellAttributes};
+
+    /// A database with OpenCode 1.19.3's tables, as far as Wakterm reads them.
+    fn database() -> (tempfile::TempDir, PathBuf, Connection) {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("opencode.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
+                 parent_id TEXT, directory TEXT NOT NULL, title TEXT NOT NULL,
+                 time_updated INTEGER NOT NULL);
+             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                 time_created INTEGER NOT NULL, data TEXT NOT NULL);
+             CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL,
+                 session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL);",
+        )
+        .unwrap();
+        (temp, path, conn)
+    }
+
+    fn add_session(conn: &Connection, id: &str, parent: Option<&str>, title: &str) {
+        conn.execute(
+            "INSERT INTO session VALUES (?1, 'project', ?2, '/code/gsui', ?3, 0)",
+            params![id, parent, title],
+        )
+        .unwrap();
+    }
+
+    /// A user message and, unless `reply` is empty, the reply that ends its
+    /// turn, both at `at`.
+    fn add_turn(conn: &Connection, session: &str, id: &str, at: i64, text: &str, reply: &str) {
+        let add = |id: String, data: Value, text: &str| {
+            conn.execute(
+                "INSERT INTO message VALUES (?1, ?2, ?3, ?4)",
+                params![id, session, at, data.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO part VALUES ('part-' || ?1, ?1, ?2, ?3, ?4)",
+                params![
+                    id,
+                    session,
+                    at,
+                    serde_json::json!({"type": "text", "text": text, "time": {"end": at}})
+                        .to_string()
+                ],
+            )
+            .unwrap();
+        };
+        add(id.to_string(), serde_json::json!({"role": "user"}), text);
+        if !reply.is_empty() {
+            add(
+                format!("{id}-reply"),
+                serde_json::json!({"role": "assistant", "parentID": id, "finish": "stop",
+                    "time": {"completed": at}}),
+                reply,
+            );
+        }
+        conn.execute(
+            "UPDATE session SET time_updated = ?2 WHERE id = ?1",
+            params![session, at],
+        )
+        .unwrap();
+    }
+
+    fn at(millis: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp_millis(millis).unwrap()
+    }
+
+    #[test]
+    fn terminal_titles_are_those_opencode_sets() {
+        let title = |title: &str| terminal_title(title);
+        assert_eq!(title("New session - 2026-12-24T19:05:57.842Z"), None);
+        assert_eq!(title("Short").as_deref(), Some("OC | Short"));
+        let forty = "a".repeat(40);
+        assert_eq!(title(&forty), Some(format!("OC | {forty}")));
+        assert_eq!(
+            title(&"a".repeat(41)),
+            Some(format!("OC | {}\u{2026}", "a".repeat(37)))
+        );
+    }
+
+    #[test]
+    fn a_pane_is_in_the_session_its_title_or_sent_text_shows() {
+        let (_temp, path, conn) = database();
+        add_session(&conn, "one", None, "First");
+        add_session(&conn, "two", None, "Second");
+        add_session(&conn, "same-a", None, "Twin");
+        add_session(&conn, "same-b", None, "Twin");
+        add_session(
+            &conn,
+            "fresh",
+            None,
+            "New session - 2026-12-24T19:05:57.842Z",
+        );
+        add_session(&conn, "child", Some("one"), "Explore");
+        let session_path = |id: &str| encode_session_path(&path, id);
+        let shown = |title: &str, sent: Option<(&str, i64)>, others: &[&str]| {
+            let view = PaneView {
+                title: title.to_string(),
+                left_at: Some(at(1_000)),
+                sent: sent.map(|(text, millis)| (crate::agent::message_sha256(text), at(millis))),
+                followed_by_others: others.iter().map(|id| session_path(id)).collect(),
+            };
+            let session = shown_session(
+                Some(path.clone()),
+                "/code/gsui",
+                Some(&session_path("one")),
+                &view,
+            )
+            .unwrap()
+            .unwrap();
+            (session.session_id, session.entered_at, session.shown)
+        };
+        let stays = |shown: bool| ("one".to_string(), None, shown);
+        let enters = |id: &str| (id.to_string(), Some(at(1_000)), true);
+
+        assert_eq!(shown("OC | First", None, &[]), stays(true));
+        assert_eq!(shown("OC | Second", None, &[]), enters("two"));
+        // Another agent's session, a title two sessions have, a subagent's
+        // session, OpenCode's home screen and titles turned off.
+        assert_eq!(shown("OC | Second", None, &["two"]), stays(false));
+        for title in ["OC | Twin", "OC | Explore", "OpenCode", "wsh"] {
+            assert_eq!(shown(title, None, &[]), stays(false));
+        }
+
+        // The text sent to the pane tells where the title does not.
+        add_turn(&conn, "fresh", "m1", 5_000, "hello", "");
+        let sent = Some(("hello", 4_900));
+        for title in ["OpenCode", "wsh", "OC | Twin"] {
+            assert_eq!(shown(title, sent, &[]), enters("fresh"));
+        }
+        assert_eq!(shown("OC | First", sent, &[]), stays(true));
+        assert_eq!(shown("wsh", sent, &["fresh"]), stays(false));
+        // Other text, and the same text from before or long after the send.
+        for other in [("hi", 4_900), ("hello", 5_100), ("hello", -60_000)] {
+            assert_eq!(shown("wsh", Some(other), &[]), stays(false));
+        }
+        // Two sessions that recorded it do not tell.
+        add_turn(&conn, "two", "m2", 5_000, "hello", "");
+        assert_eq!(shown("wsh", sent, &[]), stays(false));
+        // The followed session having recorded it does.
+        add_turn(&conn, "one", "m3", 5_000, "hello", "");
+        assert_eq!(shown("wsh", sent, &[]), stays(true));
+    }
+
+    #[test]
+    fn a_session_the_pane_entered_reports_only_what_it_gained_since() {
+        let (_temp, path, conn) = database();
+        add_session(&conn, "one", None, "First");
+        add_session(&conn, "two", None, "Second");
+        add_turn(&conn, "one", "a", 1_000, "in one", "done one");
+        add_turn(&conn, "two", "b", 2_000, "old", "old reply");
+        let (cursor, events) = project(&encode_session_path(&path, "one"), None, None).unwrap();
+        assert!(events.is_empty());
+
+        let two = encode_session_path(&path, "two");
+        add_turn(&conn, "two", "c", 6_000, "new", "new reply");
+        let texts = |events: &[PendingEvent]| {
+            events
+                .iter()
+                .filter(|event| event.kind != AgentEventKind::ObserverFailure)
+                .map(|event| (event.kind.clone(), event.turn_id.clone().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let (entered, events) = project(&two, Some(cursor.clone()), Some(at(5_000))).unwrap();
+        let c = || "c".to_string();
+        assert_eq!(
+            texts(&events),
+            [
+                (AgentEventKind::TurnStarted, c()),
+                (AgentEventKind::InputAccepted, c()),
+                (AgentEventKind::TurnStateChanged, c()),
+                (AgentEventKind::AssistantMessage, c()),
+                (AgentEventKind::TurnFinal, c()),
+                (AgentEventKind::TurnStateChanged, c()),
+            ]
+        );
+        // Once, and nothing at all when the time of entry is not known.
+        let (_, events) = project(&two, Some(entered), Some(at(5_000))).unwrap();
+        assert!(events.is_empty());
+        let (_, events) = project(&two, Some(cursor), None).unwrap();
+        assert!(texts(&events).is_empty());
+    }
 
     fn color(r: u8, g: u8, b: u8) -> ColorAttribute {
         ColorAttribute::TrueColorWithDefaultFallback(SrgbaTuple::from((r, g, b, 255)))
