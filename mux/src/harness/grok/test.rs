@@ -225,7 +225,7 @@ fn a_turn_is_reported_from_its_input_to_its_end() {
 }
 
 #[test]
-fn a_steer_joins_its_turn_and_a_task_notice_is_not_input() {
+fn a_steer_joins_its_turn_and_a_notice_or_stop_hook_is_not_input() {
     let home = tempfile::tempdir().unwrap();
     let mut session = Session::new(home.path());
     let (cursor, _) = session.project(None);
@@ -235,11 +235,14 @@ fn a_steer_joins_its_turn_and_a_task_notice_is_not_input() {
     session.reply("Both done.", 4);
     session.end(1, "", 5);
     session.user("notice", "task finished", 6, &number(5, 1));
+    session.end(1, "", 7);
+    session.user("stop-followup-1", "Stop hook feedback: go on", 8, &[]);
     let turns = read_turns(&session.database, at(0), None).unwrap();
-    assert_eq!(turns.len(), 2);
+    assert_eq!(turns.len(), 3);
     assert_eq!(turns[0].steers, [(at(3), "and this".to_string())]);
     assert_eq!(turns[0].final_message().as_deref(), Some("Both done."));
     assert_eq!(turns[1].input, None);
+    assert_eq!(turns[2].input, None);
     let (_, events) = session.project(Some(cursor));
     assert_eq!(
         events,
@@ -251,6 +254,10 @@ fn a_steer_joins_its_turn_and_a_task_notice_is_not_input() {
             "AssistantMessage On it.",
             "AssistantMessage Both done.",
             "TurnFinal completed Both done.",
+            "TurnStateChanged waiting_on_user",
+            "TurnStarted",
+            "TurnStateChanged waiting_on_agent",
+            "TurnFinal completed",
             "TurnStateChanged waiting_on_user",
             "TurnStarted",
             "TurnStateChanged waiting_on_agent",

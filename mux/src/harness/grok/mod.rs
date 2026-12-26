@@ -347,7 +347,10 @@ impl Store<'_> {
             Some(hash) => String::from_utf8_lossy(&self.message(hash)?).into_owned(),
             None => user.text(1).unwrap_or_default(),
         };
-        let simulated = user.number(5) == Some(1);
+        let id = user.text(2).context("a Grok user message has no ID")?;
+        // A Stop hook that keeps Grok working starts a turn with its text,
+        // which only its ID tells from the user's.
+        let simulated = user.number(5) == Some(1) || id.starts_with(STOP_HOOK_MESSAGE_ID_PREFIX);
         let mut active_at = started_at;
         let mut replies = Vec::new();
         for step in turn.all(2) {
@@ -403,7 +406,7 @@ impl Store<'_> {
             steer: user.number(24) == Some(1),
             active_at,
             turn: Turn {
-                id: user.text(2).context("a Grok user message has no ID")?,
+                id,
                 started_at,
                 input: (!simulated).then_some(text),
                 steers: Vec::new(),
@@ -763,6 +766,9 @@ pub struct InputBox {
     /// the key that moves it to the box, as "Space:prompt".
     pub transcript_focused: bool,
 }
+
+/// How the ID of a message a Stop hook sent Grok begins.
+const STOP_HOOK_MESSAGE_ID_PREFIX: &str = "stop-followup-";
 
 /// What Grok shows in an empty box. A suggested prompt in its place is not
 /// told apart from typed text.
