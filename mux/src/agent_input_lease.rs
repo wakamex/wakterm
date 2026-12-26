@@ -31,6 +31,11 @@ fn try_hold(pane_id: PaneId) -> Option<Held> {
     free.then(|| Held(pane_id))
 }
 
+/// Whether a prompt is being delivered to the pane.
+pub(crate) fn is_held(pane_id: PaneId) -> bool {
+    HELD.lock().contains(&pane_id)
+}
+
 /// Takes the lease on `pane_id`, waiting while another sender holds it.
 pub async fn hold(pane_id: PaneId) -> Result<Held, String> {
     let started = Instant::now();

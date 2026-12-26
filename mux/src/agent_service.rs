@@ -318,11 +318,9 @@ impl<'a> AgentService<'a> {
     pub fn resubmit_admitted_prompt(
         &self,
         candidate: &AgentAdmissionCandidate,
-        written_at: std::time::SystemTime,
         inputs_seen: u64,
     ) -> anyhow::Result<bool> {
-        self.mux
-            .resubmit_admitted_prompt(candidate, written_at, inputs_seen)
+        self.mux.resubmit_admitted_prompt(candidate, inputs_seen)
     }
 
     /// The count of writes to the pane, which grows with every input.
@@ -330,8 +328,8 @@ impl<'a> AgentService<'a> {
         self.mux.agent_input_generation(pane_id)
     }
 
-    pub fn admitted_prompt_in_input_box(&self, candidate: &AgentAdmissionCandidate) -> bool {
-        self.mux.admitted_prompt_in_input_box(candidate)
+    pub fn admitted_prompt_taken_back(&self, candidate: &AgentAdmissionCandidate) {
+        self.mux.admitted_prompt_taken_back(candidate)
     }
 
     pub fn request_store(&self) -> AgentRequestStore {

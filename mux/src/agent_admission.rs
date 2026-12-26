@@ -650,8 +650,14 @@ impl Mux {
         self.record_agent_input_generation(candidate.pane_id, "prompt");
         // Gemini leaves a bracketed paste unsubmitted.
         let paste = candidate.request.paste && candidate.runtime.harness != AgentHarness::Gemini;
-        pane.send_prompt(&candidate.request.prompt, paste)?;
-        Ok(())
+        let written = pane.send_prompt(&candidate.request.prompt, paste);
+        // Even a write that failed may have typed part of it.
+        self.note_typed_prompt(
+            candidate.pane_id,
+            &candidate.request.request_id,
+            &candidate.request.prompt,
+        );
+        written
     }
 
     /// Presses Enter for an admitted prompt that was typed, while the
@@ -671,12 +677,10 @@ impl Mux {
         {
             anyhow::bail!("the target incarnation changed before the prompt was submitted");
         }
-        let pane = self
-            .get_pane(candidate.pane_id)
-            .with_context(|| format!("target pane {} disappeared", candidate.pane_id))?;
         self.note_codex_steer(candidate.pane_id);
         self.note_opencode_send(candidate.pane_id, &candidate.request.prompt);
-        pane.writer().write_all(b"\r")?;
+        self.note_typed_prompt_drawn(candidate.pane_id);
+        self.press_own_keys(candidate.pane_id, b"\r")?;
         self.mark_agent_prompt_submitted(candidate.pane_id);
         Ok(())
     }
@@ -687,13 +691,13 @@ impl Mux {
     /// compacts its conversation, which it does without reporting itself
     /// busy. Returns whether Enter was sent: only while the admitted process
     /// is still the target, nobody else has written to the pane since
-    /// `inputs_seen`, its input generation, and Claude reports it idle,
-    /// either with no status change since the prompt was written or with
-    /// the prompt still in its input box.
+    /// `inputs_seen`, its input generation, Claude reports it idle, and its
+    /// input box holds the prompt and nothing else. A draft that was set
+    /// aside is back in the box once Claude takes the prompt, and Enter
+    /// would submit it.
     pub(crate) fn resubmit_admitted_prompt(
         &self,
         candidate: &AgentAdmissionCandidate,
-        written_at: std::time::SystemTime,
         inputs_seen: u64,
     ) -> anyhow::Result<bool> {
         let Some(metadata) = self.get_agent_metadata_for_pane(candidate.pane_id) else {
@@ -706,31 +710,28 @@ impl Mux {
         {
             return Ok(false);
         }
-        let untaken = crate::agent::claude_idle_since(&metadata, written_at)
-            || (crate::agent::claude_reports_idle(&metadata)
-                && self.admitted_prompt_in_input_box(candidate));
-        if !untaken {
+        if !crate::agent::claude_reports_idle(&metadata)
+            || !self.typed_prompt_in_box(candidate.pane_id)
+        {
             return Ok(false);
         }
-        let pane = self
-            .get_pane(candidate.pane_id)
-            .with_context(|| format!("target pane {} disappeared", candidate.pane_id))?;
-        pane.writer().write_all(b"\r")?;
+        self.press_own_keys(candidate.pane_id, b"\r")?;
         Ok(true)
     }
 
-    /// Whether the admitted Claude's pane shows text in its input box.
-    pub(crate) fn admitted_prompt_in_input_box(&self, candidate: &AgentAdmissionCandidate) -> bool {
-        if candidate.runtime.harness != crate::agent::AgentHarness::Claude {
-            return false;
+    /// Records that an admitted prompt was taken back out of the input box
+    /// before the agent took it, which leaves the agent as it was.
+    pub(crate) fn admitted_prompt_taken_back(&self, candidate: &AgentAdmissionCandidate) {
+        if let Err(err) = self
+            .agent_event_store
+            .forget_pending_input(&candidate.request.request_id)
+        {
+            log::warn!(
+                "forgetting the input of prompt {}: {err:#}",
+                candidate.request.request_id
+            );
         }
-        let Some(pane) = self.get_pane(candidate.pane_id) else {
-            return false;
-        };
-        let dims = pane.get_dimensions();
-        let top = dims.physical_top;
-        let (_, lines) = pane.get_lines(top..top + dims.viewport_rows as isize);
-        crate::agent::claude_draft(&lines).is_some()
+        self.unmark_agent_prompt_submitted(candidate.pane_id, &candidate.runtime);
     }
 
     pub(crate) fn agent_request_store(&self) -> AgentRequestStore {

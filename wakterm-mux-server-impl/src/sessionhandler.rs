@@ -1997,6 +1997,9 @@ const CLAUDE_RESUBMIT_AFTER: std::time::Duration = std::time::Duration::from_sec
 /// a minute and which nothing outside Claude can see, not even its screen.
 const CLAUDE_SUBMIT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(180);
 const CLAUDE_RESUBMIT_LATER: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long the agent has to record a prompt that left its input box as
+/// Wakterm was taking it out.
+const TAKEN_BACK_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long a thawed agent runs before a prompt is typed into it. A frozen
 /// Claude can drop an Enter that arrives the moment it is thawed.
 const AGENT_THAW_SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -2407,12 +2410,30 @@ async fn deliver_agent_prompt(
                         }
                     }
                 };
+                if matches!(
+                    confirmed,
+                    Ok(AdmittedInput::Recorded | AdmittedInput::Held(_))
+                ) {
+                    Mux::get().forget_typed_prompt(candidate.pane_id);
+                }
                 let not_stopped = if claude_held.is_some() {
                     ". Its turn was not stopped"
                 } else {
                     ""
                 };
+                if matches!(confirmed, Ok(AdmittedInput::TakenBack)) {
+                    return Ok(refuse(AgentAdmissionReceipt::rejected(
+                        &request,
+                        AgentAdmissionStatus::Blocked,
+                        format!(
+                            "the agent did not take the prompt from its input box, so it was \
+                             taken back out unsubmitted{not_stopped}"
+                        ),
+                    ))
+                    .await);
+                }
                 let mut receipt = match confirmed {
+                    Ok(AdmittedInput::TakenBack) => unreachable!("refused above"),
                     Ok(AdmittedInput::Held(detail)) => {
                         let mut receipt =
                             AgentAdmissionReceipt::indeterminate(&request, None, detail);
@@ -2492,12 +2513,13 @@ async fn deliver_agent_prompt(
                             "prompt was written, but the agent recorded different input instead, \
                              which may combine this prompt with text already in its input box"
                                 .to_string()
-                        } else if Mux::get()
-                            .agent_service()
-                            .admitted_prompt_in_input_box(&candidate)
-                        {
-                            "prompt was written but is still in the agent's input box: Claude did not take \
-                             it, and Wakterm stopped pressing Enter"
+                        } else if Mux::get().typed_prompt_in_box(candidate.pane_id) {
+                            "prompt was written but is still in the agent's input box: the agent did \
+                             not take it, and it could not be taken back out"
+                                .to_string()
+                        } else if Mux::get().typed_prompt_undrawn(candidate.pane_id) {
+                            "prompt was written, but the agent neither recorded it nor showed it in \
+                             its input box, where it may still appear"
                                 .to_string()
                         } else {
                             format!(
@@ -2873,13 +2895,24 @@ async fn prepare_agent_input_box(pane_id: mux::pane::PaneId) -> anyhow::Result<O
         AgentInputBox::ClaudeTextAfterCaret(_) => Ok(Some(
             "the input box changed while it was being read".to_string(),
         )),
+        AgentInputBox::UnsentPrompt => {
+            Ok((!mux::typed_prompt::take_back(pane_id).await?).then(|| {
+                "the input box holds an earlier prompt from Wakterm, which could not be taken \
+                 back out"
+                    .to_string()
+            }))
+        }
         AgentInputBox::IdleClaudeDraft => {
             Mux::get().stash_claude_draft(pane_id)?;
-            wait_for_redraw(pane_id).await;
-            Ok(match Mux::get().agent_input_box(pane_id) {
-                AgentInputBox::Ready => None,
-                _ => Some("the input box holds a draft that Claude did not set aside".to_string()),
-            })
+            // Waits for the box itself, since a Claude that just woke also
+            // redraws before it takes the key.
+            let holds_draft = wait_while(
+                || Mux::get().agent_input_box(pane_id) != AgentInputBox::Ready,
+                REDRAW_UNRESPONSIVE_LIMIT,
+            )
+            .await;
+            Ok(holds_draft
+                .then(|| "the input box holds a draft that Claude did not set aside".to_string()))
         }
         AgentInputBox::AgyQuotaMenu => {
             Mux::get().close_agy_quota_menu(pane_id)?;
@@ -3042,16 +3075,19 @@ enum AdmittedInput {
     },
     /// The harness holds the prompt until its turn ends, for this reason.
     Held(String),
+    /// The agent left the prompt in its input box, and Wakterm took it out.
+    TakenBack,
 }
 
 /// Waits for the agent to record an admitted prompt. Harnesses that record
 /// input hashes must record this exact prompt; for the others, a new turn
 /// confirms it. Claude can leave a prompt in its input box, dropping the
 /// Enter that followed it or ignoring it while it compacts, so while Claude
-/// reports itself idle and either unchanged since the write or still
-/// showing the prompt in its input box, Enter is pressed again, for up to
-/// `CLAUDE_SUBMIT_PATIENCE` while the prompt stays in the box. Anyone else's
-/// input to the pane stops it.
+/// reports itself idle and shows the prompt in its input box, Enter is
+/// pressed again. That goes on for up to `CLAUDE_SUBMIT_PATIENCE` while the
+/// prompt stays in the box or Claude has yet to draw it there. Anyone else's
+/// input to the pane stops it. A prompt still in the box at the end is taken
+/// back out.
 async fn confirm_admitted_input(
     candidate: &mux::agent_admission::AgentAdmissionCandidate,
     event_store: &mux::agent_event::AgentEventStore,
@@ -3103,31 +3139,61 @@ async fn confirm_admitted_input(
             }
         }
         if std::time::Instant::now() >= deadline {
-            // A prompt still in Claude's input box, with nobody else typing,
-            // has not been taken yet.
+            // A prompt still in Claude's input box, or not drawn by a
+            // Claude that did nothing since, has not been taken yet, unless
+            // somebody else typed.
+            let mux = Mux::get();
+            let pane_id = candidate.pane_id;
             let waiting = claude
                 && !other_input
                 && deadline < started + CLAUDE_SUBMIT_PATIENCE
-                && Mux::get()
-                    .agent_service()
-                    .agent_input_generation(candidate.pane_id)
-                    == inputs_seen
-                && Mux::get()
-                    .agent_service()
-                    .admitted_prompt_in_input_box(candidate);
+                && mux.agent_service().agent_input_generation(pane_id) == inputs_seen
+                && (mux.typed_prompt_in_box(pane_id)
+                    || (mux.typed_prompt_undrawn(pane_id)
+                        && mux::agent::claude_idle_since(&candidate.metadata, written_at)));
             if !waiting {
-                return Ok(AdmittedInput::NotRecorded { other_input });
+                if other_input || !mux::typed_prompt::take_back(pane_id).await? {
+                    return Ok(AdmittedInput::NotRecorded { other_input });
+                }
+                break;
             }
             deadline = started + CLAUDE_SUBMIT_PATIENCE;
         }
         if claude && !other_input {
             let mux = Mux::get();
             let service = mux.agent_service();
-            if service.resubmit_admitted_prompt(candidate, written_at, inputs_seen)? {
+            if service.resubmit_admitted_prompt(candidate, inputs_seen)? {
                 inputs_seen = service.agent_input_generation(candidate.pane_id);
             }
         }
     }
+    // The box also empties when the agent takes the prompt at an Enter that
+    // was still waiting for it.
+    let recorded = event_store
+        .wait_for_input(
+            &request.agent_id,
+            &request.incarnation_id,
+            input_sha256.as_deref(),
+            command,
+            after_sequence,
+            TAKEN_BACK_CHECK,
+        )
+        .await?;
+    match recorded {
+        InputWait::Recorded => return Ok(AdmittedInput::Recorded),
+        InputWait::Pending {
+            other_input: false, ..
+        } if !claude
+            || candidate.working()
+            || mux::agent::claude_reports_idle(&candidate.metadata) => {}
+        _ => {
+            return Ok(AdmittedInput::NotRecorded { other_input: false });
+        }
+    }
+    Mux::get()
+        .agent_service()
+        .admitted_prompt_taken_back(candidate);
+    Ok(AdmittedInput::TakenBack)
 }
 
 async fn release_unwritten_claim(

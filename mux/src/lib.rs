@@ -90,6 +90,7 @@ pub mod termwiztermtab;
 pub mod tmux;
 pub mod tmux_commands;
 mod tmux_pty;
+pub mod typed_prompt;
 pub mod window;
 
 use crate::activity::Activity;
@@ -240,6 +241,11 @@ pub struct Mux {
     agent_input_by_pane: RwLock<HashMap<PaneId, AgentPaneInput>>,
     /// Text a Claude pane's screen shows in an input box found to be empty.
     claude_stale_box_text: RwLock<HashMap<PaneId, String>>,
+    /// The prompt Wakterm last typed into each agent's input box, until the
+    /// agent takes it.
+    typed_prompts: Mutex<HashMap<PaneId, typed_prompt::TypedPrompt>>,
+    /// The draft set aside in each agent pane for the prompt typed next.
+    set_aside_drafts: Mutex<HashMap<PaneId, String>>,
     /// The process of each frozen agent pane.
     frozen_agents: Mutex<HashMap<PaneId, u32>>,
     /// When each pane's agent was last thawed, which restarts its idle time.
@@ -1516,6 +1522,9 @@ const CLAUDE_DRAFT_IDLE: Duration = Duration::from_secs(60);
 pub enum AgentInputBox {
     /// An empty box, or a harness whose box is not read.
     Ready,
+    /// A prompt Wakterm typed earlier, which the agent did not take, and
+    /// nothing else. `typed_prompt::take_back` clears it.
+    UnsentPrompt,
     /// The message would not arrive alone in the box, for this reason.
     Blocked(String),
     /// A draft in Claude's box that nobody has typed into for a while.
@@ -1942,6 +1951,8 @@ impl Mux {
             agent_output_reader,
             agent_input_by_pane: RwLock::new(HashMap::new()),
             claude_stale_box_text: RwLock::new(HashMap::new()),
+            typed_prompts: Mutex::new(HashMap::new()),
+            set_aside_drafts: Mutex::new(HashMap::new()),
             frozen_agents: Mutex::new(HashMap::new()),
             agent_thawed_at: Mutex::new(HashMap::new()),
             claude_menus: Mutex::new(HashMap::new()),
@@ -3141,6 +3152,8 @@ impl Mux {
         self.agent_input_by_pane.write().remove(&pane_id);
         self.opencode_panes.lock().remove(&pane_id);
         self.claude_stale_box_text.write().remove(&pane_id);
+        self.typed_prompts.lock().remove(&pane_id);
+        self.set_aside_drafts.lock().remove(&pane_id);
         self.agent_attention_seen_at.write().remove(&pane_id);
         crate::session_persistence::request_session_save();
         self.notify(MuxNotification::AgentMetadataChanged {
@@ -4693,6 +4706,25 @@ impl Mux {
         );
     }
 
+    /// Undoes `mark_agent_prompt_submitted` for a prompt that was taken back
+    /// out of the input box, so that the agent does not show as working.
+    pub(crate) fn unmark_agent_prompt_submitted(
+        &self,
+        pane_id: PaneId,
+        before: &AgentRuntimeSnapshot,
+    ) {
+        let (last_input_at, turn_state) = (before.last_input_at, before.turn_state.clone());
+        self.refresh_agent_runtime_for_pane_with_update(
+            pane_id,
+            true,
+            AgentRefreshPolicy::Immediate,
+            |runtime| {
+                runtime.last_input_at = last_input_at;
+                runtime.turn_state = turn_state.clone();
+            },
+        );
+    }
+
     /// Counts input that reached an agent pane's program, naming its kind,
     /// such as "keyboard" or "mouse", for diagnostics.
     /// Counts mouse input that reaches an agent's program as input that
@@ -5050,6 +5082,9 @@ impl Mux {
                 ));
             }
         }
+        if self.typed_prompt_in_box(pane_id) {
+            return AgentInputBox::UnsentPrompt;
+        }
         let Some(reason) = agent::input_box_blocked(&harness, &lines) else {
             return AgentInputBox::Ready;
         };
@@ -5339,23 +5374,16 @@ impl Mux {
     /// submitted. The key toggles, so this is only for a box that holds a
     /// draft.
     pub fn stash_claude_draft(&self, pane_id: PaneId) -> anyhow::Result<()> {
-        let pane = self
-            .get_pane(pane_id)
-            .with_context(|| format!("pane {pane_id} disappeared"))?;
         let key = agent::claude_stash_key(self.agent_pid(pane_id)).map_err(|why| anyhow!(why))?;
-        self.thaw_agent_pane(pane_id);
-        pane.writer().write_all(&key)?;
-        Ok(())
+        self.note_draft_set_aside(pane_id);
+        self.press_own_keys(pane_id, &key)
     }
 
     /// Presses End in Claude's input box, which moves the caret only past
     /// text the box really holds. Returns whether the pane had to be thawed.
     pub fn press_end_in_claude_box(&self, pane_id: PaneId) -> anyhow::Result<bool> {
-        let pane = self
-            .get_pane(pane_id)
-            .with_context(|| format!("pane {pane_id} disappeared"))?;
         let thawed = self.thaw_agent_pane(pane_id);
-        pane.writer().write_all(b"\x1b[F")?;
+        self.press_own_keys(pane_id, b"\x1b[F")?;
         Ok(thawed)
     }
 
@@ -5517,7 +5545,8 @@ impl Mux {
                 let (_, lines) = pane.get_lines(top..top + dims.viewport_rows as isize);
                 agent::claude_draft(&lines).is_some()
             });
-            if draft {
+            // A prompt being delivered may not have been drawn yet.
+            if draft || agent_input_lease::is_held(pane_id) {
                 continue;
             }
             let Some(metadata) = self.get_agent_metadata_for_pane(pane_id) else {
@@ -9586,6 +9615,10 @@ mod test {
     /// A Claude pane whose input box shows the same text with the caret
     /// before it, so that nothing is typed there.
     const CLAUDE_STALE_BOX_TITLE: &str = "claude stale box";
+    /// A Claude pane whose input box shows `FAKE_BOX_TEXT` until Ctrl+U is
+    /// the last key written.
+    const CLAUDE_LIVE_BOX_TITLE: &str = "claude live box";
+    static FAKE_BOX_TEXT: Mutex<String> = parking_lot::const_mutex(String::new());
     /// The title of a fake pane whose screen shows text in Codex's composer.
     const CODEX_COMPOSER_TITLE: &str = "codex composer";
     /// Fake pane titles that show agy's empty input box, with and without
@@ -9923,6 +9956,16 @@ mod test {
             if self.title == AGY_QUOTA_TITLE {
                 let menu = include_str!("harness/agy/fixtures/agy-1.6.1-quota-menu.txt");
                 return (lines.start, menu.lines().map(line).collect());
+            }
+            if self.title == CLAUDE_LIVE_BOX_TITLE {
+                let rule = "\u{2500}".repeat(8);
+                let cleared = FAKE_PANE_WRITES.lock().last() == Some(&0x15);
+                let text = FAKE_BOX_TEXT.lock().clone();
+                let text = if cleared { "" } else { text.as_str() };
+                let mut shown = vec![line(&rule)];
+                shown.extend(format!("\u{276f}\u{a0}{text}").lines().map(line));
+                shown.push(line(&rule));
+                return (lines.start, shown);
             }
             if self.title == CLAUDE_EMPTY_BOX_TITLE {
                 let rule = "\u{2500}".repeat(8);
@@ -12408,6 +12451,97 @@ mod test {
             mux.agent_input_box(drafting),
             AgentInputBox::IdleClaudeDraft
         );
+    }
+
+    #[test]
+    fn a_prompt_left_in_claudes_box_is_told_from_a_persons_text() {
+        let _test_lock = TEST_MUX_LOCK.lock();
+        let _executor = promise::spawn::SimpleExecutor::new();
+        let domain = Arc::new(FakeDomain::new());
+        let mux = Arc::new(Mux::new(Some(Arc::clone(&domain) as Arc<dyn Domain>)));
+        Mux::set_mux(&mux);
+        let _guard = TestMuxGuard;
+        let size = TerminalSize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 800,
+            pixel_height: 480,
+            dpi: 96,
+        };
+        let window_id = *mux.new_empty_window(Some(DEFAULT_WORKSPACE.to_string()), None);
+        FAKE_PANE_WRITES.lock().clear();
+        let pane_id = 149;
+        let pane = FakePane::new_detected(
+            pane_id,
+            size,
+            domain.id,
+            CLAUDE_LIVE_BOX_TITLE,
+            "/tmp/live",
+            "claude",
+            &["claude"],
+        );
+        let tab = Arc::new(Tab::new(&size));
+        tab.assign_pane(&pane);
+        mux.add_tab_and_active_pane(&tab).unwrap();
+        mux.add_tab_to_window(&tab, window_id).unwrap();
+        let mut metadata = sample_agent_metadata("live");
+        metadata.launch_cmd = "claude".to_string();
+        mux.set_agent_metadata(pane_id, metadata).unwrap();
+        {
+            let mut runtimes = mux.agent_runtime_by_pane.write();
+            let runtime = runtimes.get_mut(&pane_id).unwrap();
+            runtime.alive = true;
+            runtime.harness = AgentHarness::Claude;
+        }
+        let show = |text: &str| *FAKE_BOX_TEXT.lock() = text.to_string();
+        let ours = || mux.agent_input_box(pane_id) == AgentInputBox::UnsentPrompt;
+        let prompt = "one\ntwo\nthree\nfour";
+        let typed = || mux.note_typed_prompt(pane_id, "request", prompt);
+
+        // Without a prompt of Wakterm's, any text is a person's.
+        show(prompt);
+        assert!(!ours());
+        typed();
+        assert!(ours());
+        for text in ["one\ntwo\nthree\nfour, but wait", "half a thought"] {
+            show(text);
+            assert!(!ours(), "{text}");
+        }
+
+        // Drawn before Enter as a placeholder, only that one is ours.
+        show("[Pasted text #2 +3 lines]");
+        typed();
+        mux.note_typed_prompt_drawn(pane_id);
+        assert!(ours());
+        show("[Pasted text #1 +3 lines]");
+        assert!(!ours());
+
+        // Drawn later, a placeholder counts until somebody else writes to
+        // the pane, and unless it is the draft that was set aside.
+        typed();
+        assert!(mux.typed_prompt_undrawn(pane_id));
+        mux.record_agent_input_generation(pane_id, "pasted");
+        assert!(!ours());
+        mux.note_draft_set_aside(pane_id);
+        typed();
+        assert!(!ours());
+        typed();
+        assert!(ours());
+        assert!(!mux.typed_prompt_undrawn(pane_id));
+
+        // Taking it out does not count as somebody typing.
+        let inputs = mux.agent_input_generation(pane_id);
+        assert!(smol::block_on(typed_prompt::take_back(pane_id)).unwrap());
+        assert_eq!(FAKE_PANE_WRITES.lock().as_slice(), b"\x15\x7f\x15");
+        assert_eq!(mux.agent_input_generation(pane_id), inputs);
+        assert_eq!(mux.agent_input_box(pane_id), AgentInputBox::Ready);
+
+        // A person's text is left alone.
+        FAKE_PANE_WRITES.lock().clear();
+        show("half a thought");
+        typed();
+        assert!(!smol::block_on(typed_prompt::take_back(pane_id)).unwrap());
+        assert!(FAKE_PANE_WRITES.lock().is_empty());
     }
 
     #[test]
