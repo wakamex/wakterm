@@ -128,6 +128,7 @@ enum ProviderCursor {
     Opencode(crate::harness::opencode::Cursor),
     Devin(crate::harness::devin::Cursor),
     Muse(JsonlCursor),
+    Grok(crate::harness::grok::Cursor),
 }
 
 impl ProviderCursor {
@@ -140,6 +141,7 @@ impl ProviderCursor {
             Self::Gemini(cursor) => &cursor.source_id,
             Self::Opencode(cursor) => &cursor.source_id,
             Self::Devin(cursor) => &cursor.source_id,
+            Self::Grok(cursor) => &cursor.source_id,
         }
     }
 
@@ -149,6 +151,7 @@ impl ProviderCursor {
         let (turn, open) = match self {
             Self::Agy(cursor) => (&cursor.current_turn_id, cursor.turn_open),
             Self::Devin(cursor) => (&cursor.current_turn_id, cursor.turn_open),
+            Self::Grok(cursor) => (&cursor.current_turn_id, cursor.turn_open),
             _ => return None,
         };
         turn.as_deref().filter(|_| open)
@@ -2074,6 +2077,20 @@ fn project_provider_events(
             project_devin(session_path, cursor, &failures)
         }
         AgentHarness::Muse => project_muse(Path::new(session_path), cursor, metadata),
+        AgentHarness::Grok => {
+            let cursor = match cursor {
+                Some(ProviderCursor::Grok(cursor)) => Some(cursor),
+                _ => None,
+            };
+            let started =
+                crate::agent::process_started_at(metadata.adopted_pid, metadata.adopted_start_time);
+            let (cursor, events) =
+                crate::harness::grok::project(session_path, cursor, entered_session_at, started)?;
+            Ok(ProjectedEvents {
+                cursor: ProviderCursor::Grok(cursor),
+                events,
+            })
+        }
         AgentHarness::Endchat => bail!("endchat has no provider event projection yet"),
         AgentHarness::Unknown => bail!("unknown harness has no provider event projection"),
     }

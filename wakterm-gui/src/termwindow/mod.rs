@@ -6,8 +6,8 @@ use crate::customglyph::{
     Poly, HARNESS_ICON_AGY, HARNESS_ICON_AGY_POLY, HARNESS_ICON_CLAUDE, HARNESS_ICON_CLAUDE_POLY,
     HARNESS_ICON_CODEX, HARNESS_ICON_CODEX_POLY, HARNESS_ICON_DEVIN, HARNESS_ICON_DEVIN_POLY,
     HARNESS_ICON_ENDCHAT, HARNESS_ICON_ENDCHAT_POLY, HARNESS_ICON_GEMINI, HARNESS_ICON_GEMINI_POLY,
-    HARNESS_ICON_MUSE, HARNESS_ICON_MUSE_POLY, HARNESS_ICON_OPENCODE, HARNESS_ICON_OPENCODE_POLY,
-    HARNESS_ICON_ZCODE, HARNESS_ICON_ZCODE_POLY,
+    HARNESS_ICON_GROK, HARNESS_ICON_GROK_POLY, HARNESS_ICON_MUSE, HARNESS_ICON_MUSE_POLY,
+    HARNESS_ICON_OPENCODE, HARNESS_ICON_OPENCODE_POLY, HARNESS_ICON_ZCODE, HARNESS_ICON_ZCODE_POLY,
 };
 use crate::frontend::{front_end, try_front_end};
 use crate::inputmap::InputMap;
@@ -257,6 +257,7 @@ pub enum TabHarnessIcon {
     Devin,
     Muse,
     Endchat,
+    Grok,
 }
 
 impl TabHarnessIcon {
@@ -271,6 +272,7 @@ impl TabHarnessIcon {
             AgentHarness::Devin => Some(Self::Devin),
             AgentHarness::Muse => Some(Self::Muse),
             AgentHarness::Endchat => Some(Self::Endchat),
+            AgentHarness::Grok => Some(Self::Grok),
             AgentHarness::Unknown => None,
         }
     }
@@ -286,11 +288,12 @@ impl TabHarnessIcon {
             Self::Devin => "devin",
             Self::Muse => "muse",
             Self::Endchat => "endchat",
+            Self::Grok => "grok",
         }
     }
 
     /// Every harness icon, in the order a tab's stacked icons are drawn.
-    pub const STACK_ORDER: [Self; 9] = [
+    pub const STACK_ORDER: [Self; 10] = [
         Self::Claude,
         Self::Codex,
         Self::Gemini,
@@ -300,6 +303,7 @@ impl TabHarnessIcon {
         Self::Devin,
         Self::Muse,
         Self::Endchat,
+        Self::Grok,
     ];
 
     /// This icon's place in `STACK_ORDER`.
@@ -314,6 +318,7 @@ impl TabHarnessIcon {
             Self::Devin => 6,
             Self::Muse => 7,
             Self::Endchat => 8,
+            Self::Grok => 9,
         }
     }
 
@@ -329,6 +334,7 @@ impl TabHarnessIcon {
             Self::Devin => HARNESS_ICON_DEVIN_POLY,
             Self::Muse => HARNESS_ICON_MUSE_POLY,
             Self::Endchat => HARNESS_ICON_ENDCHAT_POLY,
+            Self::Grok => HARNESS_ICON_GROK_POLY,
         }
     }
 
@@ -343,6 +349,7 @@ impl TabHarnessIcon {
             Self::Devin => HARNESS_ICON_DEVIN,
             Self::Muse => HARNESS_ICON_MUSE,
             Self::Endchat => HARNESS_ICON_ENDCHAT,
+            Self::Grok => HARNESS_ICON_GROK,
         }
     }
 }

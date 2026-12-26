@@ -212,6 +212,7 @@ enum AgentStartHarness {
     Zcode,
     Devin,
     Muse,
+    Grok,
 }
 
 impl AgentStartHarness {
@@ -225,6 +226,7 @@ impl AgentStartHarness {
             Self::Zcode => AgentHarness::Zcode,
             Self::Devin => AgentHarness::Devin,
             Self::Muse => AgentHarness::Muse,
+            Self::Grok => AgentHarness::Grok,
         }
     }
 

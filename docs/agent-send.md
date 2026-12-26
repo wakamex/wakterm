@@ -15,6 +15,7 @@ A mode means the same for every harness. When a harness cannot do what the mode 
 | Claude Code, Codex, agy, Devin, OpenCode | yes | yes |
 | Muse Code | yes | yes, with its stop key not yet tried in a live session |
 | Gemini CLI | `unsupported`: it holds a message until the turn ends | yes |
+| Grok Build | `unsupported`: it holds a message until the turn ends, unless its user has set it to steer | yes, not yet tried in a live session |
 | Others | `unsupported` while a turn runs | `unsupported` while a turn runs |
 
 `now` stops the turn, which ends the command it is running, except in Codex, which stops waiting for a running command but can leave it running in a background terminal.
@@ -38,7 +39,7 @@ Every status but `accepted` and `indeterminate` has `prompt_written: false`, so 
 
 Wakterm types the message, waits until the pane has drawn it, and presses Enter in its own write, because a harness can drop an Enter that arrives while it is still taking a paste: Claude discards it when a pasted line ends like an image path, such as a link to a `.png` file. One message is written to an agent at a time. Reminders and the prompts that resume interrupted turns are delivered the same way.
 
-A Claude, Codex, Devin or Muse message is `accepted` once the agent records an input with the message's hash, whether it starts a turn or joins one. A Claude slash command is accepted when Claude records a command, since Claude records an alias such as `/new` under the command's own name, `/clear`. An agy message is accepted the same way when it starts a turn, and when it joins one, once agy shows that it is sending it. OpenCode records no input until its turn reads it, so a message sent during a turn is accepted once it has left the input box.
+A Claude, Codex, Devin, Grok or Muse message is `accepted` once the agent records an input with the message's hash, whether it starts a turn or joins one. A Claude slash command is accepted when Claude records a command, since Claude records an alias such as `/new` under the command's own name, `/clear`. An agy message is accepted the same way when it starts a turn, and when it joins one, once agy shows that it is sending it. OpenCode records no input until its turn reads it, so a message sent during a turn is accepted once it has left the input box.
 
 When the agent has not recorded the message after 15 s and its input box still holds it, Wakterm takes the message back out and the receipt is `blocked` with `prompt_written: false`. Claude can drop the Enter, ignores it while it compacts its conversation, and can take a while to show the message when the host is short of memory, so Wakterm keeps pressing Enter for up to 3 minutes before that, but only while Claude is idle, the box holds the message and nothing else, and nobody has typed into the pane. If the message can be neither confirmed nor taken out, the receipt is `indeterminate` and its `detail` says whether the message is still in the box or was never shown there. The next send takes such a message out first if it is in the box by then. Codex's input box is not covered: a message left in it stays there.
 
@@ -56,6 +57,7 @@ A message is typed only into an empty input box that has the keyboard. A dimmed 
 - Codex: the message is written only while the pane shows Codex's input box enabled and empty and Codex reports no pending approval or question, because Codex would otherwise discard the text and take the Enter that follows as an answer. A message sent into a running managed Codex turn can be left unused when the turn ends first, and Codex puts it back in its input box. When the turn completes, Wakterm presses Enter once for it, submitting it as the next turn, if Codex recorded no input since, nobody has typed into the pane, Codex is idle and its box holds text.
 - agy: when agy shows its feedback survey ("How's the CLI experience so far?") in place of the box, Wakterm presses its Skip choice, `0`, and sends the message once the empty box is back. Starting agy with `IS_DEMO=1` turns the survey off. With the mode `idle`, if agy starts a turn after the text is written but before Enter, for example when one of its background tasks finishes, Wakterm removes the text again and answers `busy`. If the text cannot be removed, the receipt is `indeterminate`.
 - Devin and Muse: a permission prompt in place of the box, or text in it, blocks the message.
+- Grok: a permission prompt, a question, text in the box, Grok's shell and note modes, and vim's Normal and Visual modes block the message. When the transcript has the keyboard, Wakterm presses Space first, which moves it to the box.
 
 ## Final responses
 

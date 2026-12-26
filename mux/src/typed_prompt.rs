@@ -84,6 +84,7 @@ impl Mux {
             AgentHarness::Devin => crate::harness::devin::input_box(&lines).map(|state| state.text),
             AgentHarness::Opencode => crate::harness::opencode::input_box(&lines),
             AgentHarness::Muse => crate::harness::muse::input_box(&lines),
+            AgentHarness::Grok => crate::harness::grok::input_box(&lines).map(|state| state.text),
             AgentHarness::Endchat => crate::endchat::input_box(&lines),
             _ => None,
         }

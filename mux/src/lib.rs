@@ -1541,6 +1541,9 @@ pub enum AgentInputBox {
     /// agy's feedback survey in place of its input box, which shows that no
     /// turn runs. Its Skip choice closes it and brings the box back.
     AgySurvey,
+    /// Grok's empty box while its transcript has the keyboard. Space moves
+    /// it to the box.
+    GrokTranscriptFocused,
 }
 
 fn run_agent_observer_worker(rx: Receiver<AgentObserverCommand>, event_store: AgentEventStore) {
@@ -5086,6 +5089,12 @@ impl Mux {
             return AgentInputBox::UnsentPrompt;
         }
         let Some(reason) = agent::input_box_blocked(&harness, &lines) else {
+            if harness == AgentHarness::Grok
+                && crate::harness::grok::input_box(&lines)
+                    .is_some_and(|state| state.transcript_focused)
+            {
+                return AgentInputBox::GrokTranscriptFocused;
+            }
             return AgentInputBox::Ready;
         };
         if harness != AgentHarness::Claude {
@@ -5122,6 +5131,12 @@ impl Mux {
             Ok(_) => AgentInputBox::IdleClaudeDraft,
             Err(why) => AgentInputBox::Blocked(format!("the input box holds a draft, and {why}")),
         }
+    }
+
+    /// Presses Space in a Grok whose transcript has the keyboard, which moves
+    /// it to the input box.
+    pub fn focus_grok_input_box(&self, pane_id: PaneId) -> anyhow::Result<()> {
+        self.press_own_keys(pane_id, b" ")
     }
 
     /// Whether the pane's agy shows a turn running on its screen, by the
@@ -5209,6 +5224,17 @@ impl Mux {
             turn_stopped,
             waiting_for_first_input: self.waiting_for_first_input(pane_id, runtime),
             claude_input_box,
+            // Grok records a tool call it waits for the user to allow like
+            // one that runs.
+            waiting_for: (runtime.harness == AgentHarness::Grok)
+                .then(|| self.get_pane(pane_id))
+                .flatten()
+                .and_then(|pane| {
+                    crate::harness::grok::waiting_for(
+                        pane.program_status().as_ref(),
+                        &pane.get_title(),
+                    )
+                }),
         }
     }
 
@@ -9687,6 +9713,10 @@ mod test {
     /// during one.
     const DEVIN_IDLE_TITLE: &str = "devin idle";
     const DEVIN_WORKING_TITLE: &str = "devin working";
+    /// Grok during a turn: waiting for a permission, and with its empty box
+    /// on screen while its transcript has the keyboard.
+    const GROK_BLOCKED_TITLE: &str = "\u{26a0} Action required - Run it - grok";
+    const GROK_WORKING_TITLE: &str = "\u{2834} - Run it - grok";
     /// What fake panes were written, in order, for tests that hold the mux
     /// test lock.
     static FAKE_PANE_WRITES: Mutex<Vec<u8>> = parking_lot::const_mutex(Vec::new());
@@ -10037,6 +10067,27 @@ mod test {
                         line(placeholder),
                         line(&rule),
                         line("SWE-2 High"),
+                    ],
+                );
+            }
+            if self.title == GROK_BLOCKED_TITLE {
+                return (
+                    lines.start,
+                    vec![
+                        line("  \u{2503}  2 (\u{25cf}) Yes, proceed"),
+                        line("  \u{2503}  3 (\u{25cb}) No, reject (type to add feedback)"),
+                        line("  2/3:select  \u{2502}  Ctrl+c:cancel  \u{2502}  Esc:scrollback"),
+                    ],
+                );
+            }
+            if self.title == GROK_WORKING_TITLE {
+                return (
+                    lines.start,
+                    vec![
+                        line(" \u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}"),
+                        line(" \u{2502} \u{276f} Build anything \u{2502}"),
+                        line(" \u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500} Grok 4.7 \u{256f}"),
+                        line(" Space:prompt  \u{2502}  Ctrl+c:cancel"),
                     ],
                 );
             }
@@ -12209,6 +12260,70 @@ mod test {
         mux.note_opencode_title_change(claude);
         mux.note_opencode_send(claude, "hello");
         assert!(!mux.opencode_panes.lock().contains_key(&claude));
+    }
+
+    #[test]
+    fn a_grok_that_asks_for_a_permission_waits_on_the_user() {
+        let _test_lock = TEST_MUX_LOCK.lock();
+        let domain = Arc::new(FakeDomain::new());
+        let mux = Arc::new(Mux::new(Some(Arc::clone(&domain) as Arc<dyn Domain>)));
+        Mux::set_mux(&mux);
+        let _guard = TestMuxGuard;
+        let size = TerminalSize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 800,
+            pixel_height: 480,
+            dpi: 96,
+        };
+        let window_id = *mux.new_empty_window(Some(DEFAULT_WORKSPACE.to_string()), None);
+        let observed = |id: PaneId, title: &str| {
+            let pane =
+                FakePane::new_detected(id, size, domain.id, title, "/tmp/grok", "grok", &["grok"]);
+            let tab = Arc::new(Tab::new(&size));
+            tab.assign_pane(&pane);
+            mux.add_tab_and_active_pane(&tab).unwrap();
+            mux.add_tab_to_window(&tab, window_id).unwrap();
+            let mut metadata = sample_agent_metadata(&format!("grok_{id}"));
+            metadata.launch_cmd = "grok".to_string();
+            mux.set_agent_metadata(id, metadata).unwrap();
+            // The session records a tool call that waits like one that runs.
+            let mut runtime = mux.agent_runtime_by_pane.read()[&id].clone();
+            runtime.harness = crate::agent::AgentHarness::Grok;
+            runtime.turn_state = crate::agent::AgentTurnState::WaitingOnAgent;
+            mux.agent_screen(id, &runtime).apply(&mut runtime, None);
+            mux.agent_runtime_by_pane
+                .write()
+                .insert(id, runtime.clone());
+            runtime
+        };
+
+        let waiting = observed(171, GROK_BLOCKED_TITLE);
+        assert_eq!(
+            (waiting.turn_state.clone(), waiting.turn_phase.as_deref()),
+            (
+                crate::agent::AgentTurnState::WaitingOnUser,
+                Some("waiting for a decision")
+            )
+        );
+        assert!(crate::agent::input_blocked_reason(&waiting).is_some());
+        assert!(matches!(
+            mux.agent_input_box(171),
+            AgentInputBox::Blocked(_)
+        ));
+
+        let working = observed(172, GROK_WORKING_TITLE);
+        assert_eq!(
+            working.turn_state,
+            crate::agent::AgentTurnState::WaitingOnAgent
+        );
+        assert_eq!(
+            mux.agent_input_box(172),
+            AgentInputBox::GrokTranscriptFocused
+        );
+        FAKE_PANE_WRITES.lock().clear();
+        mux.focus_grok_input_box(172).unwrap();
+        assert_eq!(*FAKE_PANE_WRITES.lock(), b" ");
     }
 
     #[test]

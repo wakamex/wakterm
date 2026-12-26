@@ -1,5 +1,5 @@
 {
-  "codec_version": 79,
+  "codec_version": 80,
   "shapes": {
     "AcknowledgeAgentAttention": {
       "STRUCT": [
@@ -547,6 +547,9 @@
         },
         "1": {
           "Agy": "UNIT"
+        },
+        "10": {
+          "Grok": "UNIT"
         },
         "2": {
           "Claude": "UNIT"

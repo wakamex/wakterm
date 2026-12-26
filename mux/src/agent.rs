@@ -74,6 +74,8 @@ pub enum AgentHarness {
     Muse,
     /// endchat, a chat that never ends, kept as a profile directory.
     Endchat,
+    /// xAI's Grok Build CLI, from version 2.0.
+    Grok,
 }
 
 /// How an agent of a harness is restored after a mux restart.
@@ -161,6 +163,7 @@ const OPENCODE: HarnessSpec = HarnessSpec {
 const ZCODE: HarnessSpec = HarnessSpec::new("zcode", &["zcode", "zcode.cjs"]);
 const DEVIN: HarnessSpec = HarnessSpec::new("devin", &["devin"]);
 const MUSE: HarnessSpec = HarnessSpec::new("muse", &["muse"]);
+const GROK: HarnessSpec = HarnessSpec::new("grok", &["grok", "grok.exe"]);
 const ENDCHAT: HarnessSpec = HarnessSpec {
     turns_survive_mux_restart: true,
     ..HarnessSpec::new("endchat", &["endchat"])
@@ -168,7 +171,7 @@ const ENDCHAT: HarnessSpec = HarnessSpec {
 
 impl AgentHarness {
     /// Every harness Wakterm supports.
-    pub const KNOWN: [AgentHarness; 9] = [
+    pub const KNOWN: [AgentHarness; 10] = [
         AgentHarness::Agy,
         AgentHarness::Claude,
         AgentHarness::Codex,
@@ -178,6 +181,7 @@ impl AgentHarness {
         AgentHarness::Devin,
         AgentHarness::Muse,
         AgentHarness::Endchat,
+        AgentHarness::Grok,
     ];
 
     /// This harness's facts, or None for an unknown program.
@@ -193,6 +197,7 @@ impl AgentHarness {
             AgentHarness::Devin => &DEVIN,
             AgentHarness::Muse => &MUSE,
             AgentHarness::Endchat => &ENDCHAT,
+            AgentHarness::Grok => &GROK,
         })
     }
 
@@ -1141,6 +1146,77 @@ fn normalize_muse_argv(argv: &mut Vec<String>) {
     }
 }
 
+/// Keep a grok command's options and drop its session selectors, its
+/// initial prompt and the worktree it asks for, which would pick another
+/// session, start a turn or make a new worktree on restore. A bare word is
+/// the prompt unless it follows an option that takes a value.
+fn normalize_grok_argv(argv: &mut Vec<String>) {
+    const VALUE_OPTIONS: &[&str] = &[
+        "--add-dir",
+        "--agent",
+        "--agents",
+        "--allow",
+        "--allowedTools",
+        "--allowed-tools",
+        "--cwd",
+        "--debug-file",
+        "--deny",
+        "--disallowedTools",
+        "--disallowed-tools",
+        "--effort",
+        "--leader-socket",
+        "--max-turns",
+        "--model",
+        "-m",
+        "--permission-mode",
+        "--reasoning-effort",
+        "--rules",
+        "--sandbox",
+        "--system-prompt",
+        "--system-prompt-file",
+        "--system-prompt-override",
+        "--tools",
+    ];
+    /// Options dropped with their value, which is optional for some.
+    const DROPPED: &[&str] = &[
+        "--resume",
+        "-r",
+        "--fork",
+        "--session-id",
+        "-s",
+        "--single",
+        "-p",
+        "--worktree",
+        "-w",
+        "--worktree-ref",
+        "--ref",
+        "--prompt-file",
+        "--prompt-json",
+        "--output-format",
+        "--json-schema",
+    ];
+    let original = std::mem::take(argv);
+    let mut args = original.into_iter().peekable();
+    argv.extend(args.next());
+    while let Some(arg) = args.next() {
+        let name = arg.split('=').next().unwrap_or_default();
+        if arg == "--" {
+            break;
+        } else if DROPPED.contains(&name) {
+            if !arg.contains('=') {
+                args.next_if(|value| !value.starts_with('-'));
+            }
+        } else if matches!(name, "--continue" | "-c" | "--fork-session") || !arg.starts_with('-') {
+            continue;
+        } else if VALUE_OPTIONS.contains(&arg.as_str()) {
+            argv.push(arg);
+            argv.extend(args.next());
+        } else {
+            argv.push(arg);
+        }
+    }
+}
+
 /// Keep a gemini command's options and drop its session selectors and the
 /// options that run a prompt, which would pick another session or start a
 /// turn on restore. Gemini runs under node, so a command read from its
@@ -1293,6 +1369,7 @@ pub(crate) fn remove_native_resume_selector(
         AgentHarness::Opencode => return normalize_opencode_argv(argv),
         AgentHarness::Devin => normalize_devin_argv(argv),
         AgentHarness::Muse => normalize_muse_argv(argv),
+        AgentHarness::Grok => normalize_grok_argv(argv),
         AgentHarness::Gemini => normalize_gemini_argv(argv),
         AgentHarness::Endchat | AgentHarness::Unknown => return false,
     }
@@ -1574,7 +1651,7 @@ pub(crate) fn stop_hint(harness: &AgentHarness) -> Option<&'static str> {
         | AgentHarness::Devin
         | AgentHarness::Muse
         | AgentHarness::Opencode => Some("interrupt"),
-        AgentHarness::Agy | AgentHarness::Gemini => Some("cancel"),
+        AgentHarness::Agy | AgentHarness::Gemini | AgentHarness::Grok => Some("cancel"),
         _ => None,
     }
 }
@@ -1610,7 +1687,7 @@ pub fn stop_key(harness: &AgentHarness, lines: &[wakterm_term::Line]) -> Option<
         .take(STOP_HINT_LINES)
         .find_map(|line| {
             let words = line
-                .split(|c: char| c.is_whitespace() || "()\u{b7}\u{2022},".contains(c))
+                .split(|c: char| c.is_whitespace() || "()\u{b7}\u{2022},:".contains(c))
                 .filter(|word| !word.is_empty())
                 .collect::<Vec<_>>();
             (1..words.len()).rev().find_map(|at| {
@@ -1724,6 +1801,13 @@ pub fn input_box_blocked(
             Some(text) if !text.is_empty() => Some("the input box holds text the user is typing"),
             Some(_) => None,
         },
+        AgentHarness::Grok => match crate::harness::grok::input_box(lines) {
+            None => Some("Grok's input box is not on screen or not in its usual mode"),
+            Some(state) if !state.text.is_empty() => {
+                Some("the input box holds text the user is typing")
+            }
+            Some(_) => None,
+        },
         _ => None,
     }
 }
@@ -1781,6 +1865,9 @@ pub struct AgentScreen {
     /// The screen shows Claude's input box, which it draws only past its
     /// startup prompts.
     pub claude_input_box: bool,
+    /// What a harness whose records do not show it waits on the user for
+    /// before its running turn goes on, such as a permission.
+    pub waiting_for: Option<&'static str>,
 }
 
 impl AgentScreen {
@@ -1792,6 +1879,10 @@ impl AgentScreen {
         }
         if self.waiting_for_first_input {
             mark_waiting_for_first_input(runtime);
+        }
+        if let Some(waiting_for) = self.waiting_for.filter(|_| turn_running(runtime)) {
+            runtime.turn_state = AgentTurnState::WaitingOnUser;
+            runtime.turn_phase = Some(format!("{CLAUDE_WAITING_PHASE_PREFIX}{waiting_for}"));
         }
         // A Claude past its startup prompts with no record of its session
         // never writes one: it lost it, as when its disk was full as it
@@ -2059,6 +2150,17 @@ pub(crate) fn refresh_runtime_from_harness_with_expected_session(
                 .or_else(|| crate::harness::muse::resumed_session(&metadata.launch_cmd))
                 .as_deref(),
         ),
+        AgentHarness::Grok => crate::harness::grok::observe(
+            cwd,
+            metadata.adopted_pid,
+            metadata.adopted_start_time,
+            runtime.session_path.as_deref(),
+            expected_session
+                .filter(|expected| expected.harness == AgentHarness::Grok)
+                .map(|expected| expected.session_id.clone())
+                .or_else(|| crate::harness::grok::named_session(&metadata.launch_cmd))
+                .as_deref(),
+        ),
         AgentHarness::Devin => crate::harness::devin::observe(
             cwd,
             runtime.session_path.as_deref(),
@@ -2230,6 +2332,7 @@ pub fn pending_observer_detail(
         AgentHarness::Devin => Some("devin session has not appeared yet".to_string()),
         AgentHarness::Muse => Some("muse session has not appeared yet".to_string()),
         AgentHarness::Endchat => Some("the endchat profile has no state yet".to_string()),
+        AgentHarness::Grok => Some("grok session has not appeared yet".to_string()),
         AgentHarness::Unknown => None,
     }
 }
@@ -2589,6 +2692,7 @@ pub fn records_input_events(harness: &AgentHarness) -> bool {
             | AgentHarness::Agy
             | AgentHarness::Devin
             | AgentHarness::Muse
+            | AgentHarness::Grok
     )
 }
 
@@ -3849,7 +3953,11 @@ pub fn native_resume_command(
     }
     if matches!(
         harness,
-        AgentHarness::Agy | AgentHarness::Claude | AgentHarness::Gemini | AgentHarness::Muse
+        AgentHarness::Agy
+            | AgentHarness::Claude
+            | AgentHarness::Gemini
+            | AgentHarness::Muse
+            | AgentHarness::Grok
     ) {
         anyhow::ensure!(
             is_uuid(session_id.trim()),
@@ -3894,7 +4002,8 @@ pub fn native_resume_command(
             AgentHarness::Claude
             | AgentHarness::Gemini
             | AgentHarness::Zcode
-            | AgentHarness::Devin => "--resume",
+            | AgentHarness::Devin
+            | AgentHarness::Grok => "--resume",
             AgentHarness::Codex | AgentHarness::Muse => "resume",
             _ => unreachable!(),
         }
@@ -3949,6 +4058,8 @@ pub(crate) fn agent_observer_watch_roots(harness: &AgentHarness, cwd: &str) -> V
         AgentHarness::Muse => {
             crate::harness::muse::data_dir_for(None).map(|data| vec![data.join("sessions")])
         }
+        AgentHarness::Grok => crate::harness::grok::home_for(None)
+            .map(|home| vec![crate::harness::grok::sessions_dir(&home)]),
         // Profiles named with a `/` live elsewhere and are read when the
         // observer polls.
         AgentHarness::Endchat => home_dir().map(|home| vec![home.join(".endchat")]),
@@ -3983,6 +4094,7 @@ pub(crate) fn agent_observer_artifact_paths(
         AgentHarness::Devin => crate::harness::devin::parse_session_url(session_path)
             .map(|(path, _)| sqlite_files(&path))
             .unwrap_or_default(),
+        AgentHarness::Grok => sqlite_files(Path::new(session_path)),
         AgentHarness::Endchat => ["state.json", "turns.jsonl"]
             .iter()
             .map(|name| Path::new(session_path).join(name))
@@ -4115,6 +4227,7 @@ pub fn restorable_session_id(
             .map(|(_, session_id)| session_id)
             .filter(|session_id| is_opencode_session_id(session_id))),
         AgentHarness::Muse => Ok(crate::harness::muse::session_id_of(path)),
+        AgentHarness::Grok => Ok(crate::harness::grok::session_id_of(path)),
         AgentHarness::Gemini => {
             Ok(crate::harness::gemini::session_id_of(path).filter(|id| is_uuid(id)))
         }
@@ -4125,6 +4238,21 @@ pub fn restorable_session_id(
             .map(|(_, session_id)| session_id)
             .filter(|session_id| is_devin_session_id(session_id))),
         _ => Ok(None),
+    }
+}
+
+/// When the process `process_id`, whose start time is
+/// `expected_start_time`, started, where Wakterm can tell.
+pub(crate) fn process_started_at(
+    process_id: Option<u32>,
+    expected_start_time: Option<u64>,
+) -> Option<DateTime<Utc>> {
+    #[cfg(target_os = "linux")]
+    return linux_process_started_at(process_id, expected_start_time).map(DateTime::from);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (process_id, expected_start_time);
+        None
     }
 }
 
@@ -5771,6 +5899,7 @@ mod test {
             AgentHarness::Devin => 6,
             AgentHarness::Muse => 7,
             AgentHarness::Endchat => 8,
+            AgentHarness::Grok => 9,
             AgentHarness::Unknown => unreachable!(),
         };
         let mut names = std::collections::HashSet::new();
@@ -6007,6 +6136,7 @@ mod test {
             turn_stopped: false,
             waiting_for_first_input: false,
             claude_input_box,
+            waiting_for: None,
         };
 
         // A startup prompt on screen: still starting, input held.
@@ -7789,7 +7919,7 @@ mod test {
     }
 
     /// `harnesses.toml` from [agent-spec-sheet](https://github.com/wakamex/agent-spec-sheet)
-    /// at commit 1d70bea, byte for byte. Replace it with a newer commit's copy when the
+    /// at commit d72c554, byte for byte. Replace it with a newer commit's copy when the
     /// spec changes; this test then fails until Wakterm's path resolvers agree.
     #[cfg(target_os = "linux")]
     const HARNESS_SPEC: &str = include_str!("../tests/harnesses.toml");
@@ -7803,7 +7933,7 @@ mod test {
         let spec: toml::Table = HARNESS_SPEC.parse().unwrap();
         // Each harness Wakterm reads, under its key in the spec, and the
         // location Wakterm reads for a harness process.
-        let resolvers: [(&str, fn(Option<u32>) -> Option<PathBuf>); 9] = [
+        let resolvers: [(&str, fn(Option<u32>) -> Option<PathBuf>); 10] = [
             ("agy", |_| crate::harness::agy::root()),
             ("claude", claude_sessions_root_for),
             ("codex", codex_sessions_root_for),
@@ -7813,6 +7943,7 @@ mod test {
                     .and_then(|main| main.parent().map(Path::to_path_buf))
             }),
             ("gemini", crate::harness::gemini::root_for),
+            ("grok", crate::harness::grok::home_for),
             ("muse", crate::harness::muse::data_dir_for),
             ("opencode", crate::harness::opencode::db_path),
             ("zcode", |_| zcode_db_path()),
@@ -11445,6 +11576,43 @@ mod test {
         let url = format!("opencode://session?db=/tmp/opencode.db&id={session}");
         assert_eq!(
             restorable_session_id(&AgentHarness::Opencode, Path::new(&url)).unwrap(),
+            Some(session.to_string())
+        );
+    }
+
+    #[test]
+    fn grok_is_detected_and_resumed_by_exact_session() {
+        assert_eq!(infer_harness("grok", None), AgentHarness::Grok);
+        assert_eq!(infer_harness("", Some("grok")), AgentHarness::Grok);
+        let session = "adaa129a-fc13-4d05-9e7c-69de4c12adb6";
+        for launch_cmd in [
+            "grok --model grok-4.7 --always-approve",
+            "grok --model grok-4.7 -r a-title --always-approve 'fix the bug'",
+            "grok --continue --model grok-4.7 -w --always-approve",
+            "grok --model grok-4.7 --resume=other --always-approve -- fix it",
+        ] {
+            let command = native_resume_command(&AgentHarness::Grok, launch_cmd, session).unwrap();
+            assert_eq!(
+                command
+                    .get_argv()
+                    .iter()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>(),
+                [
+                    "grok",
+                    "--model",
+                    "grok-4.7",
+                    "--always-approve",
+                    "--resume",
+                    session
+                ],
+                "{launch_cmd}"
+            );
+        }
+        assert!(native_resume_command(&AgentHarness::Grok, "grok", "a title").is_err());
+        let path = format!("/home/u/.grok/agent-host/sessions/{session}/session.sqlite");
+        assert_eq!(
+            restorable_session_id(&AgentHarness::Grok, Path::new(&path)).unwrap(),
             Some(session.to_string())
         );
     }

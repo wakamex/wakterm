@@ -1,6 +1,6 @@
 # Harness adapter contract
 
-Wakterm runs coding agents such as Claude Code, Codex, agy, Gemini CLI, OpenCode, ZCode, Devin, Muse and endchat as terminal programs in panes it owns. This page describes the end state for how Wakterm observes and drives them: one adapter per harness, fed by the channels each harness offers in a fixed order of authority, with the pane's screen read only for facts no other channel records. [consolidation-roadmap.md](consolidation-roadmap.md) items 1, 2 and 7 are the steps toward it.
+Wakterm runs coding agents such as Claude Code, Codex, agy, Gemini CLI, OpenCode, ZCode, Devin, Grok, Muse and endchat as terminal programs in panes it owns. This page describes the end state for how Wakterm observes and drives them: one adapter per harness, fed by the channels each harness offers in a fixed order of authority, with the pane's screen read only for facts no other channel records. [consolidation-roadmap.md](consolidation-roadmap.md) items 1, 2 and 7 are the steps toward it.
 
 ## What an adapter provides
 
@@ -51,4 +51,4 @@ Delivering a prompt, steering and answering a dialog are one operation on the se
 - Codex: its app-server for the session is the authority for turns, input, approvals and driving.
 - Claude Code: the transcript for turns and input membership; the hook journal Wakterm passes with `--settings` for live ends, replies, background tasks, waits on the user and file changes; the screen for question choices and the input box. [claude-turn-records.md](claude-turn-records.md) lists the records.
 - agy: OSC 7501 for live state, enabled by answering agy's query and by `AGY_CLI_OSC7501=on` at launch; its CLI log for which prompt is open and for confirming input; its transcript for turns; the screen for a prompt's choices and the input box. Its local API may later replace keys for agy that Wakterm launches, once a live test shows agy's terminal UI stays in step with it.
-- Gemini CLI, OpenCode, ZCode, Devin, Muse and endchat move to the contract one at a time, each after its channels are inventoried and captured.
+- Gemini CLI, OpenCode, ZCode, Devin, Grok, Muse and endchat move to the contract one at a time, each after its channels are inventoried and captured.

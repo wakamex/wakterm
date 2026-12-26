@@ -752,7 +752,8 @@ fn working(runtime: &AgentRuntimeSnapshot) -> bool {
 /// Whether a message submitted during a turn of this harness is read by that
 /// turn after its current step, as each of these did when tested live. agy
 /// does once its send-now key is pressed for the message it holds. Gemini
-/// CLI holds the message until the turn ends, and the others are untested.
+/// CLI holds the message until the turn ends, Grok does unless its user set it
+/// to steer, and the others are untested.
 pub fn steers_running_turn(harness: &AgentHarness) -> bool {
     matches!(
         harness,
@@ -1378,6 +1379,7 @@ mod tests {
             AgentHarness::Muse,
             AgentHarness::Opencode,
             AgentHarness::Gemini,
+            AgentHarness::Grok,
             AgentHarness::Zcode,
         ] {
             for mode in [Steer, Idle, Now] {
@@ -1391,7 +1393,7 @@ mod tests {
             let working = |mode| status(harness.clone(), AgentTurnState::WaitingOnAgent, mode);
             let unsupported = Some(AgentAdmissionStatus::Unsupported);
             let (steer, now) = match harness {
-                AgentHarness::Gemini => (unsupported, None),
+                AgentHarness::Gemini | AgentHarness::Grok => (unsupported, None),
                 AgentHarness::Zcode => (unsupported.clone(), unsupported),
                 _ => (None, None),
             };

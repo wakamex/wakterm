@@ -29,7 +29,7 @@ sessions = [
   "archived_sessions/rollout-*.jsonl",
   "archived_sessions/rollout-*.jsonl.zst",
 ]
-format = "JSON Lines; reasoning is encrypted except for summaries some models write. Codex compresses cold rollouts in the background into rollout-*.jsonl.zst, Zstandard-compressed JSON Lines with the same records, and writes a plain .jsonl again when a compressed session is resumed; files ending in .tmp are compressions in progress. Most history is compressed: on this host 1,393 of 1,424 rollouts in sessions/ and all 31 in archived_sessions/. Archiving a conversation moves its file from sessions/ to archived_sessions/."
+format = "JSON Lines; reasoning is encrypted except for summaries some models write. Codex compresses rollouts untouched for 7 days in the background into rollout-*.jsonl.zst, Zstandard-compressed JSON Lines with the same records, so a running session is always a plain .jsonl. Resuming a compressed session decompresses it back to the plain .jsonl path and removes the .zst; files ending in .tmp are compressions in progress. Most history is compressed: on this host 1,393 of 1,424 rollouts in sessions/ and all 31 in archived_sessions/. Archiving a conversation moves its file from sessions/ to archived_sessions/."
 readers = ["sch", "clanker-analytics", "wakterm"]
 
 [agy]
@@ -85,9 +85,10 @@ sessions = [
   "sessions/<URL-encoded working directory>/<id>/chat_history.jsonl",
   "sessions/<URL-encoded working directory>/<id>/summary.json",
   "sessions/<URL-encoded working directory>/<id>/events.jsonl",
+  "agent-host/sessions/<id>/session.sqlite",
 ]
-format = "JSON Lines without timestamps; summary.json has the session's created_at and events.jsonl has ts per turn event. User lines with synthetic_reason are injected reminders. Reasoning lines carry a readable summary next to encrypted_content."
-readers = ["sch"]
+format = "JSON Lines without timestamps; summary.json has the session's created_at and events.jsonl has ts per turn event. User lines with synthetic_reason are injected reminders. Reasoning lines carry a readable summary next to encrypted_content. Cursor renamed its products Grok Build on 2026-11-30: from 2.0, grok, agent and cursor-agent can all start one program, agent-host, whose --version ends in [unified]. agent-host writes each session to agent-host/sessions/<id>/session.sqlite. ItemTable's key agentHost:sessionManifest is JSON whose latestRootBlobIdHex names the root, and cursorDiskKV holds protobuf blobs under agentKv:blob:<hash>: the root lists the turns by hash (field 8), and a turn names its user message and steps and, once settled, how and when it ended. agent-host/projects/<folder>/agent-transcripts/<id>/<id>.jsonl is a plain transcript, rewritten whole on each save, that does not say when a turn ended. active_sessions.json lists each running process with its pid, start time, session and directory."
+readers = ["sch", "wakterm"]
 
 [dsh]
 name = "DeepSeek Harness"
@@ -100,7 +101,7 @@ readers = ["sch"]
 name = "Cursor Agent"
 home = "~/.cursor"
 sessions = ["chats/<MD5 of workspace path>/<id>/store.db"]
-format = "SQLite, one database per chat, with blobs (id, data) and meta tables. Messages are JSON blobs with role and content, beside binary tree records, in insertion order with no per-message time. meta key '0' is hex-encoded JSON with createdAt (ms). The first string user message names the workspace in a <user_info> block. Reasoning is stored redacted and cannot be read."
+format = "SQLite, one database per chat, with blobs (id, data) and meta tables. Messages are JSON blobs with role and content, beside binary tree records, in insertion order with no per-message time. meta key '0' is hex-encoded JSON with createdAt (ms). The first string user message names the workspace in a <user_info> block. Reasoning is stored redacted and cannot be read. Cursor Agent is now part of Grok Build (see grok), and its history stays here. The last Cursor Agent builds still write here when run by path from ~/.local/share/cursor-agent/versions/, as AOP runs them."
 readers = ["sch"]
 
 [muse]

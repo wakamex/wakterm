@@ -2879,8 +2879,8 @@ async fn interrupt_agent(
 
 /// Makes an agent's input box ready for a message: reports why nothing may
 /// be written, sets aside a draft in Claude's box that nobody is typing, or
-/// closes agy's quota menu or skips its feedback survey, and confirms on the screen that the box is
-/// then empty.
+/// closes agy's quota menu, skips its feedback survey or gives Grok's box the
+/// keyboard, and confirms on the screen that the box is then empty.
 async fn prepare_agent_input_box(pane_id: mux::pane::PaneId) -> anyhow::Result<Option<String>> {
     use mux::AgentInputBox;
     let mut input_box = Mux::get().agent_input_box(pane_id);
@@ -2927,6 +2927,15 @@ async fn prepare_agent_input_box(pane_id: mux::pane::PaneId) -> anyhow::Result<O
                 AgentInputBox::Ready => None,
                 _ => Some("agy's feedback survey did not close when skipped".to_string()),
             })
+        }
+        AgentInputBox::GrokTranscriptFocused => {
+            Mux::get().focus_grok_input_box(pane_id)?;
+            let unfocused = wait_while(
+                || Mux::get().agent_input_box(pane_id) != AgentInputBox::Ready,
+                REDRAW_UNRESPONSIVE_LIMIT,
+            )
+            .await;
+            Ok(unfocused.then(|| "Grok did not give its input box the keyboard".to_string()))
         }
     }
 }

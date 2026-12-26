@@ -6,5 +6,6 @@ pub mod agy;
 pub mod claude;
 pub mod devin;
 pub mod gemini;
+pub mod grok;
 pub mod muse;
 pub mod opencode;

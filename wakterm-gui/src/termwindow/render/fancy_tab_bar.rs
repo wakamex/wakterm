@@ -1226,6 +1226,7 @@ fn harness_icon_poly(icon: TabHarnessIcon) -> &'static [Poly] {
         TabHarnessIcon::Devin => HARNESS_ICON_DEVIN_POLY,
         TabHarnessIcon::Muse => HARNESS_ICON_MUSE_POLY,
         TabHarnessIcon::Endchat => HARNESS_ICON_ENDCHAT_POLY,
+        TabHarnessIcon::Grok => HARNESS_ICON_GROK_POLY,
     }
 }
 
