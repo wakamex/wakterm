@@ -1063,17 +1063,15 @@ impl SessionHandler {
                                 for tab in window.iter() {
                                     let tab_state =
                                         window_state.tabs.entry(tab.tab_id()).or_default();
-                                    if tab_state.active_pane_id.is_none() {
-                                        tab_state.active_pane_id =
-                                            tab.get_active_pane().map(|pane| pane.pane_id());
-                                    }
-                                    let active_pane_id = window_state
-                                        .tabs
-                                        .get(&tab.tab_id())
-                                        .and_then(|tab_state| tab_state.active_pane_id)
-                                        .or_else(|| {
-                                            tab.get_active_pane().map(|pane| pane.pane_id())
-                                        });
+                                    // The client applies this as the pane it
+                                    // is in, which a zoom does not change.
+                                    let active_pane_id = mux
+                                        .get_unzoomed_active_pane_for_tab_for_current_identity(
+                                            window_id,
+                                            tab.tab_id(),
+                                        )
+                                        .map(|pane| pane.pane_id());
+                                    tab_state.active_pane_id = active_pane_id;
                                     let mut tree =
                                         tab.codec_pane_tree_with_active_pane_id(active_pane_id);
                                     mux.annotate_pane_tree_with_agent_metadata(&mut tree);
@@ -4525,7 +4523,9 @@ mod test {
                 split_right,
             )
             .unwrap();
+        // Adds only the tab's active pane, which is the right one.
         mux.add_tab_and_active_pane(&split_tab).unwrap();
+        mux.add_pane(&split_left).unwrap();
         mux.add_tab_to_window(&split_tab, window_id).unwrap();
 
         TestLayout {

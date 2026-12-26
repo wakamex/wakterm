@@ -4135,12 +4135,8 @@ impl TermWindow {
     }
 
     fn get_active_pane_no_overlay(&self) -> Option<Arc<dyn Pane>> {
-        let mux = Mux::get();
-        mux.get_active_pane_for_window_for_current_identity(self.mux_window_id)
-            .or_else(|| {
-                self.get_active_mux_tab()
-                    .and_then(|tab| tab.get_active_pane())
-            })
+        let tab = self.get_active_mux_tab()?;
+        Mux::get().get_active_pane_for_tab_for_current_identity(self.mux_window_id, tab.tab_id())
     }
 
     fn activate_local_pane_index(&mut self, tab: &Arc<Tab>, pane_index: usize) {

@@ -14,7 +14,7 @@ When a commit advances or settles an item, update its status here in the same co
 2. The possible regressions R2, R5, R6 and R9, each a short check against the code.
 3. The harness table in item 7, then its per-harness modules together with item 2.
 4. Items 1, 4 and 6, one at a time, each starting with its check.
-5. Items 2, 3, 8 and 9, and the remaining regressions.
+5. Items 2, 3, 8, 9 and 10, and the remaining regressions.
 
 ## 1. Prompt delivery runs through four separate paths
 
@@ -137,6 +137,18 @@ General change: give `wakterm-panes` a `memory.high` some gigabytes below the ho
 Check first: measure the panes' normal combined peak over a few days from `wakterm-panes`' `memory.peak` and `memory.current`, and confirm a limit above that peak leaves headroom for the host's other services; then reproduce a runaway allocation in a pane with the limit set and compare host responsiveness with and without it.
 
 Status: `unverified`
+
+## 10. A tab's active pane is stored twice
+
+Problem: each tab keeps one active pane of its own, and each client's view keeps the pane that client is in for the same tab. The two are updated by different paths, so they drift apart, and code that uses one disagrees with code that uses the other.
+
+Evidence: closing the pane a client was in left its view naming the closed pane, so the next split or spawn failed with `tab to have a pane` while typing still worked, because typing fell back to the tab's own active pane and spawning did not.
+
+General change: each client's view is the only record of where that client is, as a list of its recently used panes per tab, and one lookup in the mux turns it into a live pane. The tab's own active pane and its recency list go away, and operations that act on the active pane, such as zooming and moving in a direction, are given the pane by their caller. This changes the pane tree and the client view state that cross the mux protocol.
+
+Check first: list what uses the tab's own active pane where no client is involved, such as saved sessions, tmux control mode and the CLI, and decide what each should use instead.
+
+Status: `in progress`. Every lookup of a client's active pane goes through `Mux::resolve_active_pane`, which returns only a pane that is live in the tab, and a client whose pane closes or moves away goes to that pane's neighbor. Left: removing the tab's own active pane.
 
 ## Possible regressions
 

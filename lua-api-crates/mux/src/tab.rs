@@ -50,7 +50,13 @@ impl UserData for MuxTab {
         methods.add_method("active_pane", |_, this, _: ()| {
             let mux = get_mux()?;
             let tab = this.resolve(&mux)?;
-            Ok(tab.get_active_pane().map(|pane| MuxPane(pane.pane_id())))
+            let tab_id = tab.tab_id();
+            Ok(mux
+                .window_containing_tab(tab_id)
+                .and_then(|window_id| {
+                    mux.get_active_pane_for_tab_for_current_identity(window_id, tab_id)
+                })
+                .map(|pane| MuxPane(pane.pane_id())))
         });
         methods.add_method("panes", |_, this, _: ()| {
             let mux = get_mux()?;

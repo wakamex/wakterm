@@ -1032,7 +1032,12 @@ impl Tab {
     /// The pane is still live in the mux; the intent is for the pane to
     /// be added to a different tab.
     pub fn remove_pane(&self, pane_id: PaneId) -> Option<Arc<dyn Pane>> {
-        self.inner.lock().remove_pane(pane_id)
+        let neighbors = self.neighbors_of_pane(pane_id);
+        let pane = self.inner.lock().remove_pane(pane_id)?;
+        if let Some(mux) = Mux::try_get() {
+            mux.move_clients_off_pane(pane_id, &neighbors);
+        }
+        Some(pane)
     }
 
     pub fn can_close_without_prompting(&self, reason: CloseReason) -> bool {
@@ -1045,6 +1050,42 @@ impl Tab {
 
     pub fn get_active_pane(&self) -> Option<Arc<dyn Pane>> {
         self.inner.lock().get_active_pane()
+    }
+
+    /// The panes that can be active in the tab for a client whose own active
+    /// pane is `preferred`, best first: the zoomed pane, since it is the one
+    /// on screen, unless `ignore_zoom`; the preferred pane, if it is in the
+    /// tab; the tab's own active pane; and the others in tree order.
+    pub(crate) fn active_pane_candidates(
+        &self,
+        preferred: Option<PaneId>,
+        ignore_zoom: bool,
+    ) -> Vec<Arc<dyn Pane>> {
+        let mut inner = self.inner.lock();
+        let zoomed = inner.zoomed.clone().filter(|_| !ignore_zoom);
+        let active = inner.active;
+        let panes = inner
+            .iter_panes_ignoring_zoom()
+            .into_iter()
+            .map(|positioned| positioned.pane)
+            .collect::<Vec<_>>();
+        let preferred = panes
+            .iter()
+            .find(|pane| Some(pane.pane_id()) == preferred)
+            .cloned();
+        zoomed
+            .into_iter()
+            .chain(preferred)
+            .chain(panes.get(active).cloned())
+            .chain(panes.iter().cloned())
+            .collect()
+    }
+
+    /// The panes a client goes to when the pane it is in closes, best first:
+    /// those before it in the tab, nearest first, then those after it. Empty
+    /// when the pane is not in the tab.
+    pub(crate) fn neighbors_of_pane(&self, pane_id: PaneId) -> Vec<PaneId> {
+        neighbors(&self.inner.lock().pane_ids(), pane_id)
     }
 
     #[allow(unused)]
@@ -1118,6 +1159,20 @@ impl Tab {
     pub fn get_zoomed_pane(&self) -> Option<Arc<dyn Pane>> {
         self.inner.lock().get_zoomed_pane()
     }
+}
+
+/// The other panes of `pane_ids`, those before `pane_id` first, nearest
+/// first, then those after it.
+fn neighbors(pane_ids: &[PaneId], pane_id: PaneId) -> Vec<PaneId> {
+    let Some(index) = pane_ids.iter().position(|id| *id == pane_id) else {
+        return Vec::new();
+    };
+    pane_ids[..index]
+        .iter()
+        .rev()
+        .chain(&pane_ids[index + 1..])
+        .copied()
+        .collect()
 }
 
 impl TabInner {
@@ -2027,6 +2082,13 @@ impl TabInner {
             .is_empty()
     }
 
+    fn pane_ids(&mut self) -> Vec<PaneId> {
+        self.iter_panes_ignoring_zoom()
+            .iter()
+            .map(|positioned| positioned.pane.pane_id())
+            .collect()
+    }
+
     fn remove_pane(&mut self, pane_id: PaneId) -> Option<Arc<dyn Pane>> {
         let panes = self.remove_pane_if(|_, pane| pane.pane_id() == pane_id, false);
         for pane in panes {
@@ -2040,6 +2102,7 @@ impl TabInner {
         F: Fn(usize, &Arc<dyn Pane>) -> bool,
     {
         let mut dead_panes = vec![];
+        let pane_ids = kill.then(|| self.pane_ids()).unwrap_or_default();
         let zoomed_pane = self.zoomed.as_ref().map(|p| p.pane_id());
 
         {
@@ -2131,10 +2194,17 @@ impl TabInner {
         }
 
         if !dead_panes.is_empty() && kill {
-            let to_kill: Vec<_> = dead_panes.iter().map(|p| p.pane_id()).collect();
+            // The tab no longer holds these panes, so their neighbors are
+            // found here. Clients move off them outside this tab's lock,
+            // which the clients' views are locked around elsewhere.
+            let to_kill: Vec<_> = dead_panes
+                .iter()
+                .map(|pane| (pane.pane_id(), neighbors(&pane_ids, pane.pane_id())))
+                .collect();
             promise::spawn::spawn_into_main_thread(async move {
                 let mux = Mux::get();
-                for pane_id in to_kill.into_iter() {
+                for (pane_id, neighbors) in to_kill {
+                    mux.move_clients_off_pane(pane_id, &neighbors);
                     mux.remove_pane(pane_id);
                 }
             })

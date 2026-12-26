@@ -187,12 +187,7 @@ fn snapshot_rows(
     let mut rows = Vec::with_capacity(window.len());
     for tab in window.iter() {
         let tab_id = tab.tab_id();
-        let active_pane = mux
-            .active_view_id()
-            .and_then(|view_id| {
-                mux.get_active_pane_for_tab_for_client(view_id.as_ref(), window_id, tab_id)
-            })
-            .or_else(|| tab.get_active_pane());
+        let active_pane = mux.get_active_pane_for_tab_for_current_identity(window_id, tab_id);
         let active_pane_id = active_pane.as_ref().map(|pane| pane.pane_id());
         let cwd = active_pane
             .as_ref()

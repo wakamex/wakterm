@@ -6107,20 +6107,10 @@ impl Mux {
         let Some(window) = self.get_window(window_id) else {
             return HashMap::new();
         };
-        let view_id = self.active_view_id();
         let mut rows = Vec::with_capacity(window.len());
         for tab in window.iter() {
             let explicit = self.raw_tab_title(tab.tab_id());
-            let pane = view_id
-                .as_ref()
-                .and_then(|view_id| {
-                    self.get_active_pane_for_tab_for_client(
-                        view_id.as_ref(),
-                        window_id,
-                        tab.tab_id(),
-                    )
-                })
-                .or_else(|| tab.get_active_pane());
+            let pane = self.get_active_pane_for_tab_for_current_identity(window_id, tab.tab_id());
             let automatic = self
                 .aggregate_agent_folder_title_for_tab(tab)
                 .or_else(|| {
@@ -6959,14 +6949,58 @@ impl Mux {
         window_id: WindowId,
         tab_id: TabId,
     ) -> Option<PaneId> {
-        self.client_views
-            .read()
-            .get(view_id)?
-            .windows
-            .get(&window_id)?
-            .tabs
-            .get(&tab_id)?
-            .active_pane_id
+        self.get_active_pane_for_tab_for_client(view_id, window_id, tab_id)
+            .map(|pane| pane.pane_id())
+    }
+
+    /// The tab's active pane for the client view, or for no client in
+    /// particular. The client's own pane is only a preference: it can have
+    /// closed or moved to another tab since. Every reader of a client's
+    /// active pane goes through here, so none can be given a pane that is
+    /// not live in the tab, and None means the tab has no live pane.
+    fn resolve_active_pane(
+        &self,
+        view_id: Option<&ClientViewId>,
+        window_id: WindowId,
+        tab_id: TabId,
+        ignore_zoom: bool,
+    ) -> Option<Arc<dyn Pane>> {
+        let preferred = view_id.and_then(|view_id| {
+            self.client_views
+                .read()
+                .get(view_id)?
+                .windows
+                .get(&window_id)?
+                .tabs
+                .get(&tab_id)?
+                .active_pane_id
+        });
+        let candidates = self
+            .get_tab(tab_id)?
+            .active_pane_candidates(preferred, ignore_zoom);
+        let panes = self.panes.read();
+        candidates
+            .into_iter()
+            .find(|pane| panes.contains_key(&pane.pane_id()))
+    }
+
+    pub fn get_active_pane_for_tab_for_current_identity(
+        &self,
+        window_id: WindowId,
+        tab_id: TabId,
+    ) -> Option<Arc<dyn Pane>> {
+        let view_id = self.active_view_id();
+        self.resolve_active_pane(view_id.as_deref(), window_id, tab_id, false)
+    }
+
+    /// The pane the current client is in once nothing in the tab is zoomed.
+    pub fn get_unzoomed_active_pane_for_tab_for_current_identity(
+        &self,
+        window_id: WindowId,
+        tab_id: TabId,
+    ) -> Option<Arc<dyn Pane>> {
+        let view_id = self.active_view_id();
+        self.resolve_active_pane(view_id.as_deref(), window_id, tab_id, true)
     }
 
     pub fn get_active_pane_for_tab_for_client(
@@ -6975,8 +7009,7 @@ impl Mux {
         window_id: WindowId,
         tab_id: TabId,
     ) -> Option<Arc<dyn Pane>> {
-        let pane_id = self.get_active_pane_id_for_tab_for_client(view_id, window_id, tab_id)?;
-        self.get_pane(pane_id)
+        self.resolve_active_pane(Some(view_id), window_id, tab_id, false)
     }
 
     pub fn get_active_pane_for_window_for_current_identity(
@@ -7847,7 +7880,6 @@ impl Mux {
         self.pane_tokens.write().remove(&pane_id);
         self.resume_tokens.write().remove(&pane_id);
         let mut changed = false;
-        let pane_location = self.resolve_pane_id(pane_id);
         self.invalidate_tab_resource_status();
         self.clear_agent_metadata(pane_id);
         self.clear_detected_agent_info(pane_id);
@@ -7858,32 +7890,48 @@ impl Mux {
         self.mirrored_agent_snapshot_by_pane
             .write()
             .remove(&pane_id);
-        if let Some(pane) = self.panes.write().remove(&pane_id).clone() {
+        // Before anyone hears of the removal. A tab that dropped the pane
+        // already has moved its clients.
+        let tabs = self.tabs.read().values().cloned().collect::<Vec<_>>();
+        if let Some(neighbors) = tabs
+            .iter()
+            .map(|tab| tab.neighbors_of_pane(pane_id))
+            .find(|neighbors| !neighbors.is_empty())
+        {
+            self.move_clients_off_pane(pane_id, &neighbors);
+        }
+        // Unlocked before the notification, whose subscribers look up panes.
+        let removed = self.panes.write().remove(&pane_id);
+        if let Some(pane) = removed {
             log::debug!("killing pane {}", pane_id);
             pane.kill();
             self.notify(MuxNotification::PaneRemoved(pane_id));
             changed = true;
         }
 
-        if let Some((_domain_id, window_id, tab_id)) = pane_location {
-            let replacement_pane_id = self
-                .get_tab(tab_id)
-                .and_then(|tab| tab.get_active_pane())
-                .map(|pane| pane.pane_id());
-            let mut client_views = self.client_views.write();
-            for view_state in client_views.values_mut() {
-                if let Some(window_state) = view_state.windows.get_mut(&window_id) {
-                    if let Some(tab_state) = window_state.tabs.get_mut(&tab_id) {
-                        if tab_state.active_pane_id == Some(pane_id) {
-                            tab_state.active_pane_id = replacement_pane_id;
-                        }
+        if changed {
+            self.recompute_pane_count();
+        }
+    }
+
+    /// Moves every client whose active pane is `pane_id`, which is leaving
+    /// its tab, to the first live pane of `neighbors`.
+    pub(crate) fn move_clients_off_pane(&self, pane_id: PaneId, neighbors: &[PaneId]) {
+        let neighbor = {
+            let panes = self.panes.read();
+            neighbors
+                .iter()
+                .copied()
+                .find(|neighbor| panes.contains_key(neighbor))
+        };
+        for view in self.client_views.write().values_mut() {
+            for window in view.windows.values_mut() {
+                for tab in window.tabs.values_mut() {
+                    if tab.active_pane_id == Some(pane_id) {
+                        tab.active_pane_id = neighbor;
                     }
                 }
             }
-        }
-
-        if changed {
-            self.recompute_pane_count();
         }
     }
 
@@ -11933,6 +11981,170 @@ mod test {
             mux.agent_runtime_by_pane.read()[&pane_id].last_turn_completed_at,
             Some(second)
         );
+    }
+
+    /// A mux with one window and two clients' views, for tests of which pane
+    /// each client is in.
+    fn mux_with_two_views() -> (Arc<Mux>, Arc<FakeDomain>, WindowId, [ClientViewId; 2]) {
+        let domain = Arc::new(FakeDomain::new());
+        let mux = Arc::new(Mux::new(Some(Arc::clone(&domain) as Arc<dyn Domain>)));
+        Mux::set_mux(&mux);
+        let window_id = *mux.new_empty_window(Some(DEFAULT_WORKSPACE.to_string()), None);
+        let view = |name: &str| {
+            let view = ClientViewId(name.to_string());
+            mux.register_client(Arc::new(ClientId::new()), Arc::new(view.clone()));
+            view
+        };
+        let views = [view("one"), view("two")];
+        (mux, domain, window_id, views)
+    }
+
+    const PANE_TEST_SIZE: TerminalSize = TerminalSize {
+        rows: 24,
+        cols: 80,
+        pixel_width: 800,
+        pixel_height: 480,
+        dpi: 96,
+    };
+
+    /// Adds a tab of three panes, `first` and the two after it.
+    fn add_three_panes(
+        mux: &Arc<Mux>,
+        domain: &FakeDomain,
+        window_id: WindowId,
+        first: PaneId,
+    ) -> Arc<Tab> {
+        let tab = Arc::new(Tab::new(&PANE_TEST_SIZE));
+        let pane = FakePane::new(first, PANE_TEST_SIZE, domain.id);
+        tab.assign_pane(&pane);
+        mux.add_tab_and_active_pane(&tab).unwrap();
+        mux.add_tab_to_window(&tab, window_id).unwrap();
+        for index in 0..2 {
+            let pane = FakePane::new(first + index + 1, PANE_TEST_SIZE, domain.id);
+            mux.add_pane(&pane).unwrap();
+            tab.split_and_insert(index, SplitRequest::default(), pane)
+                .unwrap();
+        }
+        tab
+    }
+
+    #[test]
+    fn a_closed_pane_leaves_each_client_in_its_own_neighbor() {
+        let _test_lock = TEST_MUX_LOCK.lock();
+        let executor = promise::spawn::SimpleExecutor::new();
+        let (mux, domain, window_id, [one, two]) = mux_with_two_views();
+        let _guard = TestMuxGuard;
+        let mut first = 1001;
+        // The mux closes a pane its tab still holds, as for the close key, or
+        // the tab drops it first, as when its shell exits.
+        for tab_drops_it in [false, true] {
+            // The closed pane, its neighbor, and where the other client is.
+            for (closed, neighbor, elsewhere) in [(0, 1, 2), (1, 0, 2), (2, 1, 0)] {
+                let tab = add_three_panes(&mux, &domain, window_id, first);
+                let active = |view: &ClientViewId| {
+                    mux.get_active_pane_id_for_tab_for_client(view, window_id, tab.tab_id())
+                };
+                let enter = |view: &ClientViewId, index: usize| {
+                    mux.set_active_pane_for_client_view(
+                        view,
+                        window_id,
+                        tab.tab_id(),
+                        first + index,
+                    )
+                    .unwrap()
+                };
+                enter(&one, closed);
+                enter(&two, elsewhere);
+                // The tab's own active pane is where the other client is.
+                tab.set_active_idx_no_notify(elsewhere);
+                if tab_drops_it {
+                    assert!(tab.kill_pane(first + closed));
+                    // The mux still has the pane, but it left the tab.
+                    assert_ne!(active(&one), Some(first + closed));
+                    assert!(active(&one).is_some());
+                    while mux.get_pane(first + closed).is_some() {
+                        executor.tick().unwrap();
+                    }
+                } else {
+                    mux.remove_pane(first + closed);
+                }
+                assert_eq!(active(&one), Some(first + neighbor));
+                assert_eq!(active(&two), Some(first + elsewhere));
+                first += 10;
+            }
+        }
+    }
+
+    #[test]
+    fn no_client_is_given_a_pane_that_is_gone_or_elsewhere() {
+        let _test_lock = TEST_MUX_LOCK.lock();
+        let _executor = promise::spawn::SimpleExecutor::new();
+        let (mux, domain, window_id, [one, two]) = mux_with_two_views();
+        let _guard = TestMuxGuard;
+        let active = |view: &ClientViewId, tab: &Arc<Tab>| {
+            mux.get_active_pane_id_for_tab_for_client(view, window_id, tab.tab_id())
+        };
+        let enter = |view: &ClientViewId, tab: &Arc<Tab>, pane_id: PaneId| {
+            mux.set_active_pane_for_client_view(view, window_id, tab.tab_id(), pane_id)
+                .unwrap()
+        };
+
+        // Two panes close before the tab drops either.
+        let tab = add_three_panes(&mux, &domain, window_id, 1101);
+        enter(&one, &tab, 1101);
+        {
+            let _pruning_waits = crate::activity::Activity::new();
+            mux.remove_pane(1101);
+            assert_eq!(active(&one, &tab), Some(1102));
+            mux.remove_pane(1102);
+            assert!(tab.contains_pane(1101) && tab.contains_pane(1102));
+            assert_eq!(active(&one, &tab), Some(1103));
+        }
+
+        // A pane that hears of a close already finds the replacement.
+        let tab = add_three_panes(&mux, &domain, window_id, 1111);
+        enter(&one, &tab, 1112);
+        let seen = Arc::new(Mutex::new(None));
+        {
+            let (seen, one, tab_id) = (Arc::clone(&seen), one.clone(), tab.tab_id());
+            mux.subscribe(move |notification| {
+                if let MuxNotification::PaneRemoved(1112) = notification {
+                    *seen.lock() =
+                        Mux::get().get_active_pane_id_for_tab_for_client(&one, window_id, tab_id);
+                }
+                true
+            });
+        }
+        mux.remove_pane(1112);
+        assert_eq!(*seen.lock(), Some(1111));
+
+        // A pane moved to another tab lives on there.
+        let tab = add_three_panes(&mux, &domain, window_id, 1121);
+        enter(&one, &tab, 1122);
+        let moved = tab.remove_pane(1122).unwrap();
+        assert!(mux.get_pane(1122).is_some());
+        assert_eq!(active(&one, &tab), Some(1121));
+        let other = Arc::new(Tab::new(&PANE_TEST_SIZE));
+        other.assign_pane(&moved);
+        mux.add_tab_and_active_pane(&other).unwrap();
+        mux.add_tab_to_window(&other, window_id).unwrap();
+        assert_eq!(active(&two, &other), Some(1122));
+
+        // A zoomed pane is every client's until the zoom ends.
+        let tab = add_three_panes(&mux, &domain, window_id, 1131);
+        enter(&one, &tab, 1131);
+        enter(&two, &tab, 1133);
+        tab.set_active_idx_no_notify(0);
+        tab.set_zoomed(true);
+        assert_eq!(active(&one, &tab), Some(1131));
+        assert_eq!(active(&two, &tab), Some(1131));
+        assert_eq!(
+            mux.resolve_active_pane(Some(&two), window_id, tab.tab_id(), true)
+                .map(|pane| pane.pane_id()),
+            Some(1133)
+        );
+        tab.set_zoomed(false);
+        assert_eq!(active(&two, &tab), Some(1133));
     }
 
     #[test]

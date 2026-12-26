@@ -106,17 +106,21 @@ impl LauncherArgs {
                 .enumerate()
                 .map(|(tab_idx, tab)| {
                     let tab_title = mux.effective_tab_title(tab.tab_id());
-                    let active_pane = tab.get_active_pane().expect("tab to have a pane");
+                    let active_pane = mux
+                        .get_active_pane_for_tab_for_current_identity(mux_window_id, tab.tab_id());
                     let title = if tab_title.is_empty() {
                         // The TABS launcher is the tab navigator; when a tab has
                         // no explicit title, the cwd leaf is a better discriminator
                         // than the default shell process name.
-                        cwd_leaf_label(
-                            active_pane
-                                .get_current_working_dir(CachePolicy::AllowStale)
-                                .as_ref(),
-                        )
-                        .unwrap_or_else(|| active_pane.get_title())
+                        active_pane
+                            .map(|pane| {
+                                cwd_leaf_label(
+                                    pane.get_current_working_dir(CachePolicy::AllowStale)
+                                        .as_ref(),
+                                )
+                                .unwrap_or_else(|| pane.get_title())
+                            })
+                            .unwrap_or_default()
                     } else {
                         tab_title
                     };
