@@ -1,6 +1,8 @@
 //! Asks the agents whose turns a mux restart interrupted to continue them,
 //! and the Claude and agy agents whose question to the user it closed
 //! unanswered to ask again, once each is restored and waiting for input.
+//! Messages the stopped process had queued and not read are sent again with
+//! that prompt, or on their own when other input reaches the agent first.
 
 use crate::sessionhandler::admit_agent_prompt;
 use mux::agent_admission::{AgentAdmissionStatus, AgentPromptAdmissionRequest, AgentPromptMode};
@@ -16,6 +18,9 @@ const RESUME_PROMPT: &str = "Wakterm's mux server restarted, which interrupted y
 const QUESTION_PROMPT: &str = "Wakterm's mux server restarted while you waited for the user's \
                                answer to your question, which closed it unanswered. Ask it \
                                again.";
+const RESTARTED: &str = "Wakterm's mux server restarted.";
+const UNREAD_INTRO: &str = "These messages were sent to you before the restart, and you had not \
+                            read them when it stopped you, in the order they arrived:";
 /// How long a restored agent has to become ready for the prompt.
 const RESUME_DEADLINE: Duration = Duration::from_secs(600);
 /// How long to wait between attempts, and before the first, so that a
@@ -23,59 +28,106 @@ const RESUME_DEADLINE: Duration = Duration::from_secs(600);
 const RESUME_RETRY: Duration = Duration::from_secs(10);
 
 /// What a restored agent is asked to do.
-enum Resume {
-    /// Continue its interrupted turn, and read the messages it had queued
-    /// and not read.
-    Turn { unread: Vec<String> },
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Task {
+    /// Continue its interrupted turn.
+    Turn,
     /// Ask again the questions the restart closed unanswered.
     Question,
+    /// Only read the messages it had not read, since other input has
+    /// already started a turn.
+    Unread,
+}
+
+/// What a restored agent is sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Resume {
+    task: Task,
+    /// The messages it had queued and not read, oldest first.
+    unread: Vec<String>,
 }
 
 impl Resume {
     fn prompt(&self) -> String {
-        match self {
-            Self::Turn { unread } => resume_prompt(unread),
-            Self::Question => QUESTION_PROMPT.to_string(),
+        let request = match self.task {
+            Task::Turn => RESUME_PROMPT,
+            Task::Question => QUESTION_PROMPT,
+            Task::Unread => RESTARTED,
+        };
+        if self.unread.is_empty() {
+            return request.to_string();
         }
+        let mut prompt = format!("{request}\n\n{UNREAD_INTRO}");
+        for message in &self.unread {
+            prompt.push_str("\n\n");
+            // The prompt is pasted, so no message may end the paste early.
+            prompt.push_str(&message.replace("\x1b[201~", "").replace('\x1b', ""));
+        }
+        prompt
     }
 
     /// What the prompt resumes, for the log.
     fn what(&self) -> &'static str {
-        match self {
-            Self::Turn { .. } => "the interrupted turn",
-            Self::Question => "the unanswered question",
+        match self.task {
+            Task::Turn => "the interrupted turn",
+            Task::Question => "the unanswered question",
+            Task::Unread => "the unread messages",
         }
+    }
+
+    /// The unread messages join a turn that runs; the other prompts are for
+    /// an agent that has nothing to do.
+    fn mode(&self) -> AgentPromptMode {
+        match self.task {
+            Task::Turn | Task::Question => AgentPromptMode::Idle,
+            Task::Unread => AgentPromptMode::Steer,
+        }
+    }
+
+    /// What is left to send once other input has reached the agent. That
+    /// input starts the turn its interrupted one would have been, so asking
+    /// it to continue would be out of place, but it still has not seen the
+    /// messages.
+    fn after_other_input(self) -> Option<Self> {
+        (!self.unread.is_empty()).then_some(Self {
+            task: Task::Unread,
+            ..self
+        })
     }
 }
 
 /// Sends each restored agent whose turn the restart interrupted the prompt
 /// to continue it, and each whose question it closed unanswered the prompt
-/// to ask again, retrying while the agent is not ready.
+/// to ask again, retrying while the agent is not ready. The messages it had
+/// queued and not read go with either prompt.
 pub fn start(agents: Vec<RestoredAgent>) {
     let mut resumes = Vec::new();
     for agent in agents {
         // A question open at the restart is named whether or not the agent
         // counted as working: agy's turn runs while its question waits.
         let questions = unanswered_questions(&agent.agent_id);
-        if !questions.is_empty() {
+        let task = if !questions.is_empty() {
             log::info!(
                 "the restart closed {}'s question to the user unanswered: {}",
                 agent.name,
                 questions.join(" / ")
             );
-            resumes.push((agent, Resume::Question));
+            Task::Question
         } else if agent.turn_interrupted {
-            let unread = unread_queued_input(&agent.agent_id);
-            if !unread.is_empty() {
-                log::info!(
-                    "{} had {} queued message(s) it had not read when the restart stopped it; \
-                     they are sent again with the prompt to resume",
-                    agent.name,
-                    unread.len()
-                );
-            }
-            resumes.push((agent, Resume::Turn { unread }));
+            Task::Turn
+        } else {
+            continue;
+        };
+        let unread = unread_queued_input(&agent.agent_id);
+        if !unread.is_empty() {
+            log::info!(
+                "{} had {} queued message(s) it had not read when the restart stopped it; \
+                 they are sent again",
+                agent.name,
+                unread.len()
+            );
         }
+        resumes.push((agent, Resume { task, unread }));
     }
     if resumes.is_empty() {
         return;
@@ -124,28 +176,8 @@ fn unread_queued_input(agent_id: &str) -> Vec<String> {
     })
 }
 
-/// The prompt that resumes a turn, followed by the messages the stopped
-/// process never read.
-fn resume_prompt(unread: &[String]) -> String {
-    if unread.is_empty() {
-        return RESUME_PROMPT.to_string();
-    }
-    let mut prompt = format!(
-        "{RESUME_PROMPT}\n\nThese messages were sent to you while that turn ran, and you had not \
-         read them when the restart stopped you, in the order they arrived:"
-    );
-    for message in unread {
-        prompt.push_str("\n\n");
-        // The prompt is pasted, so no message may end the paste early.
-        prompt.push_str(&message.replace("\x1b[201~", "").replace('\x1b', ""));
-    }
-    prompt
-}
-
 /// Whether the agent took input recorded after event `*cursor`, which then
-/// moves past the events read. Input that reached the agent since its
-/// restore, such as another message, starts the turn that its interrupted
-/// one would have been, so prompting it to continue would be out of place.
+/// moves past the events read.
 async fn took_input_since(agent_id: &str, cursor: &mut u64) -> anyhow::Result<bool> {
     let store = Mux::get().agent_service().event_store();
     loop {
@@ -166,34 +198,32 @@ async fn took_input_since(agent_id: &str, cursor: &mut u64) -> anyhow::Result<bo
     }
 }
 
-async fn resume(agent_id: String, name: String, mut cursor: u64, resume_with: Resume) {
-    let what = resume_with.what();
+async fn resume(agent_id: String, name: String, mut cursor: u64, mut resume_with: Resume) {
     let deadline = Instant::now() + RESUME_DEADLINE;
     let mut last = String::new();
     while Instant::now() < deadline {
         smol::Timer::after(RESUME_RETRY).await;
-        match took_input_since(&agent_id, &mut cursor).await {
-            Ok(true) => {
-                log::info!(
-                    "did not resume {what} of {name}: it took other input since its restore"
-                );
-                if let Resume::Turn { unread } = &resume_with {
-                    if !unread.is_empty() {
-                        log::warn!(
-                            "{name} did not receive {} message(s) it had queued and not read \
-                             before the restart",
-                            unread.len()
-                        );
+        // The unread messages are owed whatever else the agent was sent.
+        if resume_with.task != Task::Unread {
+            match took_input_since(&agent_id, &mut cursor).await {
+                Ok(true) => {
+                    log::info!(
+                        "did not resume {} of {name}: it took other input since its restore",
+                        resume_with.what()
+                    );
+                    match resume_with.after_other_input() {
+                        Some(unread) => resume_with = unread,
+                        None => return,
                     }
                 }
-                return;
-            }
-            Ok(false) => {}
-            Err(err) => {
-                last = format!("could not read the agent's events: {err:#}");
-                continue;
+                Ok(false) => {}
+                Err(err) => {
+                    last = format!("could not read the agent's events: {err:#}");
+                    continue;
+                }
             }
         }
+        let what = resume_with.what();
         let incarnation = Mux::get()
             .agent_service()
             .catalog()
@@ -218,10 +248,10 @@ async fn resume(agent_id: String, name: String, mut cursor: u64, resume_with: Re
             incarnation_id,
             prompt: resume_with.prompt(),
             // Messages span lines, which typed would submit early.
-            paste: matches!(&resume_with, Resume::Turn { unread } if !unread.is_empty()),
+            paste: !resume_with.unread.is_empty(),
             return_final: false,
             timeout_ms: 0,
-            mode: AgentPromptMode::Idle,
+            mode: resume_with.mode(),
         })
         .await
         {
@@ -254,7 +284,8 @@ async fn resume(agent_id: String, name: String, mut cursor: u64, resume_with: Re
         }
     }
     log::warn!(
-        "gave up resuming {what} of {name} after {} s: {last}",
+        "gave up resuming {} of {name} after {} s: {last}",
+        resume_with.what(),
         RESUME_DEADLINE.as_secs()
     );
 }
@@ -264,10 +295,41 @@ mod test {
     use super::*;
 
     #[test]
-    fn unread_messages_follow_the_resume_prompt_in_order() {
-        assert_eq!(resume_prompt(&[]), RESUME_PROMPT);
-        let prompt = resume_prompt(&["first\nline".to_string(), "second".to_string()]);
-        assert!(prompt.starts_with(RESUME_PROMPT));
-        assert!(prompt.ends_with("in the order they arrived:\n\nfirst\nline\n\nsecond"));
+    fn unread_messages_follow_the_prompt_in_order() {
+        let resume = |task, unread: &[&str]| Resume {
+            task,
+            unread: unread.iter().map(|text| text.to_string()).collect(),
+        };
+        assert_eq!(resume(Task::Turn, &[]).prompt(), RESUME_PROMPT);
+        assert_eq!(resume(Task::Question, &[]).prompt(), QUESTION_PROMPT);
+        for (task, request) in [
+            (Task::Turn, RESUME_PROMPT),
+            (Task::Question, QUESTION_PROMPT),
+            (Task::Unread, RESTARTED),
+        ] {
+            let prompt = resume(task, &["first\nline", "second\x1b[201~"]).prompt();
+            assert!(prompt.starts_with(request));
+            assert!(prompt.ends_with("in the order they arrived:\n\nfirst\nline\n\nsecond"));
+        }
+    }
+
+    #[test]
+    fn unread_messages_are_still_sent_after_other_input() {
+        for task in [Task::Turn, Task::Question] {
+            let none = Resume {
+                task,
+                unread: Vec::new(),
+            };
+            assert_eq!(none.mode(), AgentPromptMode::Idle);
+            assert_eq!(none.after_other_input(), None);
+            let some = Resume {
+                task,
+                unread: vec!["mine".to_string()],
+            };
+            let left = some.after_other_input().unwrap();
+            assert_eq!((left.task, left.unread.len()), (Task::Unread, 1));
+            // It joins the turn that the other input started.
+            assert_eq!(left.mode(), AgentPromptMode::Steer);
+        }
     }
 }

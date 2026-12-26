@@ -4458,7 +4458,7 @@ pub fn note_claude_transcript_at_restore(
         return;
     };
     let path = root
-        .join(claude_project_dir_name(cwd))
+        .join(claude_project_dir_name(&normalize_declared_cwd(cwd)))
         .join(format!("{session_id}.jsonl"));
     if let Ok(meta) = fs::metadata(&path) {
         CLAUDE_TRANSCRIPT_ENDS
