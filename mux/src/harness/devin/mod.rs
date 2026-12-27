@@ -1287,11 +1287,12 @@ mod test {
                 .unwrap();
             let child = line.trim().parse().unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            // The child has this script's arguments until it starts sh.
-            while arguments(child).first().map(String::as_str) != Some("-c")
-                || arguments(child).len() < 3
-                || arguments(child)[1].contains("wait")
-            {
+            // The child has this script's arguments until it starts sh, and
+            // none for an instant while it does.
+            while !matches!(
+                arguments(child).as_slice(),
+                [flag, script, _, ..] if flag == "-c" && !script.contains("wait")
+            ) {
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
