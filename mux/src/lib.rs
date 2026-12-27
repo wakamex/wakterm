@@ -4733,11 +4733,12 @@ impl Mux {
     /// Counts mouse input that reaches an agent's program as input that
     /// interrupts a prompt being delivered, unless it cannot change what the
     /// prompt submits: moving the pointer with no button held changes no
-    /// program's input, and no mouse input changes Claude's. Claude scrolls
-    /// its conversation with the wheel and moves its cursor on a click, while
-    /// a prompt is written whole into its empty input box and Enter submits
-    /// the box wherever the cursor is. A frozen agent is woken either way,
-    /// since the event reaches its program.
+    /// program's input, and no mouse input changes Claude's or Grok's. Both
+    /// scroll their conversation with the wheel and move the cursor or the
+    /// keyboard's focus on a click, while a prompt is written whole into the
+    /// empty input box and Enter submits the box wherever the cursor is,
+    /// once Wakterm has moved Grok's focus back. A frozen agent is woken
+    /// either way, since the event reaches its program.
     pub(crate) fn record_agent_mouse_input(
         &self,
         pane_id: PaneId,
@@ -4745,12 +4746,14 @@ impl Mux {
     ) {
         use wakterm_term::input::{MouseButton, MouseEventKind};
         let hover = event.kind == MouseEventKind::Move && event.button == MouseButton::None;
-        let claude = self
+        let scrolls = self
             .agent_runtime_by_pane
             .read()
             .get(&pane_id)
-            .is_some_and(|runtime| runtime.harness == AgentHarness::Claude);
-        if hover || claude {
+            .is_some_and(|runtime| {
+                matches!(runtime.harness, AgentHarness::Claude | AgentHarness::Grok)
+            });
+        if hover || scrolls {
             if self.get_agent_metadata_for_pane(pane_id).is_some() {
                 self.thaw_agent_pane(pane_id);
             }
@@ -5135,7 +5138,7 @@ impl Mux {
 
     /// Presses Space in a Grok whose transcript has the keyboard, which moves
     /// it to the input box.
-    pub fn focus_grok_input_box(&self, pane_id: PaneId) -> anyhow::Result<()> {
+    pub(crate) fn focus_grok_input_box(&self, pane_id: PaneId) -> anyhow::Result<()> {
         self.press_own_keys(pane_id, b" ")
     }
 
@@ -9692,6 +9695,9 @@ mod test {
     /// A Claude pane whose input box shows `FAKE_BOX_TEXT` until Ctrl+U is
     /// the last key written.
     const CLAUDE_LIVE_BOX_TITLE: &str = "claude live box";
+    /// A Grok pane whose input box does the same, and whose transcript has
+    /// the keyboard until Space is written.
+    const GROK_LIVE_BOX_TITLE: &str = "grok live box";
     static FAKE_BOX_TEXT: Mutex<String> = parking_lot::const_mutex(String::new());
     /// The title of a fake pane whose screen shows text in Codex's composer.
     const CODEX_COMPOSER_TITLE: &str = "codex composer";
@@ -10043,6 +10049,25 @@ mod test {
                 let mut shown = vec![line(&rule)];
                 shown.extend(format!("\u{276f}\u{a0}{text}").lines().map(line));
                 shown.push(line(&rule));
+                return (lines.start, shown);
+            }
+            if self.title == GROK_LIVE_BOX_TITLE {
+                let writes = FAKE_PANE_WRITES.lock().clone();
+                let text = FAKE_BOX_TEXT.lock().clone();
+                let cleared = writes.last() == Some(&0x15);
+                let text = if cleared { "" } else { text.as_str() };
+                let rule = "\u{2500}".repeat(40);
+                let mut shown = vec![line(&format!("\u{256d}{rule}\u{256e}"))];
+                for (row, text) in text.split('\n').enumerate() {
+                    let mark = if row == 0 { '\u{276f}' } else { ' ' };
+                    shown.push(line(&format!("\u{2502} {mark} {text:<37}\u{2502}")));
+                }
+                shown.push(line(&format!("\u{2570}{rule}\u{256f}")));
+                shown.push(line(if writes.contains(&b' ') {
+                    "Shift+Tab:mode"
+                } else {
+                    "Space:prompt"
+                }));
                 return (lines.start, shown);
             }
             if self.title == CLAUDE_EMPTY_BOX_TITLE {
@@ -11538,14 +11563,17 @@ mod test {
         mux.record_agent_mouse_input(pane_id, &wheel);
         assert_eq!(mux.agent_last_input_kind(pane_id), "mouse wheel");
         assert_eq!(generation(), 2);
-        // No mouse input changes what a prompt submits to Claude.
-        mux.agent_runtime_by_pane
-            .write()
-            .get_mut(&pane_id)
-            .unwrap()
-            .harness = crate::agent::AgentHarness::Claude;
-        for event in [&hover, &click, &wheel] {
-            mux.record_agent_mouse_input(pane_id, event);
+        // No mouse input changes what a prompt submits to Claude or Grok.
+        use crate::agent::AgentHarness::{Claude, Grok};
+        for harness in [Claude, Grok] {
+            mux.agent_runtime_by_pane
+                .write()
+                .get_mut(&pane_id)
+                .unwrap()
+                .harness = harness;
+            for event in [&hover, &click, &wheel] {
+                mux.record_agent_mouse_input(pane_id, event);
+            }
         }
         assert_eq!(generation(), 2);
     }
@@ -12870,6 +12898,77 @@ mod test {
         typed();
         assert!(!smol::block_on(typed_prompt::take_back(pane_id)).unwrap());
         assert!(FAKE_PANE_WRITES.lock().is_empty());
+    }
+
+    #[test]
+    fn a_prompt_in_groks_box_stays_ours_after_a_click_in_its_transcript() {
+        use wakterm_term::input::{MouseButton, MouseEvent, MouseEventKind};
+        let _test_lock = TEST_MUX_LOCK.lock();
+        let _executor = promise::spawn::SimpleExecutor::new();
+        let domain = Arc::new(FakeDomain::new());
+        let mux = Arc::new(Mux::new(Some(Arc::clone(&domain) as Arc<dyn Domain>)));
+        Mux::set_mux(&mux);
+        let _guard = TestMuxGuard;
+        let size = TerminalSize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 800,
+            pixel_height: 480,
+            dpi: 96,
+        };
+        let window_id = *mux.new_empty_window(Some(DEFAULT_WORKSPACE.to_string()), None);
+        FAKE_PANE_WRITES.lock().clear();
+        let pane_id = 173;
+        let pane = FakePane::new_detected(
+            pane_id,
+            size,
+            domain.id,
+            GROK_LIVE_BOX_TITLE,
+            "/tmp/grok",
+            "grok",
+            &["grok"],
+        );
+        let tab = Arc::new(Tab::new(&size));
+        tab.assign_pane(&pane);
+        mux.add_tab_and_active_pane(&tab).unwrap();
+        mux.add_tab_to_window(&tab, window_id).unwrap();
+        let mut metadata = sample_agent_metadata("live_grok");
+        metadata.launch_cmd = "grok".to_string();
+        mux.set_agent_metadata(pane_id, metadata).unwrap();
+        {
+            let mut runtimes = mux.agent_runtime_by_pane.write();
+            let runtime = runtimes.get_mut(&pane_id).unwrap();
+            runtime.alive = true;
+            runtime.harness = crate::agent::AgentHarness::Grok;
+        }
+        let click = MouseEvent {
+            kind: MouseEventKind::Press,
+            x: 3,
+            y: 2,
+            x_pixel_offset: 0,
+            y_pixel_offset: 0,
+            button: MouseButton::Left,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        // The box still shows nothing when Enter is due, and a click in the
+        // transcript has the keyboard by the time the paste appears.
+        FAKE_BOX_TEXT.lock().clear();
+        mux.note_typed_prompt(pane_id, "request", "one\ntwo\nthree\nfour");
+        mux.note_typed_prompt_drawn(pane_id);
+        assert!(mux.typed_prompt_undrawn(pane_id));
+        mux.record_agent_mouse_input(pane_id, &click);
+        *FAKE_BOX_TEXT.lock() = "[Pasted: 4 lines]".to_string();
+        assert_eq!(mux.agent_input_box(pane_id), AgentInputBox::UnsentPrompt);
+
+        // The box gets the keyboard once, before the keys that clear it.
+        assert!(smol::block_on(typed_prompt::focus_input_box(pane_id)).unwrap());
+        assert!(smol::block_on(typed_prompt::focus_input_box(pane_id)).unwrap());
+        assert_eq!(FAKE_PANE_WRITES.lock().as_slice(), b" ");
+        FAKE_PANE_WRITES.lock().clear();
+        assert!(smol::block_on(typed_prompt::take_back(pane_id)).unwrap());
+        assert_eq!(FAKE_PANE_WRITES.lock().as_slice(), b" \x15\x7f\x15");
+        assert!(mux.input_box_empty(pane_id));
     }
 
     #[test]

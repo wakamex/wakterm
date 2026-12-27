@@ -685,16 +685,20 @@ impl Mux {
         Ok(())
     }
 
-    /// Presses Enter again for an admitted prompt that Claude left in its
+    /// Presses Enter again for an admitted prompt that the agent left in its
     /// input box. Claude can drop the Enter that follows typed input, for
     /// example while it is still starting, and ignores Enter while it
     /// compacts its conversation, which it does without reporting itself
     /// busy. Returns whether Enter was sent: only while the admitted process
     /// is still the target, nobody else has written to the pane since
-    /// `inputs_seen`, its input generation, Claude reports it idle, and its
-    /// input box holds the prompt and nothing else. A draft that was set
-    /// aside is back in the box once Claude takes the prompt, and Enter
-    /// would submit it.
+    /// `inputs_seen`, its input generation, the agent is idle, and its input
+    /// box holds the prompt and nothing else. A draft that was set aside is
+    /// back in the box once Claude takes the prompt, and Enter would submit
+    /// it. While Grok works, Enter in a box it has just emptied stops the
+    /// turn.
+    ///
+    /// Claude is idle when it reports so. Another agent is when it was idle
+    /// as the prompt was written; the caller stops once it records input.
     pub(crate) fn resubmit_admitted_prompt(
         &self,
         candidate: &AgentAdmissionCandidate,
@@ -710,13 +714,24 @@ impl Mux {
         {
             return Ok(false);
         }
-        if !crate::agent::claude_reports_idle(&metadata)
-            || !self.typed_prompt_in_box(candidate.pane_id)
-        {
+        let idle = if candidate.runtime.harness == AgentHarness::Claude {
+            crate::agent::claude_reports_idle(&metadata)
+        } else {
+            !candidate.working()
+        };
+        if !idle || !self.typed_prompt_in_box(candidate.pane_id) {
             return Ok(false);
         }
         self.press_own_keys(candidate.pane_id, b"\r")?;
         Ok(true)
+    }
+
+    /// Records that an admitted prompt was left in the input box, where it
+    /// may still be submitted. An agent that was idle still is.
+    pub(crate) fn admitted_prompt_left_unsubmitted(&self, candidate: &AgentAdmissionCandidate) {
+        if !candidate.working() {
+            self.unmark_agent_prompt_submitted(candidate.pane_id, &candidate.runtime);
+        }
     }
 
     /// Records that an admitted prompt was taken back out of the input box

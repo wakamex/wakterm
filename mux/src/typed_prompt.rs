@@ -17,6 +17,8 @@ const CLEAR_LIMIT: Duration = Duration::from_secs(5);
 /// How long the box must then stay empty.
 const CLEAR_SETTLE: Duration = Duration::from_millis(300);
 const CLEAR_ROUNDS: usize = 3;
+/// How long an agent has to give its box the keyboard.
+const FOCUS_LIMIT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(50);
 
 pub(crate) struct TypedPrompt {
@@ -42,9 +44,36 @@ fn shows_text(shown: &str, prompt: &str) -> bool {
     squeezed(shown) == squeezed(prompt)
 }
 
-/// Whether a box's text is Claude's placeholder for a paste with as many
-/// lines as `prompt`, such as `[Pasted text #1 +12 lines]`.
+/// Whether a box's text is the harness's placeholder for a paste with as many
+/// lines as `prompt`.
 fn shows_paste_of(shown: &str, prompt: &str) -> bool {
+    shows_claude_paste_of(shown, prompt) || shows_grok_paste_of(shown, prompt)
+}
+
+/// Grok's placeholder: `[Pasted: 11 lines]`, or `[Pasted: 11 KB]` for a large
+/// paste. How it rounds is not known, so either way counts.
+fn shows_grok_paste_of(shown: &str, prompt: &str) -> bool {
+    let Some((count, unit)) = shown
+        .trim()
+        .strip_prefix("[Pasted: ")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .and_then(|rest| rest.split_once(' '))
+    else {
+        return false;
+    };
+    let Ok(count) = count.parse::<usize>() else {
+        return false;
+    };
+    match unit {
+        "line" | "lines" => count == prompt.lines().count(),
+        "KB" => (prompt.len() / 1024..=prompt.len().div_ceil(1000)).contains(&count),
+        _ => false,
+    }
+}
+
+/// Claude's placeholder, such as `[Pasted text #1 +12 lines]`, which counts
+/// line breaks.
+fn shows_claude_paste_of(shown: &str, prompt: &str) -> bool {
     let Some(rest) = shown
         .trim()
         .strip_prefix("[Pasted text #")
@@ -147,6 +176,11 @@ impl Mux {
                 .is_some_and(|typed| typed.shown.is_none())
     }
 
+    /// Whether the agent's box is on screen and empty.
+    pub fn input_box_empty(&self, pane_id: PaneId) -> bool {
+        self.input_box_text(pane_id).as_deref() == Some("")
+    }
+
     /// Whether the agent's input box holds a prompt Wakterm typed, and
     /// nothing else.
     pub fn typed_prompt_in_box(&self, pane_id: PaneId) -> bool {
@@ -178,6 +212,19 @@ impl Mux {
         false
     }
 
+    /// Whether the pane's Grok has its input box on screen while its
+    /// transcript has the keyboard, as after a click there.
+    fn grok_transcript_focused(&self, pane_id: PaneId) -> bool {
+        self.agent_runtime_by_pane
+            .read()
+            .get(&pane_id)
+            .is_some_and(|runtime| runtime.harness == AgentHarness::Grok)
+            && self
+                .get_pane(pane_id)
+                .and_then(|pane| crate::harness::grok::input_box(&Self::visible_lines(&pane)))
+                .is_some_and(|state| state.transcript_focused)
+    }
+
     /// Writes keys of Wakterm's own to an agent's pane. They do not count as
     /// input, which means somebody else's to those who check for it.
     pub(crate) fn press_own_keys(&self, pane_id: PaneId, keys: &[u8]) -> anyhow::Result<()> {
@@ -200,6 +247,24 @@ impl Mux {
     }
 }
 
+/// Gives the agent's input box the keyboard when another part of the agent's
+/// screen has it, which would take the keys meant for the box. Returns
+/// whether the box then has it.
+pub async fn focus_input_box(pane_id: PaneId) -> anyhow::Result<bool> {
+    if !Mux::get().grok_transcript_focused(pane_id) {
+        return Ok(true);
+    }
+    Mux::get().focus_grok_input_box(pane_id)?;
+    let deadline = Instant::now() + FOCUS_LIMIT;
+    while Mux::get().grok_transcript_focused(pane_id) {
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        smol::Timer::after(POLL).await;
+    }
+    Ok(true)
+}
+
 /// Takes a prompt Wakterm typed back out of the agent's input box, when the
 /// box holds it and nothing else, one line at a time: Ctrl+U clears a line
 /// and Backspace joins it to the one above. Returns whether the box is then
@@ -209,6 +274,9 @@ pub async fn take_back(pane_id: PaneId) -> anyhow::Result<bool> {
         return Ok(false);
     }
     let inputs = Mux::get().agent_input_generation(pane_id);
+    if !focus_input_box(pane_id).await? || !Mux::get().typed_prompt_in_box(pane_id) {
+        return Ok(false);
+    }
     for _ in 0..CLEAR_ROUNDS {
         let mux = Mux::get();
         // What is left after a round is still the prompt's only while nobody
@@ -267,11 +335,19 @@ mod test {
         assert!(shows_paste_of("[Pasted text #7 +3 lines]", prompt));
         assert!(shows_paste_of("[Pasted text #1 +1 line]", "a\nb"));
         assert!(shows_paste_of("[Pasted text #2]", "one long line"));
+        assert!(shows_paste_of("[Pasted: 4 lines]", prompt));
+        assert!(shows_paste_of("[Pasted: 1 line]", "one long line"));
+        let large = "x".repeat(11_574);
+        assert!(shows_paste_of("[Pasted: 11 KB]", &large));
+        assert!(!shows_paste_of("[Pasted: 10 KB]", &large));
+        assert!(!shows_paste_of("[Pasted: 13 KB]", &large));
         for other in [
             "[Pasted text #7 +4 lines]",
             "[Pasted text #7]",
             "[Pasted text #7 +3 lines] and do it now",
             "[Pasted text #7 +3 lines] [Pasted text #8 +3 lines]",
+            "[Pasted: 5 lines]",
+            "[Pasted: 4 lines] and do it now",
             "[Image #1]",
             "",
         ] {

@@ -1986,9 +1986,9 @@ const UNKNOWN_STATE_OBSERVATION: std::time::Duration = std::time::Duration::from
 /// prompt.
 const ADMISSION_TURN_CONFIRMATION: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// How long a Claude admission waits for Claude to take the prompt before
+/// How long an admission waits for the agent to take the prompt before
 /// pressing Enter again. It does so until the confirmation window ends.
-const CLAUDE_RESUBMIT_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+const RESUBMIT_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long a Claude admission keeps pressing Enter, less often after the
 /// confirmation window, while the prompt is still in Claude's input box.
 /// Claude ignores Enter while it compacts its conversation, which can take
@@ -2350,9 +2350,17 @@ async fn deliver_agent_prompt(
                          could not be taken back out of its input box"
                     ))
                 }
-                Ok(false) => Mux::get()
-                    .agent_service()
-                    .submit_admitted_prompt(&candidate),
+                Ok(false) => {
+                    // A click may have taken the keyboard from the box; the
+                    // confirmation tries again if it does not come back.
+                    mux::typed_prompt::focus_input_box(candidate.pane_id)
+                        .await
+                        .and_then(|_| {
+                            Mux::get()
+                                .agent_service()
+                                .submit_admitted_prompt(&candidate)
+                        })
+                }
                 Err(err) => Err(err),
             }
         }
@@ -2507,6 +2515,15 @@ async fn deliver_agent_prompt(
                         }
                     }
                     Ok(AdmittedInput::NotRecorded { other_input }) => {
+                        let mux = Mux::get();
+                        let pane_id = candidate.pane_id;
+                        if !other_input
+                            && (mux.typed_prompt_in_box(pane_id)
+                                || mux.typed_prompt_undrawn(pane_id))
+                        {
+                            mux.agent_service()
+                                .admitted_prompt_left_unsubmitted(&candidate);
+                        }
                         let detail = if other_input {
                             "prompt was written, but the agent recorded different input instead, \
                              which may combine this prompt with text already in its input box"
@@ -2929,13 +2946,9 @@ async fn prepare_agent_input_box(pane_id: mux::pane::PaneId) -> anyhow::Result<O
             })
         }
         AgentInputBox::GrokTranscriptFocused => {
-            Mux::get().focus_grok_input_box(pane_id)?;
-            let unfocused = wait_while(
-                || Mux::get().agent_input_box(pane_id) != AgentInputBox::Ready,
-                REDRAW_UNRESPONSIVE_LIMIT,
-            )
-            .await;
-            Ok(unfocused.then(|| "Grok did not give its input box the keyboard".to_string()))
+            let focused = mux::typed_prompt::focus_input_box(pane_id).await?
+                && Mux::get().agent_input_box(pane_id) == AgentInputBox::Ready;
+            Ok((!focused).then(|| "Grok did not give its input box the keyboard".to_string()))
         }
     }
 }
@@ -3088,10 +3101,11 @@ enum AdmittedInput {
 
 /// Waits for the agent to record an admitted prompt. Harnesses that record
 /// input hashes must record this exact prompt; for the others, a new turn
-/// confirms it. Claude can leave a prompt in its input box, dropping the
-/// Enter that followed it or ignoring it while it compacts, so while Claude
-/// reports itself idle and shows the prompt in its input box, Enter is
-/// pressed again. That goes on for up to `CLAUDE_SUBMIT_PATIENCE` while the
+/// confirms it. An agent can leave a prompt in its input box: Claude drops
+/// the Enter that followed it or ignores it while it compacts, and a click
+/// in Grok's transcript takes the keyboard from its box. So while the agent
+/// is idle and shows the prompt in its input box, Enter is pressed again.
+/// For Claude that goes on for up to `CLAUDE_SUBMIT_PATIENCE` while the
 /// prompt stays in the box or Claude has yet to draw it there. Anyone else's
 /// input to the pane stops it. A prompt still in the box at the end is taken
 /// back out.
@@ -3117,10 +3131,8 @@ async fn confirm_admitted_input(
         .agent_input_generation(candidate.pane_id);
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let window = if !claude {
-            remaining
-        } else if std::time::Instant::now() < started + ADMISSION_TURN_CONFIRMATION {
-            remaining.min(CLAUDE_RESUBMIT_AFTER)
+        let window = if std::time::Instant::now() < started + ADMISSION_TURN_CONFIRMATION {
+            remaining.min(RESUBMIT_AFTER)
         } else {
             remaining.min(CLAUDE_RESUBMIT_LATER)
         };
@@ -3159,6 +3171,20 @@ async fn confirm_admitted_input(
                     || (mux.typed_prompt_undrawn(pane_id)
                         && mux::agent::claude_idle_since(&candidate.metadata, written_at)));
             if !waiting {
+                // Grok queues a message for after the turn it is running,
+                // which it can start by itself as the message arrives. The
+                // box was empty before the message, and nobody typed since.
+                if matches!(harness, mux::agent::AgentHarness::Grok)
+                    && (other_input || candidate.working())
+                    && mux.agent_service().agent_input_generation(pane_id) == inputs_seen
+                    && mux.input_box_empty(pane_id)
+                {
+                    return Ok(AdmittedInput::Held(
+                        "Grok was running another turn when the message arrived, and holds the \
+                         message until that turn ends"
+                            .to_string(),
+                    ));
+                }
                 if other_input || !mux::typed_prompt::take_back(pane_id).await? {
                     return Ok(AdmittedInput::NotRecorded { other_input });
                 }
@@ -3166,8 +3192,14 @@ async fn confirm_admitted_input(
             }
             deadline = started + CLAUDE_SUBMIT_PATIENCE;
         }
-        if claude && !other_input {
+        if !other_input {
             let mux = Mux::get();
+            // Enter would do something else where the box lacks the keyboard.
+            if mux.typed_prompt_in_box(candidate.pane_id)
+                && !mux::typed_prompt::focus_input_box(candidate.pane_id).await?
+            {
+                continue;
+            }
             let service = mux.agent_service();
             if service.resubmit_admitted_prompt(candidate, inputs_seen)? {
                 inputs_seen = service.agent_input_generation(candidate.pane_id);

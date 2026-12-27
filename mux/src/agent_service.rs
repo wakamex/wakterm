@@ -332,6 +332,10 @@ impl<'a> AgentService<'a> {
         self.mux.admitted_prompt_taken_back(candidate)
     }
 
+    pub fn admitted_prompt_left_unsubmitted(&self, candidate: &AgentAdmissionCandidate) {
+        self.mux.admitted_prompt_left_unsubmitted(candidate)
+    }
+
     pub fn request_store(&self) -> AgentRequestStore {
         self.mux.agent_request_store()
     }
