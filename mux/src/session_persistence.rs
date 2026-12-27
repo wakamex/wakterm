@@ -1447,7 +1447,7 @@ fn prepare_agent_restore(
                     )
                 })?;
         if harness == crate::agent::AgentHarness::Claude {
-            crate::agent::keep_claude_max_effort(
+            crate::agent::keep_claude_effort(
                 &mut command,
                 &intent.metadata.declared_cwd,
                 &intent.session_id,

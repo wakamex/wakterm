@@ -40,10 +40,42 @@ pub fn settings_path() -> PathBuf {
     journal_dir().join("settings.json")
 }
 
-/// Whether `value`, an argument of `--settings`, is Wakterm's settings file,
-/// which a restore passes again and a saved launch command must not keep.
+/// Whether `value`, an argument of `--settings`, is one of Wakterm's settings
+/// files, which a restore passes again and a saved launch command must not
+/// keep.
 pub fn is_settings_path(value: &str) -> bool {
-    Path::new(value) == settings_path()
+    let path = Path::new(value);
+    path == settings_path()
+        || (path.parent() == Some(journal_dir().as_path())
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("settings-") && name.ends_with(".json")))
+}
+
+/// Writes a copy of the settings file `base` in which `model` runs at the
+/// effort level `level`, returning its path. Unlike `--effort`, that leaves
+/// the levels the user saved for other models in place when the session
+/// changes model. Sessions with the same model and level share the file.
+pub fn settings_with_effort(base: &Path, model: &str, level: &str) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(
+        !model.is_empty()
+            && model
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')),
+        "model {model:?} is not a file name"
+    );
+    let mut settings: serde_json::Value = serde_json::from_slice(&std::fs::read(base)?)?;
+    settings["modelSettings"][model]["effortLevel"] = level.into();
+    let path = base.with_file_name(format!("settings-{model}-{level}.json"));
+    replace_file(&path, &serde_json::to_vec_pretty(&settings)?)?;
+    Ok(path)
+}
+
+fn replace_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, contents)?;
+    std::fs::rename(&temporary, path)
 }
 
 /// The settings registering a hook for each of `EVENTS` that runs `recorder`.
@@ -91,9 +123,7 @@ pub fn write_settings(server: &Path) -> anyhow::Result<PathBuf> {
     let dir = journal_dir();
     create_private_dir(&dir)?;
     let path = settings_path();
-    let temporary = dir.join("settings.json.tmp");
-    std::fs::write(&temporary, serde_json::to_vec_pretty(&settings(&recorder))?)?;
-    std::fs::rename(&temporary, &path)?;
+    replace_file(&path, &serde_json::to_vec_pretty(&settings(&recorder))?)?;
     Ok(path)
 }
 
@@ -175,6 +205,32 @@ mod tests {
             assert_eq!(mode(&journal), 0o700);
             assert_eq!(mode(&journal.join("pane-1.jsonl")), 0o600);
         }
+    }
+
+    #[test]
+    fn settings_with_an_effort_level_keep_the_hooks_and_name_one_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("settings.json");
+        let hooks = settings(Path::new("/opt/wakterm"));
+        std::fs::write(&base, hooks.to_string()).unwrap();
+        let path = settings_with_effort(&base, "claude-opus-5", "high").unwrap();
+        assert_eq!(path, dir.path().join("settings-claude-opus-5-high.json"));
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written["hooks"], hooks["hooks"]);
+        assert_eq!(
+            written["modelSettings"],
+            serde_json::json!({"claude-opus-5": {"effortLevel": "high"}})
+        );
+        assert!(settings_with_effort(&base, "../escape", "high").is_err());
+
+        let ours = |name: &str| is_settings_path(&journal_dir().join(name).to_string_lossy());
+        assert!(ours("settings.json"));
+        assert!(ours("settings-claude-opus-5-high.json"));
+        assert!(!ours("mine.json"));
+        assert!(!is_settings_path(
+            "/home/me/settings-claude-opus-5-high.json"
+        ));
     }
 
     #[test]
