@@ -1,9 +1,11 @@
 //! Devin's permission prompt, which asks before running a tool: rows such
-//! as Allow, Accept edits mode, Bypass mode and Deny with a `❭` cursor on
-//! one, the command it would run above them, and a footer of keys ending in
-//! "↵ confirm · esc cancel". When the command can be granted by prefix, the
-//! Allow row also shows a scope, Once, Session, Project or Always, that the
-//! Left and Right keys change.
+//! as Allow, Accept edits mode, Bypass mode and Deny with a cursor on one,
+//! `┃`, or `❭` before version 3000.18, the command it would run above them,
+//! and a footer of keys ending in "↵ confirm · esc cancel". When the command
+//! can be granted by prefix, the Allow row also shows a scope, Once, Session,
+//! Project or Always, that the Left and Right keys change. Since 3000.18 the
+//! row ends with what it grants, such as `Exec(mkdir)`, and the digits 1 to 4
+//! approve at once with one of the scopes, so no text may reach a prompt.
 //!
 //! Devin records nothing about a prompt while it is up: the tool call's rows
 //! reach its session database only once the tool finishes. A prompt is
@@ -31,9 +33,10 @@ pub const PROMPT_KIND: &str = "devin_permission";
 pub const ALLOW_ONCE: &str = "allow_once";
 pub const DENY: &str = "deny";
 
-const CURSOR: char = '\u{276d}';
+const CURSORS: [char; 2] = ['\u{2503}', '\u{276d}'];
 const ROWS: [&str; 4] = ["Allow", "Accept edits mode", "Bypass mode", "Deny"];
 const ONCE: &str = "Once";
+const SCOPES: [&str; 4] = [ONCE, "Session", "Project", "Always"];
 
 /// A permission prompt as the screen shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,29 +62,56 @@ impl DevinPrompt {
 
 /// A row's label and scope, from its line without the cursor.
 fn row(line: &str) -> Option<(String, Option<String>)> {
-    let text = line.trim_start_matches([CURSOR, ' ']).trim_end();
+    let text = line
+        .trim_start_matches(|c| c == ' ' || CURSORS.contains(&c))
+        .trim_end();
     let label = ROWS
         .iter()
         .filter(|label| text.starts_with(**label))
         .max_by_key(|label| label.len())?;
-    let rest = text[label.len()..].trim();
+    let rest = &text[label.len()..];
     if rest.is_empty() {
         return Some((label.to_string(), None));
     }
-    // The scope selector: "← ◼◼◼◼ → Once".
-    let scope = rest.rsplit_once('\u{2192}')?.1.trim();
-    (rest.starts_with('\u{2190}') && !scope.is_empty())
-        .then(|| (label.to_string(), Some(scope.to_string())))
+    // Columns stand at least two spaces apart, unlike the words of a text.
+    if *label != "Allow" || !rest.starts_with("  ") {
+        return None;
+    }
+    let rest = rest.trim_start();
+    if !rest.starts_with('\u{2190}') {
+        // What the row grants, such as "Write(/code/x)".
+        return Some((label.to_string(), None));
+    }
+    // The scope selector: "← ◼◼◼◼ → Once", then what the row grants.
+    let scope = rest
+        .split_once('\u{2192}')?
+        .1
+        .split_whitespace()
+        .next()
+        .filter(|scope| SCOPES.contains(scope))?;
+    Some((label.to_string(), Some(scope.to_string())))
+}
+
+/// The footer of a permission prompt or another menu that takes Enter as its
+/// answer.
+fn footer(lines: &[String]) -> Option<usize> {
+    lines.iter().rposition(|line| {
+        let line = line.trim();
+        line.contains("\u{21b5} confirm") && line.ends_with("esc cancel")
+    })
+}
+
+/// Whether a prompt or menu has the keyboard in place of the input box.
+pub(crate) fn menu_open(lines: &[wakterm_term::Line]) -> bool {
+    let text: Vec<String> = lines.iter().map(|line| line.as_str().to_string()).collect();
+    super::input_box(lines).is_none() && footer(&text).is_some()
 }
 
 /// Reads the prompt from a pane's visible lines: the rows above the lowest
 /// footer that ends in "esc cancel", past the blank line between them, with
 /// the cursor on exactly one.
 pub fn parse(lines: &[String]) -> Option<DevinPrompt> {
-    let footer = lines.iter().rposition(|line| {
-        let line = line.trim();
-        line.contains("\u{21b5} confirm") && line.ends_with("esc cancel")
-    })?;
+    let footer = footer(lines)?;
     // A blank line separates the rows from the footer.
     let end = (0..footer)
         .rev()
@@ -96,7 +126,7 @@ pub fn parse(lines: &[String]) -> Option<DevinPrompt> {
     let mut scope = None;
     for (index, line) in lines[first..end].iter().enumerate() {
         let (label, row_scope) = row(line)?;
-        if line.trim_start().starts_with(CURSOR) {
+        if line.trim_start().starts_with(CURSORS) {
             if focused.replace(index).is_some() {
                 return None;
             }
@@ -338,6 +368,81 @@ mod test {
         assert_eq!(prompt.labels, ["Allow", "Bypass mode", "Deny"]);
         assert_eq!(prompt.focused, 0);
         assert_eq!(prompt.scope.as_deref(), Some("Once"));
+    }
+
+    /// As Devin 3000.18.13 draws both prompts, below the user's message.
+    const LIVE_18: &str = "\
+┃ Run exactly this shell command and nothing else: mkdir d1        10:37
+
+ ● Running command
+ └ $ mkdir d1
+
+┃ Allow        ← ◼◼◼◼ → Session  Exec(mkdir)
+  Bypass mode
+  Deny
+
+↑↓ select · ←→ 1-4 scope · e edit · ↵ confirm · esc cancel";
+    const LIVE_18_UNSCOPED: &str = "\
+┃ Run exactly this one command: echo x > f.txt && cat f.txt        10:38
+
+ ● Running command
+ └ $ echo x > f.txt && cat f.txt
+
+┃ Allow  Write(/nvme/claude-tmp/scratchpad/probe)
+  Accept edits mode
+  Bypass mode
+  Deny
+
+↑↓ select · e edit · ↵ confirm · esc cancel";
+
+    #[test]
+    fn parses_and_answers_the_prompts_of_devin_3000_18() {
+        let prompt = parse(&lines(LIVE_18)).unwrap();
+        assert_eq!(prompt.command.as_deref(), Some("mkdir d1"));
+        assert_eq!(prompt.labels, ["Allow", "Bypass mode", "Deny"]);
+        assert_eq!(prompt.focused, 0);
+        assert_eq!(prompt.scope.as_deref(), Some("Session"));
+
+        let prompt = parse(&lines(LIVE_18_UNSCOPED)).unwrap();
+        assert_eq!(
+            prompt.command.as_deref(),
+            Some("echo x > f.txt && cat f.txt")
+        );
+        assert_eq!(
+            prompt.labels,
+            ["Allow", "Accept edits mode", "Bypass mode", "Deny"]
+        );
+        assert_eq!((prompt.focused, prompt.scope), (0, None));
+
+        let (result, keys) = run(LIVE_18, "Allow");
+        result.unwrap();
+        assert_eq!(keys, [KeyCode::LeftArrow, KeyCode::Enter]);
+        // Text that starts like a row, and a scope that is not known.
+        assert_eq!(row("┃ Allow me to explain"), None);
+        assert_eq!(row("┃ Allow        ← ◼◼◼◼ → Forever  Exec(mkdir)"), None);
+        assert_eq!(row("  Deny  it"), None);
+    }
+
+    #[test]
+    fn a_menu_is_open_only_in_place_of_the_input_box() {
+        let open = |text: &str| {
+            menu_open(
+                &text
+                    .lines()
+                    .map(|row| wakterm_term::Line::from_text(row, &Default::default(), 0, None))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert!(open(LIVE) && open(LIVE_18) && open(LIVE_18_UNSCOPED));
+        assert!(open(
+            " ┃ 1 Yes, trust\n   2 No, exit\n ↑↓ select · ↵ confirm · esc cancel"
+        ));
+        // The footer can stay in the conversation above the box.
+        let rule = "\u{2500}".repeat(20);
+        assert!(!open(&format!(
+            "{LIVE_18}\n{rule}\n❭ Guide Devin while it works\n{rule}"
+        )));
+        assert!(!open(&format!("{rule}\n❭ a long\n  message\n{rule}")));
     }
 
     #[test]

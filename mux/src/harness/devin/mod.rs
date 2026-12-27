@@ -12,7 +12,9 @@
 //!
 //! A running session holds `session_locks/<session id>.lock` next to the
 //! database, which names the process id of its `devin acp` worker, a child of
-//! the `devin` process in the pane.
+//! the `devin` process in the pane. With `--process-model daemon` it names a
+//! daemon that runs the sessions of every pane instead, so that only the
+//! `--resume` option of the pane's `devin` names its session.
 //!
 //! A turn that fails, as at a rate limit, leaves nothing in the database.
 //! The worker logs it, in `logs/devin_<start>_<worker pid>.log` next to the
@@ -80,19 +82,50 @@ fn worker_of(pid: u32) -> Option<u32> {
                 .filter_map(|child| child.parse().ok())
                 .collect::<Vec<u32>>()
         })
-        .find(|child| {
-            std::fs::read(format!("/proc/{child}/cmdline")).is_ok_and(|cmdline| {
-                cmdline
-                    .split(|byte| *byte == 0)
-                    .skip(1)
-                    .any(|arg| arg == b"acp")
-            })
-        })
+        .find(|child| arguments(*child).iter().any(|arg| arg == "acp"))
 }
 
 #[cfg(not(target_os = "linux"))]
 fn worker_of(_pid: u32) -> Option<u32> {
     None
+}
+
+/// The arguments the process `pid` was started with, after its name. Empty
+/// where they cannot be read.
+fn arguments(pid: u32) -> Vec<String> {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|cmdline| {
+            cmdline
+                .split(|byte| *byte == 0)
+                .skip(1)
+                .filter(|arg| !arg.is_empty())
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether the Devin process `pid` has its session run by the shared daemon.
+/// Its `devin acp` child, which then only connects to the daemon, names the
+/// model in use, also when a setting chose it.
+fn runs_in_daemon(pid: u32) -> bool {
+    worker_of(pid).is_some_and(|worker| {
+        arguments(worker)
+            .iter()
+            .any(|arg| arg == "--process-model=daemon")
+    })
+}
+
+/// The session the Devin process `pid` was started to resume.
+fn resumed_session(pid: u32) -> Option<String> {
+    let arguments = arguments(pid);
+    arguments.iter().enumerate().find_map(|(index, arg)| {
+        let session = match arg.as_str() {
+            "-r" | "--resume" => arguments.get(index + 1)?.as_str(),
+            _ => arg.strip_prefix("--resume=")?,
+        };
+        (!session.starts_with('-')).then(|| session.to_string())
+    })
 }
 
 pub(crate) fn open(db_path: &Path) -> anyhow::Result<Connection> {
@@ -131,7 +164,9 @@ pub(crate) fn parse_session_url(value: &str) -> Option<(PathBuf, String)> {
 /// The session whose lock names `pid` or a process descending from it, such
 /// as the `devin acp` worker of the `devin` process in a pane. Locks of
 /// sessions that have exited stay behind with stale process ids, so only a
-/// live descendant counts.
+/// live descendant counts. Devin's shared daemon descends from the process
+/// that started it but also holds the sessions of others, so its locks tell
+/// nothing.
 pub(crate) fn session_of_process(db_path: &Path, pid: u32) -> Option<String> {
     let locks = db_path.parent()?.join("session_locks");
     std::fs::read_dir(locks).ok()?.flatten().find_map(|entry| {
@@ -142,7 +177,8 @@ pub(crate) fn session_of_process(db_path: &Path, pid: u32) -> Option<String> {
             .strip_suffix(".lock")?
             .to_string();
         let holder: u32 = std::fs::read_to_string(&path).ok()?.trim().parse().ok()?;
-        descends_from(holder, pid).then_some(session_id)
+        (descends_from(holder, pid) && !arguments(holder).iter().any(|arg| arg == "daemon"))
+            .then_some(session_id)
     })
 }
 
@@ -574,9 +610,10 @@ pub(crate) struct Cursor {
 /// Observes a Devin session: the one whose lock the pane's Devin process
 /// holds, else the session a restore expects, else the session named by
 /// `preferred_session`, else the newest session started in `cwd` since
-/// `updated_after`. A session Devin has locked
-/// but written nothing to yet is observed as waiting for the user, so that
-/// events can be read from its first message.
+/// `updated_after`. A session Devin has locked but written nothing to yet is
+/// observed as waiting for the user, so that events can be read from its
+/// first message. A session in Devin's shared daemon is only observed when a
+/// restore expects it or the pane's process was started to resume it.
 pub(crate) fn observe(
     cwd: &str,
     preferred_session: Option<&str>,
@@ -597,6 +634,12 @@ pub(crate) fn observe(
         .or_else(|| expected_session.map(str::to_string))
     {
         Some(session_id) => session_id,
+        None if adopted_pid.is_some_and(runs_in_daemon) => {
+            adopted_pid.and_then(resumed_session).context(
+                "Devin runs this pane's session in its shared daemon, which does not say which \
+                 session the pane shows; start it with --process-model in-process or --resume",
+            )?
+        }
         None => match preferred_session
             .and_then(parse_session_url)
             .filter(|(path, _)| *path == db_path)
@@ -1181,6 +1224,78 @@ mod test {
             "\u{2191}\u{2193} select \u{b7} \u{2190}\u{2192} scope \u{b7} e edit \u{b7} \u{21b5} confirm \u{b7} esc cancel",
         ]);
         assert_eq!(input_box(&approval), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_shared_daemon_does_not_tell_which_session_a_pane_shows() {
+        /// Stands in for Devin: a process with a child started as `child`,
+        /// whose first argument after the script follows `sh -c`.
+        fn devin(child: &str, options: &[&str]) -> (std::process::Child, u32) {
+            let script = format!("sh -c 'sleep 30; true' {child} & echo $!; wait");
+            let mut process = std::process::Command::new("sh")
+                .args(["-c", &script, "devin"])
+                .args(options)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(process.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let child = line.trim().parse().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            // The child has this script's arguments until it starts sh.
+            while arguments(child).first().map(String::as_str) != Some("-c")
+                || arguments(child).len() < 3
+                || arguments(child)[1].contains("wait")
+            {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            (process, child)
+        }
+        fn stop((mut process, child): (std::process::Child, u32)) {
+            let _ = std::process::Command::new("pkill")
+                .args(["-P", &child.to_string()])
+                .status();
+            let _ = process.kill();
+            let _ = process.wait();
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("sessions.db");
+        let locks = temp.path().join("session_locks");
+        std::fs::create_dir(&locks).unwrap();
+        let hold =
+            |holder: u32| std::fs::write(locks.join("dirt-walk.lock"), holder.to_string()).unwrap();
+
+        let own = devin("acp --process-model=in-process", &[]);
+        hold(own.1);
+        assert_eq!(
+            session_of_process(&db, own.0.id()).as_deref(),
+            Some("dirt-walk")
+        );
+        assert!(!runs_in_daemon(own.0.id()));
+        stop(own);
+
+        // The first pane's process started the daemon, which holds a session
+        // that another pane may show.
+        let first = devin("daemon run --for-client", &[]);
+        hold(first.1);
+        assert!(descends_from(first.1, first.0.id()));
+        assert_eq!(session_of_process(&db, first.0.id()), None);
+        stop(first);
+
+        let client = devin(
+            "acp --process-model=daemon",
+            &["--resume", "almondine-continent"],
+        );
+        assert!(runs_in_daemon(client.0.id()));
+        assert_eq!(
+            resumed_session(client.0.id()).as_deref(),
+            Some("almondine-continent")
+        );
+        stop(client);
     }
 
     #[test]

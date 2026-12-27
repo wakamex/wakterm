@@ -677,6 +677,17 @@ impl Mux {
         {
             anyhow::bail!("the target incarnation changed before the prompt was submitted");
         }
+        // A permission prompt that opened since the text was written would
+        // take Enter as the user's approval.
+        if candidate.runtime.harness == AgentHarness::Devin
+            && self
+                .get_pane(candidate.pane_id)
+                .is_some_and(|pane| self.devin_menu_open(&pane))
+        {
+            anyhow::bail!(
+                "Devin opened a prompt before the message was submitted, so Enter was not pressed"
+            );
+        }
         self.note_codex_steer(candidate.pane_id);
         self.note_opencode_send(candidate.pane_id, &candidate.request.prompt);
         self.note_typed_prompt_drawn(candidate.pane_id);

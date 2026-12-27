@@ -5136,6 +5136,12 @@ impl Mux {
         }
     }
 
+    /// Whether a permission prompt or another menu has the keyboard in the
+    /// pane's Devin.
+    pub(crate) fn devin_menu_open(&self, pane: &Arc<dyn Pane>) -> bool {
+        crate::harness::devin::prompt::menu_open(&Self::visible_lines(pane))
+    }
+
     /// Presses Space in a Grok whose transcript has the keyboard, which moves
     /// it to the input box.
     pub(crate) fn focus_grok_input_box(&self, pane_id: PaneId) -> anyhow::Result<()> {
@@ -9718,6 +9724,8 @@ mod test {
     /// Devin's empty input box with its placeholder between turns and
     /// during one.
     const DEVIN_IDLE_TITLE: &str = "devin idle";
+    /// A pane with this title shows FAKE_BOX_TEXT as its whole screen.
+    const DEVIN_SCREEN_TITLE: &str = "devin screen";
     const DEVIN_WORKING_TITLE: &str = "devin working";
     /// Grok during a turn: waiting for a permission, and with its empty box
     /// on screen while its transcript has the keyboard.
@@ -10076,6 +10084,10 @@ mod test {
                     lines.start,
                     vec![line(&rule), line("\u{276f}\u{a0}"), line(&rule)],
                 );
+            }
+            if self.title == DEVIN_SCREEN_TITLE {
+                let text = FAKE_BOX_TEXT.lock().clone();
+                return (lines.start, text.lines().map(line).collect());
             }
             if self.title == DEVIN_IDLE_TITLE || self.title == DEVIN_WORKING_TITLE {
                 let rule = "\u{2500}".repeat(8);
@@ -12969,6 +12981,80 @@ mod test {
         assert!(smol::block_on(typed_prompt::take_back(pane_id)).unwrap());
         assert_eq!(FAKE_PANE_WRITES.lock().as_slice(), b" \x15\x7f\x15");
         assert!(mux.input_box_empty(pane_id));
+    }
+
+    #[test]
+    fn enter_is_not_pressed_on_a_prompt_devin_opened_over_a_typed_message() {
+        use crate::agent_admission::{AgentAdmissionCandidate, AgentPromptAdmissionRequest};
+        let _test_lock = TEST_MUX_LOCK.lock();
+        let _executor = promise::spawn::SimpleExecutor::new();
+        let domain = Arc::new(FakeDomain::new());
+        let mux = Arc::new(Mux::new(Some(Arc::clone(&domain) as Arc<dyn Domain>)));
+        Mux::set_mux(&mux);
+        let _guard = TestMuxGuard;
+        let size = TerminalSize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 800,
+            pixel_height: 480,
+            dpi: 96,
+        };
+        let window_id = *mux.new_empty_window(Some(DEFAULT_WORKSPACE.to_string()), None);
+        let pane_id = 174;
+        let pane = FakePane::new_detected(
+            pane_id,
+            size,
+            domain.id,
+            DEVIN_SCREEN_TITLE,
+            "/tmp/devin",
+            "devin",
+            &["devin"],
+        );
+        let tab = Arc::new(Tab::new(&size));
+        tab.assign_pane(&pane);
+        mux.add_tab_and_active_pane(&tab).unwrap();
+        mux.add_tab_to_window(&tab, window_id).unwrap();
+        let mut metadata = sample_agent_metadata("asking_devin");
+        metadata.launch_cmd = "devin".to_string();
+        metadata.adopted_pid = Some(4242);
+        metadata.adopted_start_time = Some(1);
+        mux.set_agent_metadata(pane_id, metadata).unwrap();
+        let metadata = (*mux.get_agent_metadata_for_pane(pane_id).unwrap()).clone();
+        let mut runtime = mux.agent_runtime_by_pane.read()[&pane_id].clone();
+        runtime.harness = crate::agent::AgentHarness::Devin;
+        let candidate = AgentAdmissionCandidate {
+            request: AgentPromptAdmissionRequest {
+                request_id: "asked".into(),
+                agent_id: metadata.agent_id.clone(),
+                incarnation_id: crate::agent_admission::incarnation_id(&metadata).unwrap(),
+                prompt: "work".into(),
+                paste: true,
+                return_final: false,
+                timeout_ms: 0,
+                mode: crate::agent_admission::AgentPromptMode::Steer,
+            },
+            pane_id,
+            metadata,
+            runtime,
+            input_generation: 0,
+            event_sequence: 0,
+            event_stream_live: true,
+        };
+
+        FAKE_PANE_WRITES.lock().clear();
+        *FAKE_BOX_TEXT.lock() = " \u{2514} $ mkdir d1\n\n\u{2503} Allow        \u{2190} \u{25fc} \
+             \u{2192} Once     Exec(mkdir)\n  Bypass mode\n  Deny\n\n\u{2191}\u{2193} select \
+             \u{b7} \u{21b5} confirm \u{b7} esc cancel"
+            .to_string();
+        assert!(mux.submit_admitted_prompt(&candidate).is_err());
+        assert!(FAKE_PANE_WRITES.lock().is_empty());
+
+        // A message of several lines, whose box the reader does not make
+        // out, is submitted.
+        let rule = "\u{2500}".repeat(8);
+        *FAKE_BOX_TEXT.lock() = format!("{rule}\n\u{276d} work\n  more\n{rule}\nSWE-2 High");
+        mux.submit_admitted_prompt(&candidate).unwrap();
+        assert_eq!(FAKE_PANE_WRITES.lock().as_slice(), b"\r");
     }
 
     #[test]
