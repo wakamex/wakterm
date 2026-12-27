@@ -12265,6 +12265,7 @@ mod test {
     #[test]
     fn a_grok_that_asks_for_a_permission_waits_on_the_user() {
         let _test_lock = TEST_MUX_LOCK.lock();
+        let _executor = promise::spawn::SimpleExecutor::new();
         let domain = Arc::new(FakeDomain::new());
         let mux = Arc::new(Mux::new(Some(Arc::clone(&domain) as Arc<dyn Domain>)));
         Mux::set_mux(&mux);
