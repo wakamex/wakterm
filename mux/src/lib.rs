@@ -2461,6 +2461,22 @@ impl Mux {
         Ok(())
     }
 
+    /// Looks for the process of an agent whose pane was restored but which is
+    /// not adopted yet. Otherwise that waits until the pane draws something
+    /// or a client lists the agents. Returns whether there is such a pane.
+    pub fn look_for_restored_agent(&self, agent_id: &str) -> bool {
+        let pane_id = self
+            .pending_agent_restores
+            .read()
+            .iter()
+            .find(|(_, restore)| restore.metadata.agent_id == agent_id)
+            .map(|(pane_id, _)| *pane_id);
+        if let Some(pane_id) = pane_id {
+            self.record_agent_output(pane_id);
+        }
+        pane_id.is_some()
+    }
+
     pub(crate) fn agent_restore_intent_for_pane(
         &self,
         pane_id: PaneId,

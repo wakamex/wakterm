@@ -24,7 +24,7 @@ pub mod prompt;
 
 use crate::agent_event::{input_accepted, AgentEventKind, AgentInputRole, PendingEvent};
 use anyhow::Context;
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -303,6 +303,48 @@ pub(crate) fn turn_failures(
         .into_iter()
         .chain(prompt_failures(db_path, pid))
         .collect()
+}
+
+/// When the usage limit that ended a turn at `at` resets, from the error
+/// Devin showed, such as "Your limit will reset in 6 minutes (at 21:55 UTC)."
+/// or, further off, "(at Nov 6 00:01 UTC)". Devin rounds the clock time up to
+/// a minute, so the limit has reset by then.
+pub fn limit_reset(detail: &str, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let (_, reset) = detail.rsplit_once("limit will reset in ")?;
+    let clock = reset
+        .split_once("(at ")
+        .and_then(|(_, clock)| clock.split_once(" UTC)"))
+        .map(|(clock, _)| clock);
+    let Some(clock) = clock else {
+        let mut words = reset.split_whitespace();
+        let amount: i64 = words.next()?.parse().ok()?;
+        let unit = match words.next()?.trim_end_matches(&['.', 's'][..]) {
+            "second" => 1,
+            "minute" => 60,
+            "hour" => 3600,
+            _ => return None,
+        };
+        // The time left is rounded down to its unit.
+        let seconds = amount.checked_add(1)?.checked_mul(unit)?;
+        return at.checked_add_signed(chrono::Duration::try_seconds(seconds)?);
+    };
+    // A clock time without a date or a year means the next one.
+    let earliest = at - chrono::Duration::minutes(1);
+    let parse = |text: String, format: &str| {
+        chrono::NaiveDateTime::parse_from_str(&text, format)
+            .ok()
+            .map(|time| Utc.from_utc_datetime(&time))
+            .filter(|time| *time >= earliest)
+    };
+    let days = (0..2).map(|days| at.date_naive() + chrono::Duration::days(days));
+    let years = (0..2).map(|years| at.year() + years);
+    days.filter_map(|day| parse(format!("{day} {clock}"), "%Y-%m-%d %H:%M"))
+        .next()
+        .or_else(|| {
+            years
+                .filter_map(|year| parse(format!("{year} {clock}"), "%Y %b %d %H:%M"))
+                .next()
+        })
 }
 
 /// The prompts the worker of the Devin process `pid` gave up on, oldest
@@ -1296,6 +1338,45 @@ mod test {
             Some("almondine-continent")
         );
         stop(client);
+    }
+
+    #[test]
+    fn a_limits_reset_is_the_next_time_its_error_names() {
+        let reset = |at: &str, text: &str| {
+            limit_reset(
+                &format!("Reached free model rate limit. Your limit will reset in {text}"),
+                at.parse().unwrap(),
+            )
+            .map(|reset| reset.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        };
+        for (at, text, expected) in [
+            (
+                "2026-12-26T21:47:30.983701Z",
+                "6 minutes (at 21:55 UTC).",
+                "2026-12-26T21:55:00Z",
+            ),
+            (
+                "2026-12-26T23:58:10Z",
+                "4 minutes (at 00:03 UTC).",
+                "2026-12-27T00:03:00Z",
+            ),
+            (
+                "2026-11-05T20:00:00Z",
+                "4 hours (at Nov 6 00:01 UTC).",
+                "2026-11-06T00:01:00Z",
+            ),
+            (
+                "2026-12-31T20:00:00Z",
+                "28 hours (at Jan 2 00:01 UTC).",
+                "2027-01-02T00:01:00Z",
+            ),
+            ("2026-12-26T21:47:00Z", "2 minutes.", "2026-12-26T21:50:00Z"),
+        ] {
+            assert_eq!(reset(at, text).as_deref(), Some(expected), "{text}");
+        }
+        assert_eq!(reset("2026-12-26T21:47:00Z", "a while."), None);
+        assert_eq!(reset("2026-12-26T21:47:00Z", "1 hour (at noon UTC)."), None);
+        assert_eq!(limit_reset("Overloaded.", Utc::now()), None);
     }
 
     #[test]

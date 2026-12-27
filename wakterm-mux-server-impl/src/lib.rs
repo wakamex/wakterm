@@ -6,6 +6,7 @@ use std::sync::Arc;
 use wakterm_client::domain::{ClientDomain, ClientDomainConfig};
 
 pub mod agent_freezing;
+pub mod agent_limits;
 pub mod agent_reminders;
 pub mod agent_resume;
 pub mod dispatch;

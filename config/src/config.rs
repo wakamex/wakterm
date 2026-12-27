@@ -204,6 +204,11 @@ pub struct Config {
     #[dynamic(default)]
     pub resume_interrupted_agent_turns: bool,
 
+    /// When a usage limit stops an agent's turn and its error says when the
+    /// limit resets, ask the agent to continue the turn after the reset.
+    #[dynamic(default = "default_true")]
+    pub continue_agent_turns_after_limit: bool,
+
     /// Slowly pulse harness icons when an unseen completed turn needs review.
     /// When disabled, attention remains visible as a static marker.
     #[dynamic(default = "default_true")]

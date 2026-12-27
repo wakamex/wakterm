@@ -481,6 +481,7 @@ async fn async_run(cmd: Option<CommandBuilder>) -> anyhow::Result<()> {
 
     update_mux_domains_for_server(&config)?;
     wakterm_mux_server_impl::agent_reminders::start();
+    wakterm_mux_server_impl::agent_limits::start();
     wakterm_mux_server_impl::agent_freezing::start();
     let _config_subscription = config::subscribe_to_config_reload(move || {
         promise::spawn::spawn_into_main_thread(async move {

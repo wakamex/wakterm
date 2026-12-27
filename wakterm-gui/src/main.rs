@@ -424,6 +424,7 @@ async fn async_run_terminal_gui(
     // These spawn onto the GUI's main thread, which has a scheduler only
     // once the GUI front end is running.
     wakterm_mux_server_impl::agent_reminders::start();
+    wakterm_mux_server_impl::agent_limits::start();
     wakterm_mux_server_impl::agent_freezing::start();
 
     if !opts.no_auto_connect {

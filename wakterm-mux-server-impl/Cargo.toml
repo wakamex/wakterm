@@ -40,4 +40,5 @@ winapi = { workspace=true, features = [ "winuser" ]}
 [dev-dependencies]
 mux = { workspace = true, features = ["notification-loop-panic"] }
 parking_lot.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
