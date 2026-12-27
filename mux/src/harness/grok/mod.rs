@@ -234,7 +234,8 @@ pub(crate) struct Turn {
     pub id: String,
     pub started_at: DateTime<Utc>,
     /// What the user sent, or None for a turn Grok started itself, such as
-    /// one that handles a finished background task.
+    /// one that handles a finished background task. A message by which a
+    /// Stop hook kept Grok working continues its turn and is no input.
     pub input: Option<String>,
     /// Input that joined the turn while it ran, with its time.
     pub steers: Vec<(DateTime<Utc>, String)>,
@@ -259,11 +260,24 @@ impl Turn {
     }
 }
 
+/// How the ID of a message a Stop hook sent Grok begins.
+const STOP_HOOK_MESSAGE_ID_PREFIX: &str = "stop-followup-";
+
+/// How long after a turn's run ended its end can still be recorded, or a
+/// Stop hook continue it. Hooks may take 60 s by default, and Grok gives up
+/// saving the record after 5 s.
+const END_RECORD_PATIENCE: chrono::Duration = chrono::Duration::seconds(90);
+
 /// An entry of the root's `turns`: a user message with the steps after it.
 struct Entry {
     turn: Turn,
     /// Whether the message was sent into a running turn.
     steer: bool,
+    /// Whether a Stop hook sent the message to keep Grok working.
+    stop_hook: bool,
+    /// When and how its run ended. Grok then asks the Stop hooks, and
+    /// records the turn's end once none of them continues it.
+    run_ended: Option<(DateTime<Utc>, End)>,
     /// The latest time any step of it carries.
     active_at: DateTime<Utc>,
 }
@@ -348,9 +362,8 @@ impl Store<'_> {
             None => user.text(1).unwrap_or_default(),
         };
         let id = user.text(2).context("a Grok user message has no ID")?;
-        // A Stop hook that keeps Grok working starts a turn with its text,
-        // which only its ID tells from the user's.
-        let simulated = user.number(5) == Some(1) || id.starts_with(STOP_HOOK_MESSAGE_ID_PREFIX);
+        let stop_hook = id.starts_with(STOP_HOOK_MESSAGE_ID_PREFIX);
+        let simulated = user.number(5) == Some(1);
         let mut active_at = started_at;
         let mut replies = Vec::new();
         for step in turn.all(2) {
@@ -375,6 +388,17 @@ impl Store<'_> {
                 }
             }
         }
+        let run_ended = match turn.bytes(17).map(Message::parse).transpose()? {
+            Some(run) => run.time(1001, 4).map(|at| {
+                let end = match run.number(2) {
+                    Some(2) => End::Completed,
+                    Some(4) => End::Interrupted,
+                    _ => End::Failed("Grok stopped the turn with an error.".to_string()),
+                };
+                (at, end)
+            }),
+            None => None,
+        };
         let ended = match turn.bytes(1000) {
             Some(record) => Message::parse(record)?
                 .bytes(5)
@@ -404,14 +428,17 @@ impl Store<'_> {
         };
         Ok(Some(Entry {
             steer: user.number(24) == Some(1),
+            stop_hook,
+            // Grok records no end for a turn it started itself.
+            run_ended: run_ended.clone().filter(|_| !simulated),
             active_at,
             turn: Turn {
                 id,
                 started_at,
-                input: (!simulated).then_some(text),
+                input: (!simulated && !stop_hook).then_some(text),
                 steers: Vec::new(),
                 replies,
-                ended,
+                ended: ended.or(run_ended.filter(|_| simulated)),
             },
         }))
     }
@@ -420,7 +447,8 @@ impl Store<'_> {
 /// The turns of a session from the latest one started at or before `since`,
 /// oldest first, and always at least the latest two. `process_started` is
 /// when the Grok process that has the session open started: a turn left
-/// open from before then ended with the process that ran it.
+/// open from before then ended with the process that ran it. `now` tells
+/// how long ago a run ended whose turn has no recorded end.
 ///
 /// Both of Wakterm's readers of a session, the observer and the event
 /// projector, take their turns from here.
@@ -428,6 +456,7 @@ pub(crate) fn read_turns(
     database: &Path,
     since: DateTime<Utc>,
     process_started: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
 ) -> anyhow::Result<Vec<Turn>> {
     let connection =
         Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -448,7 +477,7 @@ pub(crate) fn read_turns(
         let Some(entry) = store.entry(hash)? else {
             continue;
         };
-        let done = !entry.steer && {
+        let done = !entry.steer && !entry.stop_hook && {
             started += 1;
             started >= 2 && entry.turn.started_at <= since
         };
@@ -460,11 +489,19 @@ pub(crate) fn read_turns(
 
     let mut turns: Vec<Turn> = Vec::new();
     let mut active_at = DateTime::<Utc>::MIN_UTC;
+    // How the run of the last turn, which has no recorded end, ended.
+    let mut run_ended: Option<(DateTime<Utc>, End)> = None;
+    let recorded_by = |run_ended: &Option<(DateTime<Utc>, End)>, at: DateTime<Utc>| {
+        run_ended
+            .as_ref()
+            .is_none_or(|(ended, _)| at - *ended < END_RECORD_PATIENCE)
+    };
     for entry in entries.into_iter().rev() {
         let turn = entry.turn;
         active_at = active_at.max(entry.active_at);
+        let joins = entry.steer || (entry.stop_hook && recorded_by(&run_ended, turn.started_at));
         match turns.last_mut() {
-            Some(running) if entry.steer && running.ended.is_none() => {
+            Some(running) if joins && running.ended.is_none() => {
                 let at = turn.started_at;
                 running.steers.extend(turn.input.map(|input| (at, input)));
                 running.replies.extend(turn.replies);
@@ -474,10 +511,18 @@ pub(crate) fn read_turns(
                 // Grok runs one turn at a time, so the next one's start
                 // ends a turn that has no record of its end.
                 if let Some(previous) = previous.filter(|previous| previous.ended.is_none()) {
-                    previous.ended = Some((turn.started_at, End::Interrupted));
+                    previous.ended = run_ended
+                        .take()
+                        .or(Some((turn.started_at, End::Interrupted)));
                 }
                 turns.push(turn);
             }
+        }
+        run_ended = entry.run_ended;
+    }
+    if let Some(latest) = turns.last_mut().filter(|latest| latest.ended.is_none()) {
+        if !recorded_by(&run_ended, now) {
+            latest.ended = run_ended;
         }
     }
     if let (Some(latest), Some(process_started)) = (turns.last_mut(), process_started) {
@@ -513,7 +558,8 @@ pub(crate) fn observe(
         return Ok(None);
     };
     let process_started = crate::agent::process_started_at(pid, start_time);
-    let turns = read_turns(&database, Utc::now(), process_started)?;
+    let now = Utc::now();
+    let turns = read_turns(&database, now, process_started, now)?;
     let mut observation = HarnessObservation {
         session_path: Some(database.to_string_lossy().into_owned()),
         progress_summary: None,
@@ -629,7 +675,7 @@ pub(crate) fn project(
         (Some(_), Some(entered_at)) => entered_at,
         _ => Utc::now(),
     };
-    let turns = read_turns(database, since, process_started)?;
+    let turns = read_turns(database, since, process_started, Utc::now())?;
     let mut events = Vec::new();
     let mut cursor = match cursor {
         Some(cursor) if same => cursor,
@@ -766,9 +812,6 @@ pub struct InputBox {
     /// the key that moves it to the box, as "Space:prompt".
     pub transcript_focused: bool,
 }
-
-/// How the ID of a message a Stop hook sent Grok begins.
-const STOP_HOOK_MESSAGE_ID_PREFIX: &str = "stop-followup-";
 
 /// What Grok shows in an empty box. A suggested prompt in its place is not
 /// told apart from typed text.

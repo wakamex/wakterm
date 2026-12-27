@@ -115,6 +115,19 @@ impl Session {
         self.save();
     }
 
+    /// Records that the turn's run ended, as Grok does before it asks the
+    /// Stop hooks and records the turn's end.
+    fn run_end(&mut self, status: u64, second: u64) {
+        let run = [
+            bytes(1, b"run"),
+            number(2, status),
+            number(4, START / 1000 + second * 1000),
+        ]
+        .concat();
+        self.turns.last_mut().unwrap().extend(bytes(17, &run));
+        self.save();
+    }
+
     fn save(&self) {
         let root: Vec<u8> = self
             .turns
@@ -216,7 +229,7 @@ fn a_turn_is_reported_from_its_input_to_its_end() {
             .collect::<Vec<_>>(),
         ["TurnFinal aborted provider_error", "TurnFinal aborted"]
     );
-    let turns = read_turns(&session.database, Utc::now(), None).unwrap();
+    let turns = read_turns(&session.database, Utc::now(), None, Utc::now()).unwrap();
     assert_eq!(turns.len(), 2);
     assert_eq!(
         turns[0].ended,
@@ -225,7 +238,7 @@ fn a_turn_is_reported_from_its_input_to_its_end() {
 }
 
 #[test]
-fn a_steer_joins_its_turn_and_a_notice_or_stop_hook_is_not_input() {
+fn a_steer_joins_its_turn_and_a_task_notice_is_not_input() {
     let home = tempfile::tempdir().unwrap();
     let mut session = Session::new(home.path());
     let (cursor, _) = session.project(None);
@@ -235,14 +248,12 @@ fn a_steer_joins_its_turn_and_a_notice_or_stop_hook_is_not_input() {
     session.reply("Both done.", 4);
     session.end(1, "", 5);
     session.user("notice", "task finished", 6, &number(5, 1));
-    session.end(1, "", 7);
-    session.user("stop-followup-1", "Stop hook feedback: go on", 8, &[]);
-    let turns = read_turns(&session.database, at(0), None).unwrap();
-    assert_eq!(turns.len(), 3);
+    session.reply("Seen.", 7);
+    let turns = read_turns(&session.database, at(0), None, Utc::now()).unwrap();
+    assert_eq!(turns.len(), 2);
     assert_eq!(turns[0].steers, [(at(3), "and this".to_string())]);
     assert_eq!(turns[0].final_message().as_deref(), Some("Both done."));
     assert_eq!(turns[1].input, None);
-    assert_eq!(turns[2].input, None);
     let (_, events) = session.project(Some(cursor));
     assert_eq!(
         events,
@@ -257,12 +268,68 @@ fn a_steer_joins_its_turn_and_a_notice_or_stop_hook_is_not_input() {
             "TurnStateChanged waiting_on_user",
             "TurnStarted",
             "TurnStateChanged waiting_on_agent",
-            "TurnFinal completed",
-            "TurnStateChanged waiting_on_user",
-            "TurnStarted",
-            "TurnStateChanged waiting_on_agent",
+            "AssistantMessage Seen.",
         ]
     );
+}
+
+#[test]
+fn a_turn_a_finished_task_started_ends_with_its_run() {
+    let home = tempfile::tempdir().unwrap();
+    let mut session = Session::new(home.path());
+    let (cursor, _) = session.project(None);
+    session.user("notice", "task finished", 1, &number(5, 1));
+    session.reply("Handled.", 2);
+    let (cursor, _) = session.project(Some(cursor));
+    assert!(cursor.turn_open);
+    session.run_end(2, 3);
+    let turns = read_turns(&session.database, at(0), None, at(3)).unwrap();
+    assert_eq!(turns[0].ended, Some((at(3), End::Completed)));
+    assert_eq!(
+        session.project(Some(cursor)).1,
+        [
+            "TurnFinal completed Handled.",
+            "TurnStateChanged waiting_on_user"
+        ]
+    );
+}
+
+#[test]
+fn a_stop_hook_continues_its_turn() {
+    let home = tempfile::tempdir().unwrap();
+    let mut session = Session::new(home.path());
+    session.user("one", "do it", 1, &[]);
+    session.reply("Done?", 2);
+    session.run_end(2, 3);
+    let read = |session: &Session, now| read_turns(&session.database, at(0), None, now).unwrap();
+    // The Stop hooks may still run, but not for ever.
+    assert_eq!(read(&session, at(60))[0].ended, None);
+    assert_eq!(
+        read(&session, at(93))[0].ended,
+        Some((at(3), End::Completed))
+    );
+
+    session.user("stop-followup-1", "Stop hook feedback: go on", 5, &[]);
+    session.reply("Done now.", 6);
+    let turns = read(&session, at(200));
+    assert_eq!((turns.len(), &turns[0].ended), (1, &None));
+    session.run_end(2, 7);
+    session.end(1, "", 8);
+    let turns = read(&session, at(9));
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].input.as_deref(), Some("do it"));
+    assert_eq!(turns[0].steers, []);
+    assert_eq!(turns[0].final_message().as_deref(), Some("Done now."));
+    assert_eq!(turns[0].ended, Some((at(8), End::Completed)));
+
+    // One that comes after the turn counted as ended starts another.
+    session.user("two", "again", 10, &[]);
+    session.run_end(2, 11);
+    session.user("stop-followup-2", "Stop hook feedback: go on", 150, &[]);
+    let turns = read(&session, at(151));
+    assert_eq!(turns.len(), 3);
+    assert_eq!(turns[1].ended, Some((at(11), End::Completed)));
+    assert_eq!((&turns[2].input, &turns[2].ended), (&None, &None));
 }
 
 #[test]
@@ -273,7 +340,7 @@ fn a_turn_its_process_left_open_has_ended() {
     session.user("one", "do it", 1, &[]);
     session.reply("On it.", 5);
     // The process that runs it started before it.
-    let running = read_turns(&session.database, at(0), Some(at(0))).unwrap();
+    let running = read_turns(&session.database, at(0), Some(at(0)), Utc::now()).unwrap();
     assert_eq!(running[0].ended, None);
     let (_, events) = session.project_since(Some(cursor), None, Some(at(60)));
     assert_eq!(
@@ -285,7 +352,7 @@ fn a_turn_its_process_left_open_has_ended() {
     );
     // A turn with no end of its own ended when the next one started.
     session.user("two", "again", 70, &[]);
-    let turns = read_turns(&session.database, at(0), Some(at(60))).unwrap();
+    let turns = read_turns(&session.database, at(0), Some(at(60)), Utc::now()).unwrap();
     assert_eq!(turns[0].ended, Some((at(70), End::Interrupted)));
     assert_eq!(turns[1].ended, None);
 }
@@ -437,7 +504,14 @@ fn the_stop_key_is_read_from_the_footer() {
 #[ignore]
 fn reads_a_real_session() {
     let database = std::env::var_os("WAKTERM_TEST_GROK_SESSION").unwrap();
-    for turn in read_turns(Path::new(&database), DateTime::<Utc>::MIN_UTC, None).unwrap() {
+    for turn in read_turns(
+        Path::new(&database),
+        DateTime::<Utc>::MIN_UTC,
+        None,
+        Utc::now(),
+    )
+    .unwrap()
+    {
         println!(
             "{} {} input {:?}, {} replies, last {:?}, ended {:?}",
             turn.id,
