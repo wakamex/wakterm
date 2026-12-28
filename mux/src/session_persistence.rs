@@ -1464,6 +1464,28 @@ fn prepare_agent_restore(
         harness
     );
     let persisted_managed = intent.metadata.codex_app_server.as_ref();
+    // The shared app-server serves the default Codex home only.
+    #[cfg(unix)]
+    if persisted_managed.is_none() {
+        if let Some(home) = crate::agent::other_codex_home_of_thread(
+            &intent.metadata.declared_cwd,
+            &intent.session_id,
+        ) {
+            let mut command =
+                native_resume_command(&harness, &intent.metadata.launch_cmd, &intent.session_id)?;
+            let mut variable = std::ffi::OsString::from("CODEX_HOME=");
+            variable.push(home);
+            // Set for Codex alone, so that the shell that follows it in the
+            // pane is as it was.
+            command
+                .get_argv_mut()
+                .splice(0..0, ["env".into(), variable]);
+            return Ok(PreparedAgentRestore {
+                command,
+                intent: intent.clone(),
+            });
+        }
+    }
     let resume_thread_id = persisted_managed
         .map(|session| session.thread_id.as_str())
         .unwrap_or(intent.session_id.as_str());
@@ -2784,6 +2806,43 @@ mod test {
                 .as_ref()
                 .map(|session| session.version.as_str()),
             Some("codex-cli latest")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_with_its_own_home_is_resumed_in_that_home() {
+        let thread_id = "01a2be67-0b71-7180-b5ba-64637b91588a";
+        let home = tempfile::tempdir().unwrap();
+        let day = home.path().join("sessions/2026/12/28");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(
+            day.join(format!("rollout-2026-12-28T15-45-53-{thread_id}.jsonl")),
+            format!("{{\"payload\":{{\"id\":\"{thread_id}\"}}}}\n"),
+        )
+        .unwrap();
+        let mut metadata = sample_agent_metadata("own-home");
+        metadata.launch_cmd = "codex -a never".to_string();
+        metadata.declared_cwd = home.path().to_string_lossy().into_owned();
+        let intent = SavedAgentRestoreIntent {
+            pane_id: 11,
+            harness: AgentHarness::Codex,
+            metadata,
+            session_id: thread_id.to_string(),
+            attention_seen_at: None,
+            turn_interrupted: false,
+            fresh_launch: false,
+        };
+
+        let restored = prepare_agent_restore(&intent, |_| {
+            panic!("the shared app-server does not serve this home")
+        })
+        .unwrap();
+
+        let home = format!("CODEX_HOME={}", home.path().display());
+        assert_eq!(
+            restored.command.get_argv(),
+            &["env", &home, "codex", "-a", "never", "resume", thread_id]
         );
     }
 

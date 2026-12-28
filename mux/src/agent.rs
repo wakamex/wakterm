@@ -4040,7 +4040,16 @@ pub(crate) fn agent_observer_watch_roots(harness: &AgentHarness, cwd: &str) -> V
             }
             paths
         }),
-        AgentHarness::Codex => codex_sessions_root().map(|root| vec![root]),
+        AgentHarness::Codex => Some(
+            codex_sessions_root()
+                .into_iter()
+                .chain(
+                    codex_homes(cwd)
+                        .filter(|home| home.join("thread-writer-locks").is_dir())
+                        .map(|home| home.join("sessions")),
+                )
+                .collect(),
+        ),
         AgentHarness::Gemini => crate::harness::gemini::root().map(|root| {
             let project_dirs = crate::harness::gemini::project_dirs(&root, cwd).unwrap_or_default();
             if project_dirs.is_empty() {
@@ -4070,6 +4079,8 @@ pub(crate) fn agent_observer_watch_roots(harness: &AgentHarness, cwd: &str) -> V
         .unwrap_or_default()
         .into_iter()
         .filter(|path| path.is_dir())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
         .collect()
 }
 
@@ -4347,7 +4358,7 @@ fn codex_session_owned_by_process(
                 .filter_map(|entry| fs::read_link(entry.path()).ok())
                 .collect(),
             // Codex marks itself as not dumpable, which hides its open files.
-            Err(_) => codex_rollouts_locked_by(pid, canonical_preferred.as_deref())?,
+            Err(_) => codex_rollouts_locked_by(pid, cwd, canonical_preferred.as_deref())?,
         };
         for path in paths {
             let canonical_path = path.canonicalize().unwrap_or(path);
@@ -4388,42 +4399,85 @@ fn codex_session_owned_by_process(
 /// The rollouts of the threads the Codex process `pid` writes. Codex locks
 /// `thread-writer-locks/THREAD.lock` in its home for each of them for as long
 /// as it writes the thread, and the kernel lists who holds a lock to everyone.
+/// Its environment, which can name another home than the default one, is as
+/// hidden as its open files, so the first home where it holds a lock is its.
 #[cfg(target_os = "linux")]
-fn codex_rollouts_locked_by(pid: u32, preferred: Option<&Path>) -> anyhow::Result<Vec<PathBuf>> {
+fn codex_rollouts_locked_by(
+    pid: u32,
+    cwd: &str,
+    preferred: Option<&Path>,
+) -> anyhow::Result<Vec<PathBuf>> {
     use std::os::unix::fs::MetadataExt;
-    let Some(sessions) = codex_sessions_root_for(Some(pid)) else {
-        return Ok(Vec::new());
-    };
-    let Some(Ok(locks)) = sessions
-        .parent()
-        .map(|home| fs::read_dir(home.join("thread-writer-locks")))
-    else {
-        return Ok(Vec::new());
-    };
     let held = write_locked_inodes(&fs::read_to_string("/proc/locks")?, pid);
-    let mut rollouts = Vec::new();
-    for lock in locks.flatten() {
-        let name = lock.file_name();
-        let Some(thread_id) = name
-            .to_str()
-            .and_then(|name| name.strip_suffix(".lock"))
-            .filter(|name| is_uuid(name))
-        else {
+    // ~/.codex/sessions/2026/12/28/rollout-....jsonl
+    let known_home = preferred
+        .and_then(|rollout| rollout.ancestors().nth(5))
+        .map(Path::to_path_buf);
+    for home in known_home.into_iter().chain(codex_homes(cwd)) {
+        let Ok(locks) = fs::read_dir(home.join("thread-writer-locks")) else {
             continue;
         };
-        if !lock.metadata().is_ok_and(|lock| held.contains(&lock.ino())) {
+        let threads = locks
+            .flatten()
+            .filter(|lock| lock.metadata().is_ok_and(|lock| held.contains(&lock.ino())))
+            .filter_map(|lock| {
+                let name = lock.file_name().into_string().ok()?;
+                let thread_id = name.strip_suffix(".lock")?;
+                is_uuid(thread_id).then(|| thread_id.to_string())
+            })
+            .collect::<Vec<_>>();
+        if threads.is_empty() {
             continue;
         }
-        let suffix = format!("-{thread_id}.jsonl");
-        let known = preferred.filter(|path| {
-            path.is_file() && path.to_str().is_some_and(|path| path.ends_with(&suffix))
-        });
-        rollouts.extend(match known {
-            Some(path) => Some(path.to_path_buf()),
-            None => codex_rollout_for_thread(Some(pid), thread_id)?,
-        });
+        let mut rollouts = Vec::new();
+        for thread_id in threads {
+            let suffix = format!("-{thread_id}.jsonl");
+            let known = preferred.filter(|path| {
+                path.is_file() && path.to_str().is_some_and(|path| path.ends_with(&suffix))
+            });
+            rollouts.extend(match known {
+                Some(path) => Some(path.to_path_buf()),
+                None => codex_rollout_in(&home.join("sessions"), &thread_id)?,
+            });
+        }
+        return Ok(rollouts);
     }
-    Ok(rollouts)
+    Ok(Vec::new())
+}
+
+/// The homes a Codex working in `cwd` may use: the default one, then `cwd`
+/// itself and every `.codex*` folder in it and in the user's home.
+fn codex_homes(cwd: &str) -> impl Iterator<Item = PathBuf> {
+    let default = codex_sessions_root().and_then(|root| root.parent().map(Path::to_path_buf));
+    let cwd = PathBuf::from(cwd);
+    default.into_iter().chain(Some(cwd.clone())).chain(
+        vec![Some(cwd), home_dir()]
+            .into_iter()
+            .flatten()
+            .flat_map(|folder| {
+                fs::read_dir(folder)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|entry| entry.file_name().to_string_lossy().starts_with(".codex"))
+                    .map(|entry| entry.path())
+                    .collect::<Vec<_>>()
+            }),
+    )
+}
+
+/// The home that holds the Codex thread `thread_id` of an agent in `cwd`,
+/// when it is another than the default one.
+pub(crate) fn other_codex_home_of_thread(cwd: &str, thread_id: &str) -> Option<PathBuf> {
+    let default = codex_sessions_root()?;
+    codex_homes(cwd)
+        .find(|home| {
+            matches!(
+                codex_rollout_in(&home.join("sessions"), thread_id),
+                Ok(Some(_))
+            )
+        })
+        .filter(|home| home.join("sessions") != default)
 }
 
 /// The inodes `pid` holds an exclusive `flock` on, from the text of
@@ -4481,12 +4535,18 @@ fn codex_rollout_for_thread(
     process_id: Option<u32>,
     thread_id: &str,
 ) -> anyhow::Result<Option<PathBuf>> {
-    let Some(root) = codex_sessions_root_for(process_id) else {
-        return Ok(None);
-    };
+    match codex_sessions_root_for(process_id) {
+        Some(root) => codex_rollout_in(&root, thread_id),
+        None => Ok(None),
+    }
+}
+
+/// The rollout of the Codex thread `thread_id` under the sessions folder
+/// `root`.
+fn codex_rollout_in(root: &Path, thread_id: &str) -> anyhow::Result<Option<PathBuf>> {
     let suffix = format!("-{thread_id}.jsonl");
     let mut candidates = Vec::new();
-    collect_codex_rollout_sessions(&root, &mut candidates)?;
+    collect_codex_rollout_sessions(root, &mut candidates)?;
     for path in candidates {
         if path
             .file_name()
@@ -10757,6 +10817,62 @@ mod test {
         }
         assert_eq!(found, own_path);
         assert_eq!(kept, own_path);
+        assert_eq!(elsewhere, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_codex_with_its_own_home_is_found_there() {
+        let _env_lock = env_lock();
+        let temp = TempDir::new().unwrap();
+        let default = temp.path().join("default/sessions");
+        fs::create_dir_all(&default).unwrap();
+        set_env_path("WAKTERM_AGENT_CODEX_DIR", &default);
+        let thread = "01a2be67-0b71-7180-b5ba-64637b91588a";
+        let mut found = vec![];
+        // The working folder as the home, as `CODEX_HOME=/code/x codex` in
+        // /code/x has it, and a home inside the working folder.
+        for home in ["project", "other/.codex-local"] {
+            let home = temp.path().join(home);
+            let cwd = temp.path().join(if home.ends_with("project") {
+                "project"
+            } else {
+                "other"
+            });
+            let cwd = cwd.to_str().unwrap().to_string();
+            let day = home.join("sessions/2026/12/28");
+            fs::create_dir_all(&day).unwrap();
+            fs::create_dir_all(home.join("thread-writer-locks")).unwrap();
+            let rollout = day.join(format!("rollout-2026-12-28T15-45-53-{thread}.jsonl"));
+            fs::write(
+                &rollout,
+                format!(
+                    "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{thread}\",\"cwd\":\"{cwd}\"}}}}\n"
+                ),
+            )
+            .unwrap();
+            let lock = home.join(format!("thread-writer-locks/{thread}.lock"));
+            let mut holder = hidden_lock_holder(&lock);
+            let pid = holder.id();
+            let by_lock = |preferred| codex_rollouts_locked_by(pid, &cwd, preferred);
+            let first = by_lock(None).unwrap();
+            let again = by_lock(Some(rollout.as_path())).unwrap();
+            holder.kill().unwrap();
+            holder.wait().unwrap();
+            let after = by_lock(None).unwrap();
+            let kept = other_codex_home_of_thread(&cwd, thread);
+            let watched = agent_observer_watch_roots(&AgentHarness::Codex, &cwd);
+            assert!(watched.contains(&home.join("sessions")), "{watched:?}");
+            found.push((first, again, after, kept, rollout, home));
+        }
+        let elsewhere = other_codex_home_of_thread("/", thread);
+        remove_env_var("WAKTERM_AGENT_CODEX_DIR");
+        for (first, again, after, kept, rollout, home) in found {
+            assert_eq!(first, [rollout.clone()]);
+            assert_eq!(again, [rollout]);
+            assert!(after.is_empty());
+            assert_eq!(kept, Some(home));
+        }
         assert_eq!(elsewhere, None);
     }
 
