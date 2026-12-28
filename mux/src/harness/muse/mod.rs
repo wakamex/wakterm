@@ -466,7 +466,7 @@ pub(crate) fn project_record(
             format!("{record_key}:input"),
             timestamp,
             open_turn,
-            crate::agent::message_sha256(&text),
+            &text,
             AgentInputRole::Steer,
         )],
         TurnStep::Started { turn_id, text } => {
@@ -478,12 +478,12 @@ pub(crate) fn project_record(
                 timestamp,
             );
             started.turn_id = Some(turn_id.clone());
-            started.input_sha256 = Some(sha256.clone());
+            started.input_sha256 = Some(sha256);
             let accepted = input_accepted(
                 format!("{record_key}:input"),
                 timestamp,
                 Some(turn_id.clone()),
-                sha256,
+                &text,
                 AgentInputRole::Start,
             );
             let mut state = PendingEvent::new(

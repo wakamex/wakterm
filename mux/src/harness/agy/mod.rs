@@ -1058,17 +1058,17 @@ pub(crate) fn project_record(
                 );
                 started.turn_id = Some(turn_id.clone());
                 // A turn a system notice starts has no user input.
-                started.input_sha256 = (step_kind == TurnStep::StartedByUser)
+                let input = (step_kind == TurnStep::StartedByUser)
                     .then(|| record.get("content").and_then(Value::as_str))
                     .flatten()
-                    .and_then(user_request)
-                    .map(crate::agent::message_sha256);
-                let accepted = started.input_sha256.clone().map(|sha256| {
+                    .and_then(user_request);
+                started.input_sha256 = input.map(crate::agent::message_sha256);
+                let accepted = input.map(|input| {
                     input_accepted(
                         format!("{record_key}:input"),
                         timestamp,
                         Some(turn_id.clone()),
-                        sha256,
+                        input,
                         AgentInputRole::Start,
                     )
                 });

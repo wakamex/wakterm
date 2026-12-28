@@ -5451,8 +5451,12 @@ pub(crate) fn read_codex_output_messages_from_file(
 /// each tab as four spaces. Claude records a pasted tab as four spaces, so
 /// the text sent and the text recorded hash alike.
 pub fn message_sha256(message: &str) -> String {
-    let text = message.trim().replace('\t', "    ");
-    format!("{:x}", Sha256::digest(text.as_bytes()))
+    format!("{:x}", Sha256::digest(comparable_message(message)))
+}
+
+/// A message without the differences agents record it with.
+pub(crate) fn comparable_message(message: &str) -> String {
+    message.trim().replace('\t', "    ")
 }
 
 fn read_last_codex_observation(path: &Path) -> anyhow::Result<HarnessObservationDetails> {

@@ -112,7 +112,7 @@ impl PromptKeys {
             &self.choice_id,
             || crate::claude_menu::screen(&self.pane),
             || crate::harness::muse::approval_pending(&self.log, &self.request.item_id),
-            |key| self.pane.key_down(key, KeyModifiers::NONE),
+            |key| crate::agent_typing::own(|| self.pane.key_down(key, KeyModifiers::NONE)),
             &command,
         )?;
         Ok(AgentApprovalResolution {

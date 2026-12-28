@@ -299,7 +299,7 @@ impl<'a> AgentService<'a> {
             &request.request_id,
             &request.agent_id,
             &request.incarnation_id,
-            &crate::agent::message_sha256(&request.prompt),
+            &request.prompt,
         )?;
         let written = self.mux.write_admitted_prompt(candidate);
         if written.is_err() {

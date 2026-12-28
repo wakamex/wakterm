@@ -24,7 +24,7 @@ A mode means the same for every harness. When a harness cannot do what the mode 
 
 The command exits successfully whenever it has a receipt, so read `status`:
 
-- `accepted`: the agent took the message. `interrupted` is true when a running turn was stopped for it.
+- `accepted`: the agent took the message. `interrupted` is true when a running turn was stopped for it. When a few characters were typed beside the message and submitted with it, `detail` says so.
 - `busy`: a turn is running, or another message is being written to the agent.
 - `blocked`: something else keeps the message from the prompt, such as a dialog, a question, a startup prompt or a draft in the input box, or the agent left the message in its input box and Wakterm took it back out. With the mode `now`, it can also mean that the agent's screen names no key that stops its turn.
 - `unsupported`: the harness cannot take a message this way.
@@ -48,6 +48,14 @@ The key that stops a turn is the one the harness names on its screen while it wo
 agy holds a message sent during a turn until the turn ends, in a `▸` row above its input box that names a key, such as "(alt+m to send immediately)". Wakterm presses that key, which sends the message into the running turn. If agy names no key it can send, the receipt is `indeterminate` and says that agy holds the message.
 
 `wakterm agent interrupt TARGET` stops a running turn without sending anything. Its `status` is `interrupted`, `already_idle`, `blocked`, `unsupported`, `unavailable`, `stale_incarnation`, or `unconfirmed` when the key was pressed but the turn was not seen to end within 10 seconds.
+
+## Keys typed while a message is delivered
+
+Keys and pastes that reach the pane while Wakterm writes and submits a message wait until the message has left the input box, and then follow in the order they were typed. So they neither join the message nor submit it early. They also follow when the message is refused or not confirmed. If the agent leaves the message in its input box while keys wait, Wakterm takes the message back out after 5 s, instead of 15 s or longer, and the receipt is `blocked`. For a harness whose input box Wakterm does not recognize, such as Codex or Gemini CLI, keys wait until the agent records the message, for 5 s at most.
+
+Ctrl-C and Escape are not held back, since they stop the agent. Neither are keys typed while a dialog has replaced the input box, which go to the dialog; keys typed before it opened wait until it closes. Keys still waiting when the agent exits are dropped, so that they do not run in a shell, and the server log says how many.
+
+If the agent still records the message with other text beside it, the receipt is `accepted` when the recorded input holds the whole message and at most 32 characters more, which must not exceed a quarter of the message's length. With any part of the message missing, the receipt is `indeterminate`.
 
 ## When the input box is not free
 

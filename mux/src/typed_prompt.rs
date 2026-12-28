@@ -176,6 +176,44 @@ impl Mux {
                 .is_some_and(|typed| typed.shown.is_none())
     }
 
+    /// Whether the agent's input box is on screen, rather than a dialog in
+    /// its place. True for an agent whose box is not read.
+    pub(crate) fn input_box_on_screen(&self, pane_id: PaneId) -> bool {
+        let harness = self
+            .agent_runtime_by_pane
+            .read()
+            .get(&pane_id)
+            .map(|runtime| runtime.harness.clone());
+        match harness {
+            // A box with several lines is not recognized.
+            Some(AgentHarness::Devin) => self
+                .get_pane(pane_id)
+                .is_some_and(|pane| !self.devin_menu_open(&pane)),
+            Some(
+                AgentHarness::Claude
+                | AgentHarness::Agy
+                | AgentHarness::Opencode
+                | AgentHarness::Muse
+                | AgentHarness::Grok
+                | AgentHarness::Endchat,
+            ) => self.input_box_text(pane_id).is_some(),
+            _ => true,
+        }
+    }
+
+    /// Whether the box showed the typed prompt and now shows something else.
+    pub(crate) fn typed_prompt_left_box(&self, pane_id: PaneId) -> bool {
+        let shown = self
+            .typed_prompts
+            .lock()
+            .get(&pane_id)
+            .and_then(|typed| typed.shown.clone());
+        shown.is_some_and(|shown| {
+            self.input_box_text(pane_id)
+                .is_some_and(|text| text != shown)
+        })
+    }
+
     /// Whether the agent's box is on screen and empty.
     pub fn input_box_empty(&self, pane_id: PaneId) -> bool {
         self.input_box_text(pane_id).as_deref() == Some("")
@@ -273,6 +311,7 @@ pub async fn take_back(pane_id: PaneId) -> anyhow::Result<bool> {
     if !Mux::get().typed_prompt_in_box(pane_id) {
         return Ok(false);
     }
+    crate::agent_typing::hold_until_delivered(pane_id);
     let inputs = Mux::get().agent_input_generation(pane_id);
     if !focus_input_box(pane_id).await? || !Mux::get().typed_prompt_in_box(pane_id) {
         return Ok(false);

@@ -10,6 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -283,6 +284,8 @@ pub(crate) struct PendingEvent {
     pub detail: Option<String>,
     pub approval: Option<AgentApprovalRequest>,
     pub input_sha256: Option<String>,
+    /// The input `input_sha256` is the hash of, which is not stored.
+    pub input_text: Option<String>,
     pub input_role: Option<AgentInputRole>,
 }
 
@@ -315,6 +318,7 @@ impl PendingEvent {
             detail: None,
             approval: None,
             input_sha256: None,
+            input_text: None,
             input_role: None,
         }
     }
@@ -740,8 +744,13 @@ impl AgentEventStore {
         request_id: &str,
         agent_id: &str,
         incarnation_id: &str,
-        input_sha256: &str,
+        input: &str,
     ) -> anyhow::Result<()> {
+        let mut texts = PENDING_TEXTS.lock();
+        texts
+            .retain(|_, (at, _)| at.elapsed().as_secs() < PENDING_INPUT_LIMIT.num_seconds() as u64);
+        texts.insert(request_id.to_string(), (Instant::now(), input.to_string()));
+        drop(texts);
         self.connect()?.execute(
             "INSERT OR REPLACE INTO agent_pending_input_v1
              (request_id, agent_id, incarnation_id, input_sha256, registered_at)
@@ -750,7 +759,7 @@ impl AgentEventStore {
                 request_id,
                 agent_id,
                 incarnation_id,
-                input_sha256,
+                crate::agent::message_sha256(input),
                 Utc::now().timestamp()
             ],
         )?;
@@ -759,6 +768,7 @@ impl AgentEventStore {
 
     /// Forgets a pending input that was never written.
     pub fn forget_pending_input(&self, request_id: &str) -> anyhow::Result<()> {
+        PENDING_TEXTS.lock().remove(request_id);
         self.connect()?.execute(
             "DELETE FROM agent_pending_input_v1 WHERE request_id = ?1",
             params![request_id],
@@ -897,9 +907,12 @@ impl AgentEventStore {
     /// from `input_accepted` or `turn_started`; without it, any turn start
     /// counts. With `command`, a recorded slash command also counts under
     /// any hash, since a harness can record a command under another name
-    /// than the alias that was typed.
+    /// than the alias that was typed. Input recorded for `request_id` with
+    /// something typed beside it is reported as such.
+    #[allow(clippy::too_many_arguments)]
     pub async fn wait_for_input(
         &self,
+        request_id: &str,
         agent_id: &str,
         incarnation_id: &str,
         input_sha256: Option<&str>,
@@ -941,6 +954,9 @@ impl AgentEventStore {
                     Some(sha256) if event.input_sha256.as_deref() == Some(sha256) => {
                         return Ok(InputWait::Recorded)
                     }
+                    Some(_) if event.request_id.as_deref() == Some(request_id) => {
+                        return Ok(InputWait::RecordedWithMore)
+                    }
                     Some(_) => other_input = true,
                 }
             }
@@ -959,6 +975,8 @@ impl AgentEventStore {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputWait {
     Recorded,
+    /// Recorded whole, with a few characters typed beside it.
+    RecordedWithMore,
     /// Not recorded yet. `other_input` says whether the agent recorded
     /// different input meanwhile, and the wait can continue after
     /// `after_sequence`.
@@ -1525,7 +1543,7 @@ impl AgentEventStore {
                     format!("codex-app-server:{}:{item_id}:input", session.thread_id),
                     observed_at,
                     turn_id,
-                    crate::agent::message_sha256(&text),
+                    &text,
                     role,
                 ));
             }
@@ -1702,11 +1720,15 @@ const PENDING_INPUT_LIMIT: chrono::Duration = chrono::Duration::hours(1);
 /// naming the oldest could send one chat's reply to another. Pending input
 /// of another incarnation of the agent, or older than `PENDING_INPUT_LIMIT`,
 /// is dropped first: it can no longer be this input.
+///
+/// Without an equal one, it is the one whose whole input this input holds
+/// with a few characters more, which somebody typed beside it.
 fn bind_pending_input(
     tx: &Transaction<'_>,
     agent_id: &str,
     incarnation_id: &str,
     input_sha256: &str,
+    input: Option<&str>,
 ) -> anyhow::Result<Option<String>> {
     tx.execute(
         "DELETE FROM agent_pending_input_v1
@@ -1731,10 +1753,62 @@ fn bind_pending_input(
          WHERE agent_id = ?1 AND incarnation_id = ?2 AND input_sha256 = ?3",
         params![agent_id, incarnation_id, input_sha256],
     )?;
+    let mut texts = PENDING_TEXTS.lock();
+    for request_id in &matching {
+        texts.remove(request_id);
+    }
+    if let (true, Some(input)) = (matching.is_empty(), input) {
+        let pending = tx
+            .prepare(
+                "SELECT request_id FROM agent_pending_input_v1
+                 WHERE agent_id = ?1 AND incarnation_id = ?2",
+            )?
+            .query_map(params![agent_id, incarnation_id], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut held = pending.iter().filter(|request_id| {
+            texts
+                .get(*request_id)
+                .is_some_and(|(_, text)| holds_with_little_more(input, text))
+        });
+        let (Some(request_id), None) = (held.next(), held.next()) else {
+            return Ok(None);
+        };
+        tx.execute(
+            "DELETE FROM agent_pending_input_v1 WHERE request_id = ?1",
+            params![request_id],
+        )?;
+        texts.remove(request_id);
+        return Ok(Some(request_id.clone()));
+    }
     Ok(match matching.as_slice() {
         [request_id] => Some(request_id.clone()),
         _ => None,
     })
+}
+
+/// The inputs of the requests pending in this process. Without its text, as
+/// after a restart, a request is only matched by its hash.
+static PENDING_TEXTS: parking_lot::Mutex<BTreeMap<String, (Instant, String)>> =
+    parking_lot::Mutex::new(BTreeMap::new());
+
+/// How many characters somebody can have typed beside a message, and how
+/// many times as long the message must be: a short one can be part of input
+/// that has nothing to do with it.
+const MOST_TYPED_BESIDE: usize = 32;
+const MESSAGE_PER_TYPED: usize = 4;
+
+/// Whether `input` is all of `message` with a few characters more.
+fn holds_with_little_more(input: &str, message: &str) -> bool {
+    let input = crate::agent::comparable_message(input);
+    let message = crate::agent::comparable_message(message);
+    let length = message.chars().count();
+    let more = input.chars().count().saturating_sub(length);
+    more > 0
+        && more <= MOST_TYPED_BESIDE
+        && more * MESSAGE_PER_TYPED <= length
+        && input.contains(&message)
 }
 
 /// Whether an input was already recorded for the agent's turn, among its
@@ -1909,6 +1983,7 @@ fn write_event(
         request_id: None,
         input_role: pending.input_role,
     };
+    let input_text = pending.input_text;
     let inserted = tx.execute(
         "INSERT OR IGNORE INTO agent_event_v1(event_key, record_json) VALUES (?1, ?2)",
         params![event_key, serde_json::to_string(&event)?],
@@ -1917,7 +1992,13 @@ fn write_event(
         event.sequence = tx.last_insert_rowid() as u64;
         if event.kind == AgentEventKind::InputAccepted {
             if let Some(sha256) = event.input_sha256.as_deref() {
-                event.request_id = bind_pending_input(tx, agent_id, incarnation_id, sha256)?;
+                event.request_id = bind_pending_input(
+                    tx,
+                    agent_id,
+                    incarnation_id,
+                    sha256,
+                    input_text.as_deref(),
+                )?;
             }
         }
         tx.execute(
@@ -2011,12 +2092,13 @@ pub(crate) fn input_accepted(
     source_key: String,
     observed_at: DateTime<Utc>,
     turn_id: Option<String>,
-    input_sha256: String,
+    input: &str,
     role: AgentInputRole,
 ) -> PendingEvent {
     let mut event = PendingEvent::new(source_key, AgentEventKind::InputAccepted, observed_at);
     event.turn_id = turn_id;
-    event.input_sha256 = Some(input_sha256);
+    event.input_sha256 = Some(crate::agent::message_sha256(input));
+    event.input_text = Some(input.to_string());
     event.reason = (role == AgentInputRole::Queued).then(|| "queued".to_string());
     event.input_role = Some(role);
     event
@@ -2569,7 +2651,7 @@ fn project_codex(path: &Path, cursor: Option<ProviderCursor>) -> anyhow::Result<
                         let (input_turn, role) = match cursor.pending_turn_start.take() {
                             Some(pending) => {
                                 let turn_id = pending.turn_id.clone();
-                                events.extend(pending.events(Some(sha256.clone())));
+                                events.extend(pending.events(Some(sha256)));
                                 (Some(turn_id), AgentInputRole::Start)
                             }
                             None => (
@@ -2581,7 +2663,7 @@ fn project_codex(path: &Path, cursor: Option<ProviderCursor>) -> anyhow::Result<
                             format!("{record_key}:input"),
                             timestamp,
                             input_turn,
-                            sha256,
+                            &message,
                             role,
                         ));
                     }
@@ -2717,16 +2799,13 @@ fn claude_input_accepted(
     let text = crate::agent::claude_user_text(record)
         .filter(|_| record.get("isMeta").and_then(Value::as_bool) != Some(true))?;
     let command = crate::agent::claude_command_text(&text);
-    let sha256 = crate::agent::message_sha256(
-        command
-            .as_deref()
-            .unwrap_or_else(|| crate::agent::unwrap_claude_paste(&text)),
-    );
     let mut accepted = input_accepted(
         format!("{record_key}:input"),
         at,
         Some(turn_id.to_string()),
-        sha256,
+        command
+            .as_deref()
+            .unwrap_or_else(|| crate::agent::unwrap_claude_paste(&text)),
         role,
     );
     if command.is_some() {
@@ -2960,7 +3039,7 @@ fn project_claude(
                 format!("{record_key}:input"),
                 timestamp,
                 cursor.current_turn_id.clone().filter(|_| cursor.turn_open),
-                crate::agent::message_sha256(crate::agent::unwrap_claude_paste(content)),
+                crate::agent::unwrap_claude_paste(content),
                 AgentInputRole::Queued,
             )]);
         }
@@ -4364,6 +4443,7 @@ mod tests {
         let work = crate::agent::message_sha256("work");
         let wait_for = |after: u64, agent_id: &str, incarnation_id: &str, sha256: &str| {
             promise::spawn::block_on(store.wait_for_input(
+                "request",
                 agent_id,
                 incarnation_id,
                 Some(sha256),
@@ -4428,6 +4508,7 @@ mod tests {
             let incarnation = incarnation.clone();
             thread::spawn(move || {
                 promise::spawn::block_on(store.wait_for_input(
+                    "request",
                     &agent_id,
                     &incarnation,
                     Some(&crate::agent::message_sha256("more")),
@@ -5015,30 +5096,29 @@ mod tests {
                     key.to_string(),
                     Utc::now(),
                     Some("turn".to_string()),
-                    crate::agent::message_sha256(text),
+                    text,
                     AgentInputRole::Start,
                 ),
             )
             .unwrap();
             tx.commit().unwrap();
         };
-        let sha = |text: &str| crate::agent::message_sha256(text);
         store
-            .register_pending_input("request-a", &metadata.agent_id, &incarnation, &sha("alpha"))
+            .register_pending_input("request-a", &metadata.agent_id, &incarnation, "alpha")
             .unwrap();
         store
-            .register_pending_input("request-b", &metadata.agent_id, &incarnation, &sha("beta"))
+            .register_pending_input("request-b", &metadata.agent_id, &incarnation, "beta")
             .unwrap();
         // A request of an earlier incarnation can no longer be this input.
         store
-            .register_pending_input("request-old", &metadata.agent_id, "earlier", &sha("gamma"))
+            .register_pending_input("request-old", &metadata.agent_id, "earlier", "gamma")
             .unwrap();
         // Two requests with equal input cannot be told apart.
         store
-            .register_pending_input("request-c1", &metadata.agent_id, &incarnation, &sha("same"))
+            .register_pending_input("request-c1", &metadata.agent_id, &incarnation, "same")
             .unwrap();
         store
-            .register_pending_input("request-c2", &metadata.agent_id, &incarnation, &sha("same"))
+            .register_pending_input("request-c2", &metadata.agent_id, &incarnation, "same")
             .unwrap();
         record(&mut writer, "input-beta", "beta");
         record(&mut writer, "input-gamma", "gamma");
@@ -5066,6 +5146,78 @@ mod tests {
                 (start, None),
             ]
         );
+    }
+
+    #[test]
+    fn a_message_with_a_few_characters_typed_beside_it_is_still_that_message() {
+        let message = "Should the reset be a separate button? you decide";
+        for (input, whole) in [
+            (format!("{message}is"), true),
+            (format!("ok {message}\n"), true),
+            (message.to_string(), false),
+            // Part of it is missing.
+            (
+                "Should the reset be a separate button? y".to_string(),
+                false,
+            ),
+            (format!("{}xxis", &message[..message.len() - 2]), false),
+            // Too much for keys that slipped in.
+            (format!("{message} and also change the colour"), false),
+        ] {
+            assert_eq!(holds_with_little_more(&input, message), whole, "{input}");
+        }
+        // Somebody's own "ok thanks" is not the message "ok".
+        assert!(!holds_with_little_more("ok thanks", "ok"));
+
+        let temp = TempDir::new().unwrap();
+        let store = AgentEventStore::new(temp.path().join("events.sqlite3"));
+        let metadata = metadata("beside");
+        let incarnation = incarnation_id(&metadata).unwrap();
+        let wait = |input: &str, request: &str, message: &str| {
+            store
+                .register_pending_input(request, &metadata.agent_id, &incarnation, message)
+                .unwrap();
+            let after = store.read_page(0, 100).unwrap().latest_sequence;
+            let mut writer = store.writer().unwrap();
+            let tx = writer.conn.transaction().unwrap();
+            let event = input_accepted(
+                format!("{request}:input"),
+                Utc::now(),
+                Some("turn".to_string()),
+                input,
+                AgentInputRole::Start,
+            );
+            insert_event(&tx, &metadata.agent_id, &incarnation, event).unwrap();
+            let latest = latest_sequence(&tx).unwrap();
+            tx.commit().unwrap();
+            store.publish_latest_sequence(latest);
+            promise::spawn::block_on(store.wait_for_input(
+                request,
+                &metadata.agent_id,
+                &incarnation,
+                Some(&crate::agent::message_sha256(message)),
+                false,
+                after,
+                Duration::from_millis(200),
+            ))
+            .unwrap()
+        };
+        assert_eq!(
+            wait(&format!("{message}is"), "beside-a", message),
+            InputWait::RecordedWithMore
+        );
+        assert_eq!(wait(message, "beside-b", message), InputWait::Recorded);
+        assert!(matches!(
+            wait(
+                "Should the reset be a separate button? y",
+                "beside-c",
+                message
+            ),
+            InputWait::Pending {
+                other_input: true,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -6240,6 +6392,7 @@ mod tests {
 
         let wait = |sha256: &str, command: bool| {
             promise::spawn::block_on(store.wait_for_input(
+                "request",
                 &metadata.agent_id,
                 &incarnation,
                 Some(sha256),
@@ -6306,6 +6459,7 @@ mod tests {
             .unwrap();
         let wait = |command| {
             promise::spawn::block_on(store.wait_for_input(
+                "request",
                 &metadata.agent_id,
                 &incarnation,
                 Some(&crate::agent::message_sha256("/new")),
@@ -8216,7 +8370,7 @@ mod tests {
                 "request-fix",
                 &metadata.agent_id,
                 &incarnation_id(&metadata).unwrap(),
-                &crate::agent::message_sha256("fix the build"),
+                "fix the build",
             )
             .unwrap();
         let mut writer = store.writer().unwrap();

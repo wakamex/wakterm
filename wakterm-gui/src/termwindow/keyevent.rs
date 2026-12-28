@@ -366,8 +366,7 @@ impl super::TermWindow {
                             if self.config.debug_key_events {
                                 log::info!("win32: Encoded input as {:?}", encoded);
                             }
-                            pane.writer()
-                                .write_all(encoded.as_bytes())
+                            mux::agent_typing::write(&pane, encoded.as_bytes())
                                 .context("sending win32-input-mode encoded data")
                                 .ok();
                             did_encode = true;
@@ -375,8 +374,7 @@ impl super::TermWindow {
                             if self.config.debug_key_events {
                                 log::info!("kitty: Encoded input as {:?}", encoded);
                             }
-                            pane.writer()
-                                .write_all(encoded.as_bytes())
+                            mux::agent_typing::write(&pane, encoded.as_bytes())
                                 .context("sending kitty encoded data")
                                 .ok();
                             did_encode = true;
@@ -687,15 +685,13 @@ impl super::TermWindow {
                     if self.config.debug_key_events {
                         log::info!("win32: Encoded input as {:?}", encoded);
                     }
-                    pane.writer()
-                        .write_all(encoded.as_bytes())
+                    mux::agent_typing::write(&pane, encoded.as_bytes())
                         .context("sending win32-input-mode encoded data")
                 } else if let Some(encoded) = self.encode_kitty_input(&pane, &window_key) {
                     if self.config.debug_key_events {
                         log::info!("kitty: Encoded input as {:?}", encoded);
                     }
-                    pane.writer()
-                        .write_all(encoded.as_bytes())
+                    mux::agent_typing::write(&pane, encoded.as_bytes())
                         .context("sending kitty encoded data")
                 } else {
                     if self.config.debug_key_events {

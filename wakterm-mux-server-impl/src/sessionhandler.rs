@@ -1197,7 +1197,7 @@ impl SessionHandler {
                             let pane = mux
                                 .get_pane(pane_id)
                                 .ok_or_else(|| anyhow!("no such pane {}", pane_id))?;
-                            pane.writer().write_all(&data)?;
+                            mux::agent_typing::write(&pane, &data)?;
                             render_scheduler.schedule(pane_id, per_pane, None);
                             Ok(Pdu::UnitResponse(UnitResponse {}))
                         },
@@ -1986,6 +1986,9 @@ const UNKNOWN_STATE_OBSERVATION: std::time::Duration = std::time::Duration::from
 /// prompt.
 const ADMISSION_TURN_CONFIRMATION: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// How long an agent may leave the prompt in its input box while a person's
+/// keys wait for it to be gone.
+const PERSON_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long an admission waits for the agent to take the prompt before
 /// pressing Enter again. It does so until the confirmation window ends.
 const RESUBMIT_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
@@ -2319,6 +2322,19 @@ async fn deliver_agent_prompt(
     if Mux::get().thaw_agent_pane(candidate.pane_id) {
         smol::Timer::after(AGENT_THAW_SETTLE).await;
     }
+    // From here until the message has left the input box, what a person types
+    // waits, so that it neither joins the message nor submits it early.
+    let keys_held = match mux::agent_typing::hold(candidate.pane_id).await {
+        Ok(held) => held,
+        Err(reason) => {
+            return Ok(refuse(AgentAdmissionReceipt::rejected(
+                &request,
+                AgentAdmissionStatus::Blocked,
+                reason,
+            ))
+            .await);
+        }
+    };
     let event_store = Mux::get().agent_service().event_store();
     let events_before_write = event_store.latest_sequence();
     let written_at = std::time::SystemTime::now();
@@ -2368,7 +2384,9 @@ async fn deliver_agent_prompt(
     };
     match delivery {
         Ok(()) => {
+            keys_held.submitted();
             if let Some(mut nested) = return_request {
+                keys_held.until_taken();
                 nested.mark_submitted();
                 let store = request_store;
                 let save_result = promise::spawn::spawn_into_new_thread(move || {
@@ -2416,6 +2434,11 @@ async fn deliver_agent_prompt(
                         }
                     }
                 };
+                drop(keys_held);
+                let (confirmed, with_more) = match confirmed {
+                    Ok(AdmittedInput::RecordedWithMore) => (Ok(AdmittedInput::Recorded), true),
+                    confirmed => (confirmed, false),
+                };
                 if matches!(
                     confirmed,
                     Ok(AdmittedInput::Recorded | AdmittedInput::Held(_))
@@ -2439,7 +2462,9 @@ async fn deliver_agent_prompt(
                     .await);
                 }
                 let mut receipt = match confirmed {
-                    Ok(AdmittedInput::TakenBack) => unreachable!("refused above"),
+                    Ok(AdmittedInput::TakenBack | AdmittedInput::RecordedWithMore) => {
+                        unreachable!("handled above")
+                    }
                     Ok(AdmittedInput::Held(detail)) => {
                         let mut receipt =
                             AgentAdmissionReceipt::indeterminate(&request, None, detail);
@@ -2563,6 +2588,13 @@ async fn deliver_agent_prompt(
                         receipt
                     }
                 };
+                if with_more && receipt.status == AgentAdmissionStatus::Accepted {
+                    receipt.detail = Some(
+                        "the agent recorded the whole message with a few characters more, which \
+                         were typed into its input box beside it"
+                            .to_string(),
+                    );
+                }
                 receipt.interrupted = interrupted.load(Ordering::Relaxed);
                 let store = admission_store;
                 let stored_receipt = receipt.clone();
@@ -3090,6 +3122,8 @@ async fn wait_until_output_settles(
 
 enum AdmittedInput {
     Recorded,
+    /// Recorded whole, with a few characters typed beside it.
+    RecordedWithMore,
     NotRecorded {
         other_input: bool,
     },
@@ -3138,6 +3172,7 @@ async fn confirm_admitted_input(
         };
         match event_store
             .wait_for_input(
+                &request.request_id,
                 &request.agent_id,
                 &request.incarnation_id,
                 input_sha256.as_deref(),
@@ -3148,6 +3183,7 @@ async fn confirm_admitted_input(
             .await?
         {
             InputWait::Recorded => return Ok(AdmittedInput::Recorded),
+            InputWait::RecordedWithMore => return Ok(AdmittedInput::RecordedWithMore),
             InputWait::Unobservable => return Ok(AdmittedInput::NotRecorded { other_input }),
             InputWait::Pending {
                 after_sequence: next,
@@ -3157,13 +3193,19 @@ async fn confirm_admitted_input(
                 other_input |= other;
             }
         }
-        if std::time::Instant::now() >= deadline {
+        // A person whose keys wait is not kept waiting for an agent that
+        // leaves the prompt in its box.
+        let person_waits = started.elapsed() >= PERSON_PATIENCE
+            && mux::agent_typing::person_waits(candidate.pane_id)
+            && Mux::get().typed_prompt_in_box(candidate.pane_id);
+        if person_waits || std::time::Instant::now() >= deadline {
             // A prompt still in Claude's input box, or not drawn by a
             // Claude that did nothing since, has not been taken yet, unless
             // somebody else typed.
             let mux = Mux::get();
             let pane_id = candidate.pane_id;
             let waiting = claude
+                && !person_waits
                 && !other_input
                 && deadline < started + CLAUDE_SUBMIT_PATIENCE
                 && mux.agent_service().agent_input_generation(pane_id) == inputs_seen
@@ -3210,6 +3252,7 @@ async fn confirm_admitted_input(
     // was still waiting for it.
     let recorded = event_store
         .wait_for_input(
+            &request.request_id,
             &request.agent_id,
             &request.incarnation_id,
             input_sha256.as_deref(),
@@ -3220,6 +3263,7 @@ async fn confirm_admitted_input(
         .await?;
     match recorded {
         InputWait::Recorded => return Ok(AdmittedInput::Recorded),
+        InputWait::RecordedWithMore => return Ok(AdmittedInput::RecordedWithMore),
         InputWait::Pending {
             other_input: false, ..
         } if !claude

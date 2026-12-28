@@ -207,7 +207,7 @@ impl PromptKeys {
             &self.prompt,
             &self.choice_id,
             || screen(&self.pane),
-            |key| self.pane.key_down(key, KeyModifiers::NONE),
+            |key| crate::agent_typing::own(|| self.pane.key_down(key, KeyModifiers::NONE)),
         )?;
         Ok(AgentApprovalResolution {
             schema: AGENT_APPROVAL_SCHEMA.to_string(),

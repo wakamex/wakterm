@@ -715,16 +715,15 @@ fn project_turn(turn: &Turn, cursor: &mut Cursor, events: &mut Vec<PendingEvent>
             return;
         }
         cursor.enter(turn);
-        let sha256 = turn.input.as_deref().map(crate::agent::message_sha256);
         let mut started = event("started", AgentEventKind::TurnStarted, turn.started_at);
-        started.input_sha256 = sha256.clone();
+        started.input_sha256 = turn.input.as_deref().map(crate::agent::message_sha256);
         events.push(started);
-        if let Some(sha256) = sha256 {
+        if let Some(input) = &turn.input {
             events.push(input_accepted(
                 format!("{key}:input"),
                 turn.started_at,
                 Some(turn.id.clone()),
-                sha256,
+                input,
                 AgentInputRole::Start,
             ));
         }
@@ -743,7 +742,7 @@ fn project_turn(turn: &Turn, cursor: &mut Cursor, events: &mut Vec<PendingEvent>
                 format!("{key}:input:{micros}"),
                 *at,
                 Some(turn.id.clone()),
-                crate::agent::message_sha256(text),
+                text,
                 AgentInputRole::Steer,
             ));
         }

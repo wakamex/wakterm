@@ -60,6 +60,7 @@ pub mod agent_reminder;
 pub mod agent_request;
 pub mod agent_service;
 pub mod agent_start_gate;
+pub mod agent_typing;
 pub mod claude_hooks;
 pub mod claude_menu;
 pub mod claude_question_keys;
@@ -5325,6 +5326,21 @@ impl Mux {
     fn agent_pid(&self, pane_id: PaneId) -> Option<u32> {
         self.get_agent_metadata_for_pane(pane_id)
             .and_then(|metadata| metadata.adopted_pid)
+    }
+
+    /// The incarnation of the agent in the pane.
+    pub(crate) fn incarnation_in(&self, pane_id: PaneId) -> Option<String> {
+        self.get_agent_metadata_for_pane(pane_id)
+            .and_then(|metadata| agent_admission::incarnation_id(&metadata))
+    }
+
+    /// Whether input reached the pane's agent within the last `window`.
+    pub(crate) fn agent_input_within(&self, pane_id: PaneId, window: Duration) -> bool {
+        self.agent_input_by_pane
+            .read()
+            .get(&pane_id)
+            .and_then(|input| input.at)
+            .is_some_and(|at| at.elapsed() < window)
     }
 
     fn visible_lines(pane: &Arc<dyn Pane>) -> Vec<wakterm_term::Line> {
@@ -13071,6 +13087,126 @@ mod test {
         *FAKE_BOX_TEXT.lock() = format!("{rule}\n\u{276d} work\n  more\n{rule}\nSWE-2 High");
         mux.submit_admitted_prompt(&candidate).unwrap();
         assert_eq!(FAKE_PANE_WRITES.lock().as_slice(), b"\r");
+    }
+
+    #[test]
+    fn keys_typed_during_a_message_reach_the_box_after_it_in_order() {
+        use agent_typing::{keep, start, step, write, Typed};
+        let _test_lock = TEST_MUX_LOCK.lock();
+        let _executor = promise::spawn::SimpleExecutor::new();
+        let domain = Arc::new(FakeDomain::new());
+        let mux = Arc::new(Mux::new(Some(Arc::clone(&domain) as Arc<dyn Domain>)));
+        Mux::set_mux(&mux);
+        let _guard = TestMuxGuard;
+        let size = TerminalSize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 800,
+            pixel_height: 480,
+            dpi: 96,
+        };
+        let window_id = *mux.new_empty_window(Some(DEFAULT_WORKSPACE.to_string()), None);
+        let pane_id = 175;
+        let pane = FakePane::new_detected(
+            pane_id,
+            size,
+            domain.id,
+            DEVIN_SCREEN_TITLE,
+            "/tmp/devin",
+            "devin",
+            &["devin"],
+        );
+        let tab = Arc::new(Tab::new(&size));
+        tab.assign_pane(&pane);
+        mux.add_tab_and_active_pane(&tab).unwrap();
+        mux.add_tab_to_window(&tab, window_id).unwrap();
+        let mut metadata = sample_agent_metadata("typed_devin");
+        metadata.launch_cmd = "devin".to_string();
+        mux.set_agent_metadata(pane_id, metadata).unwrap();
+        {
+            let mut runtimes = mux.agent_runtime_by_pane.write();
+            runtimes.get_mut(&pane_id).unwrap().harness = crate::agent::AgentHarness::Devin;
+        }
+        let rule = "\u{2500}".repeat(8);
+        let show = |text: &str| {
+            *FAKE_BOX_TEXT.lock() = format!("{rule}\n\u{276d} {text}\n{rule}\nSWE-2 High");
+        };
+        let idle = "Ask Devin to build features, fix bugs, or work on your code";
+        let dialog = "\u{2503} Allow\n  Deny\n\n\u{21b5} confirm \u{b7} esc cancel";
+        let written = || String::from_utf8(std::mem::take(&mut *FAKE_PANE_WRITES.lock())).unwrap();
+        // The steps of a hold's own task, without its pauses.
+        let steps = |count: usize| {
+            for _ in 0..count {
+                if let Some(pause) = step(pane_id, id_of(pane_id)) {
+                    std::thread::sleep(pause.min(Duration::from_millis(210)));
+                }
+            }
+        };
+        fn id_of(pane_id: PaneId) -> u64 {
+            agent_typing::held_id(pane_id).unwrap_or_default()
+        }
+        written();
+
+        // Nothing is kept without a message, or from Wakterm itself.
+        show(idle);
+        write(&pane, b"a").unwrap();
+        assert_eq!(written(), "a");
+        let held = start(pane_id, mux.incarnation_in(pane_id)).unwrap();
+        assert!(start(pane_id, None).is_none());
+        assert!(agent_typing::own(|| keep(pane_id, Typed::Paste("b".into()))).is_some());
+
+        // While the message is typed and in the box, keys wait, but Ctrl-C
+        // does not.
+        for key in ["i", "s", "\r", "n"] {
+            write(&pane, key.as_bytes()).unwrap();
+        }
+        write(&pane, b"\x03").unwrap();
+        assert_eq!(written(), "\u{3}");
+        mux.note_typed_prompt(pane_id, "request", "work");
+        show("work");
+        mux.note_typed_prompt_drawn(pane_id);
+        held.submitted();
+        steps(3);
+        assert_eq!(written(), "");
+        assert!(agent_typing::person_waits(pane_id));
+
+        // A dialog in place of the box takes new keys but not the kept ones.
+        *FAKE_BOX_TEXT.lock() = dialog.to_string();
+        steps(3);
+        write(&pane, b"1").unwrap();
+        assert_eq!(written(), "1");
+
+        // Once the box shows something else, they follow, Enter on its own.
+        show(idle);
+        steps(1);
+        assert_eq!(written(), "is");
+        write(&pane, b"o").unwrap();
+        assert_eq!(written(), "");
+        steps(4);
+        assert_eq!(written(), "\rno");
+        steps(2);
+        assert_eq!(agent_typing::held_id(pane_id), None);
+        write(&pane, b"z").unwrap();
+        assert_eq!(written(), "z");
+        // The hold is over, so its end changes nothing.
+        let next = start(pane_id, mux.incarnation_in(pane_id)).unwrap();
+        drop(held);
+        write(&pane, b"x").unwrap();
+        assert_eq!(written(), "");
+
+        // A delivery that fails lets the keys through.
+        drop(next);
+        steps(2);
+        assert_eq!(written(), "x");
+        steps(1);
+
+        // Keys for an agent that is gone do not reach what follows it.
+        let last = start(pane_id, Some("gone".to_string())).unwrap();
+        write(&pane, b"rm\r").unwrap();
+        drop(last);
+        steps(1);
+        assert_eq!(written(), "");
+        assert_eq!(agent_typing::held_id(pane_id), None);
     }
 
     #[test]

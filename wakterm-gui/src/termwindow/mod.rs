@@ -3360,7 +3360,7 @@ impl TermWindow {
             ActivateWindowRelativeNoWrap(n) => {
                 self.activate_window_relative(*n, false)?;
             }
-            SendString(s) => pane.writer().write_all(s.as_bytes())?,
+            SendString(s) => mux::agent_typing::write(pane, s.as_bytes())?,
             SendKey(key) => {
                 use keyevent::Key;
                 let mods = key.mods;

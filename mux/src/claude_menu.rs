@@ -275,7 +275,7 @@ impl MenuKeys {
             target,
             &labels,
             || screen(&self.pane),
-            |key| self.pane.key_down(key, KeyModifiers::NONE),
+            |key| crate::agent_typing::own(|| self.pane.key_down(key, KeyModifiers::NONE)),
         )?;
         if discard {
             let started = Instant::now();

@@ -873,12 +873,11 @@ pub(crate) fn project(
         cursor.turn_input_at = tracker.input_at;
         match (step, cursor.current_turn_id.clone()) {
             (TurnStep::Steered, Some(turn_id)) => {
-                let sha256 = crate::agent::message_sha256(&message.content);
                 events.push(input_accepted(
                     format!("{record_key}:input"),
                     timestamp,
                     Some(turn_id),
-                    sha256,
+                    &message.content,
                     AgentInputRole::Steer,
                 ));
             }
@@ -895,13 +894,13 @@ pub(crate) fn project(
                     timestamp,
                 );
                 started.turn_id = Some(turn_id.clone());
-                started.input_sha256 = sha256.clone();
-                let accepted = sha256.map(|sha256| {
+                started.input_sha256 = sha256;
+                let accepted = message.user_input.then(|| {
                     input_accepted(
                         format!("{record_key}:input"),
                         timestamp,
                         Some(turn_id.clone()),
-                        sha256,
+                        &message.content,
                         AgentInputRole::Start,
                     )
                 });

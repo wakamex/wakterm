@@ -569,16 +569,15 @@ pub(crate) fn project(
                     timestamp,
                 );
                 started.turn_id = Some(message_id.to_string());
-                let input_sha256 =
-                    user_input(message).map(|text| crate::agent::message_sha256(&text));
-                started.input_sha256 = input_sha256.clone();
+                let input = user_input(message);
+                started.input_sha256 = input.as_deref().map(crate::agent::message_sha256);
                 events.push(started);
-                if let Some(input_sha256) = input_sha256 {
+                if let Some(input) = input {
                     events.push(input_accepted(
                         format!("{record_key}:input"),
                         timestamp,
                         Some(message_id.to_string()),
-                        input_sha256,
+                        &input,
                         AgentInputRole::Start,
                     ));
                 }

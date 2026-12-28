@@ -682,7 +682,7 @@ impl Modal for CharSelector {
                     term_window.copy_to_clipboard(self.copy_to, glyph.clone());
                 }
                 if let Some(pane) = term_window.get_active_pane_or_overlay() {
-                    pane.writer().write_all(glyph.as_bytes()).ok();
+                    mux::agent_typing::write(&pane, glyph.as_bytes()).ok();
                 }
                 term_window.cancel_modal();
                 return Ok(true);

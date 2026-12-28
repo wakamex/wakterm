@@ -119,8 +119,7 @@ impl UserData for MuxPane {
         methods.add_method("send_text", |_, this, text: String| {
             let mux = get_mux()?;
             let pane = this.resolve(&mux)?;
-            pane.writer()
-                .write_all(text.as_bytes())
+            mux::agent_typing::write(&pane, text.as_bytes())
                 .map_err(|e| mlua::Error::external(format!("{:#}", e)))?;
             Ok(())
         });

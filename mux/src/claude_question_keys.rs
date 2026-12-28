@@ -355,11 +355,11 @@ pub(crate) fn run(
     for step in steps {
         match step {
             Step::Key(key) => {
-                pane.key_down(key.clone(), KeyModifiers::NONE)?;
+                crate::agent_typing::own(|| pane.key_down(key.clone(), KeyModifiers::NONE))?;
                 std::thread::sleep(KEY_PAUSE);
             }
             Step::Paste(text) => {
-                pane.send_paste(text)?;
+                crate::agent_typing::own(|| pane.send_paste(text))?;
                 std::thread::sleep(KEY_PAUSE);
             }
             Step::AwaitQuestion(index) => {

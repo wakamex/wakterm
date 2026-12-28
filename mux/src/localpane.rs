@@ -1,3 +1,4 @@
+use crate::agent_typing::{self, Typed};
 use crate::domain::DomainId;
 use crate::pane::{
     CachePolicy, CloseReason, ForEachPaneLogicalLine, LogicalLine, Pane, PaneId, Pattern,
@@ -476,6 +477,9 @@ impl Pane for LocalPane {
 
     fn key_down(&self, key: KeyCode, mods: KeyModifiers) -> Result<(), Error> {
         Mux::get().record_input_for_current_identity();
+        if agent_typing::keep(self.pane_id, Typed::Down(key, mods)).is_none() {
+            return Ok(());
+        }
         Mux::get().record_agent_input_generation(self.pane_id, "keyboard");
         if self.tmux_domain.lock().is_some() {
             log::trace!("key: {:?}", key);
@@ -490,6 +494,9 @@ impl Pane for LocalPane {
 
     fn key_up(&self, key: KeyCode, mods: KeyModifiers) -> Result<(), Error> {
         Mux::get().record_input_for_current_identity();
+        if agent_typing::keep(self.pane_id, Typed::Up(key, mods)).is_none() {
+            return Ok(());
+        }
         Mux::get().record_agent_input_generation(self.pane_id, "keyboard");
         self.terminal.lock().key_up(key, mods)
     }
@@ -554,8 +561,19 @@ impl Pane for LocalPane {
         Ok(Some(self.pty.lock().try_clone_reader()?))
     }
 
+    fn send_composed_text(&self, text: &str) -> Result<(), Error> {
+        let typed = Typed::Bytes(text.as_bytes().to_vec());
+        if agent_typing::keep(self.pane_id, typed).is_some() {
+            self.writer().write_all(text.as_bytes())?;
+        }
+        Ok(())
+    }
+
     fn send_paste(&self, text: &str) -> Result<(), Error> {
         Mux::get().record_input_for_current_identity();
+        if agent_typing::keep(self.pane_id, Typed::Paste(text.to_string())).is_none() {
+            return Ok(());
+        }
         Mux::get().record_agent_input_generation(self.pane_id, "pasted");
         if self.tmux_domain.lock().is_some() {
             Ok(())

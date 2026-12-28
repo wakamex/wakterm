@@ -794,12 +794,12 @@ pub(crate) fn project(
                 );
                 started.turn_id = Some(message_id.clone());
                 started.input_sha256 = text.as_deref().map(crate::agent::message_sha256);
-                let accepted = started.input_sha256.clone().map(|input_sha256| {
+                let accepted = text.as_deref().map(|text| {
                     input_accepted(
                         format!("opencode:{source_id}:{message_id}:input"),
                         timestamp,
                         Some(message_id.clone()),
-                        input_sha256,
+                        text,
                         AgentInputRole::Start,
                     )
                 });
