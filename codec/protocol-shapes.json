@@ -1,5 +1,5 @@
 {
-  "codec_version": 80,
+  "codec_version": 81,
   "shapes": {
     "AcknowledgeAgentAttention": {
       "STRUCT": [
@@ -1138,6 +1138,11 @@
         },
         {
           "last_turn_completed_at": {
+            "OPTION": "STR"
+          }
+        },
+        {
+          "last_message_at": {
             "OPTION": "STR"
           }
         },

@@ -2255,7 +2255,7 @@ impl TermWindow {
     fn display_tab_ids(&self) -> Vec<TabId> {
         let mux = Mux::get();
         if self.tab_activity_order {
-            return mux.visible_tab_ids_by_last_turn(self.mux_window_id);
+            return mux.visible_tab_ids_by_activity(self.mux_window_id);
         }
         mux.get_window(self.mux_window_id)
             .map(|window| window.iter_visible().map(|tab| tab.tab_id()).collect())

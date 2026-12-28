@@ -7,7 +7,7 @@ use crate::agent::{
     AgentObservedTurnOutcome, AgentOrigin, AgentRuntimeSnapshot, AgentSnapshot, AgentTabBadgeState,
     AgentTransport, AgentTurnState, ExpectedAgentSession,
 };
-use crate::agent_event::{AgentEventRuntimeUpdate, AgentEventStore};
+use crate::agent_event::{AgentEventObservation, AgentEventRuntimeUpdate, AgentEventStore};
 use crate::agent_request::{AgentRequest, AgentRequestState, AgentRequestStore};
 use crate::client::{ClientId, ClientInfo, ClientViewId, ClientViewState, ClientWindowViewState};
 use crate::pane::{CachePolicy, Pane, PaneId};
@@ -341,6 +341,7 @@ struct AgentTitleFingerprint {
     has_session_path: bool,
     turn_state: crate::agent::AgentTurnState,
     last_turn_completed_at: Option<DateTime<Utc>>,
+    last_message_at: Option<DateTime<Utc>>,
     attention_reason: Option<String>,
 }
 
@@ -1606,10 +1607,7 @@ fn run_agent_observer_worker(rx: Receiver<AgentObserverCommand>, event_store: Ag
                     if let Some(writer) = event_writer.as_mut() {
                         match writer.observe_agent(&request.metadata, &runtime, entered_session_at)
                         {
-                            Ok(Some(update)) => {
-                                apply_agent_event_runtime_update(&mut runtime, update)
-                            }
-                            Ok(None) => {}
+                            Ok(observed) => apply_agent_event_observation(&mut runtime, observed),
                             Err(err) => {
                                 log::error!("failed to persist agent observation events: {err:#}");
                                 writer_failed = true;
@@ -1763,6 +1761,32 @@ fn run_agent_observer_worker(rx: Receiver<AgentObserverCommand>, event_store: Ag
         if writer_failed {
             event_writer = None;
         }
+    }
+}
+
+/// When the agent last got a message or completed a turn.
+fn last_activity_at(runtime: &AgentRuntimeSnapshot) -> Option<DateTime<Utc>> {
+    runtime.last_turn_completed_at.max(runtime.last_message_at)
+}
+
+fn apply_agent_event_observation(
+    runtime: &mut AgentRuntimeSnapshot,
+    observed: AgentEventObservation,
+) {
+    runtime.last_message_at = runtime.last_message_at.max(observed.last_message_at);
+    // Claude's transcript is read only as far back as its latest text, which
+    // during a turn is a note between tool calls and not the turn's end.
+    if runtime.harness == AgentHarness::Claude
+        && (runtime.turn_state == crate::agent::AgentTurnState::WaitingOnAgent
+            || runtime
+                .turn_phase
+                .as_deref()
+                .is_some_and(|phase| phase.starts_with(crate::agent::CLAUDE_WAITING_PHASE_PREFIX)))
+    {
+        runtime.last_turn_completed_at = observed.last_turn_ended_at;
+    }
+    if let Some(update) = observed.update {
+        apply_agent_event_runtime_update(runtime, update);
     }
 }
 
@@ -2627,10 +2651,11 @@ impl Mux {
 
         let changed_windows = {
             let mut current = self.mirrored_agent_snapshot_by_pane.write();
-            let before = Self::last_turn_by_tab(
+            let before = Self::latest_by_tab(
                 current
                     .values()
                     .filter(|snapshot| snapshot.domain_id == domain_id),
+                last_activity_at,
             );
             current.retain(|_, snapshot| snapshot.domain_id != domain_id);
             current.extend(
@@ -2638,10 +2663,11 @@ impl Mux {
                     .into_iter()
                     .map(|snapshot| (snapshot.pane_id, snapshot)),
             );
-            let after = Self::last_turn_by_tab(
+            let after = Self::latest_by_tab(
                 current
                     .values()
                     .filter(|snapshot| snapshot.domain_id == domain_id),
+                last_activity_at,
             );
             before
                 .keys()
@@ -2656,27 +2682,29 @@ impl Mux {
         }
     }
 
-    fn last_turn_by_tab<'a>(
+    /// The newest time `time_of` gives for the agents in each tab.
+    fn latest_by_tab<'a>(
         snapshots: impl Iterator<Item = &'a AgentSnapshot>,
+        time_of: fn(&AgentRuntimeSnapshot) -> Option<DateTime<Utc>>,
     ) -> HashMap<(WindowId, TabId), DateTime<Utc>> {
         let mut latest = HashMap::new();
         for snapshot in snapshots {
-            if let Some(completed_at) = snapshot.runtime.last_turn_completed_at {
+            if let Some(at) = time_of(&snapshot.runtime) {
                 latest
                     .entry((snapshot.window_id, snapshot.tab_id))
-                    .and_modify(|latest: &mut DateTime<Utc>| *latest = (*latest).max(completed_at))
-                    .or_insert(completed_at);
+                    .and_modify(|latest: &mut DateTime<Utc>| *latest = (*latest).max(at))
+                    .or_insert(at);
             }
         }
         latest
     }
 
-    /// A window's visible tabs ordered by their latest completed agent turn,
-    /// newest first. A tab whose agents have not completed a turn yet sorts
-    /// by when the newest of them started its turn, or was adopted, so a new
-    /// agent sorts among the recently active ones. Tabs without an agent
-    /// follow in tab order.
-    pub fn visible_tab_ids_by_last_turn(&self, window_id: WindowId) -> Vec<TabId> {
+    /// A window's visible tabs ordered by when an agent in them last got a
+    /// message or completed a turn, newest first. A tab whose agents have
+    /// done neither sorts by when the newest of them started its turn, or
+    /// was adopted, so a new agent sorts among the recently active ones.
+    /// Tabs without an agent follow in tab order.
+    pub fn visible_tab_ids_by_activity(&self, window_id: WindowId) -> Vec<TabId> {
         let Some(mut tab_ids) = self.get_window(window_id).map(|window| {
             window
                 .iter_visible()
@@ -2685,25 +2713,25 @@ impl Mux {
         }) else {
             return vec![];
         };
-        let last_turns = self.last_turn_completed_at_by_tab(window_id);
+        let activity = self.latest_agent_time_by_tab(window_id, last_activity_at);
         let starts = self.first_turn_started_at_by_tab(window_id);
         // The stable sort keeps tab order among equal times and among tabs
         // without a time, which sort after every tab with one.
         tab_ids.sort_by_key(|tab_id| {
-            std::cmp::Reverse(last_turns.get(tab_id).or(starts.get(tab_id)).copied())
+            std::cmp::Reverse(activity.get(tab_id).or(starts.get(tab_id)).copied())
         });
         tab_ids
     }
 
-    /// For each tab of a window with an agent that has not completed a
-    /// turn, when the newest such agent started its turn, or was adopted
+    /// For each tab of a window with an agent that has not completed a turn
+    /// or been seen to get a message, when the newest such agent started its turn, or was adopted
     /// when it has not started one: from local agents and mirrored ones.
     fn first_turn_started_at_by_tab(&self, window_id: WindowId) -> HashMap<TabId, DateTime<Utc>> {
         fn started(
             metadata: &AgentMetadata,
             runtime: &AgentRuntimeSnapshot,
         ) -> Option<DateTime<Utc>> {
-            if runtime.last_turn_completed_at.is_some() {
+            if last_activity_at(runtime).is_some() {
                 return None;
             }
             Some(
@@ -2757,6 +2785,14 @@ impl Mux {
         &self,
         window_id: WindowId,
     ) -> HashMap<TabId, DateTime<Utc>> {
+        self.latest_agent_time_by_tab(window_id, |runtime| runtime.last_turn_completed_at)
+    }
+
+    fn latest_agent_time_by_tab(
+        &self,
+        window_id: WindowId,
+        time_of: fn(&AgentRuntimeSnapshot) -> Option<DateTime<Utc>>,
+    ) -> HashMap<TabId, DateTime<Utc>> {
         let Some(tabs) = self
             .get_window(window_id)
             .map(|window| window.iter().cloned().collect::<Vec<_>>())
@@ -2764,11 +2800,11 @@ impl Mux {
             return HashMap::new();
         };
         let mut latest = HashMap::new();
-        let mut record = |tab_id: TabId, completed_at: DateTime<Utc>| {
+        let mut record = |tab_id: TabId, at: DateTime<Utc>| {
             latest
                 .entry(tab_id)
-                .and_modify(|latest: &mut DateTime<Utc>| *latest = (*latest).max(completed_at))
-                .or_insert(completed_at);
+                .and_modify(|latest: &mut DateTime<Utc>| *latest = (*latest).max(at))
+                .or_insert(at);
         };
         for tab in &tabs {
             let pane_ids = tab
@@ -2778,19 +2814,17 @@ impl Mux {
                 .collect::<Vec<_>>();
             let runtimes = self.agent_runtime_by_pane.read();
             for pane_id in pane_ids {
-                if let Some(completed_at) = runtimes
-                    .get(&pane_id)
-                    .and_then(|runtime| runtime.last_turn_completed_at)
-                {
-                    record(tab.tab_id(), completed_at);
+                if let Some(at) = runtimes.get(&pane_id).and_then(time_of) {
+                    record(tab.tab_id(), at);
                 }
             }
         }
-        for ((snapshot_window_id, tab_id), completed_at) in
-            Self::last_turn_by_tab(self.mirrored_agent_snapshot_by_pane.read().values())
-        {
+        for ((snapshot_window_id, tab_id), at) in Self::latest_by_tab(
+            self.mirrored_agent_snapshot_by_pane.read().values(),
+            time_of,
+        ) {
             if snapshot_window_id == window_id {
-                record(tab_id, completed_at);
+                record(tab_id, at);
             }
         }
         latest
@@ -4556,6 +4590,7 @@ impl Mux {
                 .runtime
                 .last_turn_completed_at
                 .or(runtime.last_turn_completed_at);
+            runtime.last_message_at = runtime.last_message_at.max(update.runtime.last_message_at);
             runtime.observed_turn = update.runtime.observed_turn;
             runtime.observer_error = observer_error;
             // Derived from this observation, so that a dialog that closed
@@ -4701,6 +4736,7 @@ impl Mux {
             has_session_path: runtime.session_path.is_some(),
             turn_state: runtime.turn_state.clone(),
             last_turn_completed_at: runtime.last_turn_completed_at,
+            last_message_at: runtime.last_message_at,
             attention_reason: runtime.attention_reason.clone(),
         }
     }
@@ -11528,6 +11564,7 @@ mod test {
                 last_output_at: None,
                 last_progress_at: None,
                 last_turn_completed_at: Some(Utc.with_ymd_and_hms(2026, 3, 29, 18, 39, 0).unwrap()),
+                last_message_at: None,
                 observed_turn: None,
                 observed_at: Utc.with_ymd_and_hms(2026, 3, 29, 18, 39, 8).unwrap(),
                 session_path: Some("/tmp/codex-session.jsonl".to_string()),
@@ -13317,6 +13354,7 @@ mod test {
                     last_output_at: None,
                     last_progress_at: None,
                     last_turn_completed_at: None,
+                    last_message_at: None,
                     observed_turn: None,
                     observed_at: Utc::now(),
                     session_path: Some(session.to_string()),
@@ -13417,6 +13455,7 @@ mod test {
                 last_output_at: None,
                 last_progress_at: None,
                 last_turn_completed_at: None,
+                last_message_at: None,
                 observed_turn: None,
                 observed_at: Utc.with_ymd_and_hms(2026, 3, 29, 15, 24, 39).unwrap(),
                 session_path: Some("/tmp/codex-session.jsonl".to_string()),
@@ -16530,6 +16569,7 @@ mod test {
         let update = writer
             .observe_agent(&metadata, &running, None)
             .unwrap()
+            .update
             .expect("durable provider transition");
         assert!(mux
             .agent_event_store
@@ -17136,6 +17176,7 @@ mod test {
                 last_output_at: None,
                 last_progress_at: None,
                 last_turn_completed_at: Some(Utc.with_ymd_and_hms(2026, 3, 29, 18, 39, 0).unwrap()),
+                last_message_at: None,
                 observed_turn: None,
                 observed_at: Utc.with_ymd_and_hms(2026, 3, 29, 18, 39, 8).unwrap(),
                 session_path: Some("/tmp/codex-session.jsonl".to_string()),
@@ -17226,6 +17267,7 @@ mod test {
                 last_output_at: None,
                 last_progress_at: None,
                 last_turn_completed_at: Some(Utc.with_ymd_and_hms(2026, 3, 29, 18, 39, 0).unwrap()),
+                last_message_at: None,
                 observed_turn: None,
                 observed_at: Utc.with_ymd_and_hms(2026, 3, 29, 18, 39, 8).unwrap(),
                 session_path: Some("/tmp/codex-session.jsonl".to_string()),
@@ -17489,7 +17531,7 @@ mod test {
     }
 
     #[test]
-    fn visible_tab_ids_by_last_turn_orders_newest_first_without_moving_tabs() {
+    fn visible_tab_ids_by_activity_orders_newest_first_without_moving_tabs() {
         let _test_lock = TEST_MUX_LOCK.lock();
         let _executor = promise::spawn::SimpleExecutor::new();
         config::use_test_configuration();
@@ -17530,7 +17572,7 @@ mod test {
         };
 
         // Without any completed turn the order is the tab order.
-        assert_eq!(mux.visible_tab_ids_by_last_turn(window_id), tab_ids);
+        assert_eq!(mux.visible_tab_ids_by_activity(window_id), tab_ids);
 
         let order = |indices: &[usize]| indices.iter().map(|&i| tab_ids[i]).collect::<Vec<_>>();
 
@@ -17540,14 +17582,14 @@ mod test {
         set_turn(265, 10);
         set_turn(264, 20);
         assert_eq!(
-            mux.visible_tab_ids_by_last_turn(window_id),
+            mux.visible_tab_ids_by_activity(window_id),
             order(&[3, 1, 4, 0, 2, 5])
         );
 
         // A newer turn moves its tab to the front.
         set_turn(261, 30);
         assert_eq!(
-            mux.visible_tab_ids_by_last_turn(window_id),
+            mux.visible_tab_ids_by_activity(window_id),
             order(&[0, 3, 1, 4, 2, 5])
         );
 
@@ -17555,12 +17597,12 @@ mod test {
         // in activity position when it is unparked.
         mux.set_tab_parked(window_id, tab_ids[0], true).unwrap();
         assert_eq!(
-            mux.visible_tab_ids_by_last_turn(window_id),
+            mux.visible_tab_ids_by_activity(window_id),
             order(&[3, 1, 4, 2, 5])
         );
         mux.set_tab_parked(window_id, tab_ids[0], false).unwrap();
         assert_eq!(
-            mux.visible_tab_ids_by_last_turn(window_id),
+            mux.visible_tab_ids_by_activity(window_id),
             order(&[0, 3, 1, 4, 2, 5])
         );
 
@@ -17590,14 +17632,34 @@ mod test {
         new_agent(263, 1, Some(40));
         new_agent(266, 25, None);
         assert_eq!(
-            mux.visible_tab_ids_by_last_turn(window_id),
+            mux.visible_tab_ids_by_activity(window_id),
             order(&[2, 0, 5, 3, 1, 4])
+        );
+
+        // A message moves its tab ahead while the turn it is for runs, and
+        // an earlier one does not move a tab back.
+        let message = |pane_id, minute| {
+            mux.agent_runtime_by_pane
+                .write()
+                .get_mut(&pane_id)
+                .unwrap()
+                .last_message_at = Some(at(minute));
+        };
+        message(262, 50);
+        message(261, 5);
+        assert_eq!(
+            mux.visible_tab_ids_by_activity(window_id),
+            order(&[1, 2, 0, 5, 3, 4])
+        );
+        assert_eq!(
+            mux.last_turn_completed_at_by_tab(window_id)[&tab_ids[1]],
+            at(10)
         );
 
         // Ordering by activity never changes the shared tab order.
         assert_eq!(server_order(), tab_ids);
         assert_eq!(
-            mux.visible_tab_ids_by_last_turn(window_id + 1000),
+            mux.visible_tab_ids_by_activity(window_id + 1000),
             Vec::<TabId>::new()
         );
     }

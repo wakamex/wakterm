@@ -304,6 +304,10 @@ pub struct AgentRuntimeSnapshot {
     pub last_output_at: Option<DateTime<Utc>>,
     pub last_progress_at: Option<DateTime<Utc>>,
     pub last_turn_completed_at: Option<DateTime<Utc>>,
+    /// When the provider recorded the latest message sent to the agent, by
+    /// its user or by another agent.
+    #[serde(default)]
+    pub last_message_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub observed_turn: Option<AgentObservedTurn>,
     pub observed_at: DateTime<Utc>,
@@ -352,6 +356,7 @@ impl AgentRuntimeSnapshot {
             last_output_at: None,
             last_progress_at: None,
             last_turn_completed_at: None,
+            last_message_at: None,
             observed_turn: None,
             observed_at: now,
             session_path: None,

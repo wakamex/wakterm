@@ -117,6 +117,33 @@ struct ProjectionState {
     lifecycle_generation: u64,
     observer_error: Option<String>,
     cursor: Option<ProviderCursor>,
+    /// When the provider recorded the agent's latest input and its latest
+    /// turn's end, which outlive the incarnation.
+    #[serde(default)]
+    last_message_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    last_turn_ended_at: Option<DateTime<Utc>>,
+}
+
+impl ProjectionState {
+    fn note_times(&mut self, events: &[PendingEvent]) {
+        for event in events {
+            let latest = match event.kind {
+                AgentEventKind::InputAccepted => &mut self.last_message_at,
+                AgentEventKind::TurnFinal => &mut self.last_turn_ended_at,
+                _ => continue,
+            };
+            *latest = (*latest).max(Some(event.observed_at));
+        }
+    }
+
+    fn observation(&self, update: Option<AgentEventRuntimeUpdate>) -> AgentEventObservation {
+        AgentEventObservation {
+            update,
+            last_message_at: self.last_message_at,
+            last_turn_ended_at: self.last_turn_ended_at,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -287,6 +314,15 @@ pub(crate) struct PendingEvent {
     /// The input `input_sha256` is the hash of, which is not stored.
     pub input_text: Option<String>,
     pub input_role: Option<AgentInputRole>,
+}
+
+/// What the agent's events say of its state after an observation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AgentEventObservation {
+    /// The turn change this observation found, if any.
+    pub update: Option<AgentEventRuntimeUpdate>,
+    pub last_message_at: Option<DateTime<Utc>>,
+    pub last_turn_ended_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -520,9 +556,9 @@ impl AgentEventStore {
         metadata: &AgentMetadata,
         runtime: &AgentRuntimeSnapshot,
         entered_session_at: Option<DateTime<Utc>>,
-    ) -> anyhow::Result<Option<AgentEventRuntimeUpdate>> {
+    ) -> anyhow::Result<AgentEventObservation> {
         let Some(current_incarnation) = incarnation_id(metadata) else {
-            return Ok(None);
+            return Ok(AgentEventObservation::default());
         };
         let loaded_state = load_projection(&conn, &metadata.agent_id)?.unwrap_or_default();
         let mut state = loaded_state.clone();
@@ -560,6 +596,8 @@ impl AgentEventStore {
             }
             state = ProjectionState {
                 cursor,
+                last_message_at: state.last_message_at,
+                last_turn_ended_at: state.last_turn_ended_at,
                 ..ProjectionState::default()
             };
         }
@@ -659,6 +697,7 @@ impl AgentEventStore {
                             projected.events.extend(closed);
                         }
                         runtime_update = provider_runtime_update(&projected.events);
+                        state.note_times(&projected.events);
                         pending.extend(
                             projected
                                 .events
@@ -716,7 +755,7 @@ impl AgentEventStore {
         }
 
         if state == loaded_state && pending.is_empty() {
-            return Ok(runtime_update);
+            return Ok(state.observation(runtime_update));
         }
 
         let tx = conn.transaction()?;
@@ -732,7 +771,7 @@ impl AgentEventStore {
         tx.commit()?;
         let latest = latest_sequence(&conn)?;
         self.publish_latest_sequence(latest);
-        Ok(runtime_update)
+        Ok(state.observation(runtime_update))
     }
 
     /// Records that the input with `input_sha256` is about to be written to
@@ -1136,7 +1175,7 @@ impl AgentEventWriter {
         metadata: &AgentMetadata,
         runtime: &AgentRuntimeSnapshot,
         entered_session_at: Option<DateTime<Utc>>,
-    ) -> anyhow::Result<Option<AgentEventRuntimeUpdate>> {
+    ) -> anyhow::Result<AgentEventObservation> {
         let _blocking = crate::main_thread_blocking::blocking("writing agent events");
         let result =
             self.store
@@ -7880,6 +7919,69 @@ mod tests {
         signature.extend([0xa5; 200]);
         serde_json::json!({"type": "thinking", "thinking": text,
             "signature": base64::engine::general_purpose::STANDARD.encode(signature)})
+    }
+
+    #[test]
+    fn a_working_claude_keeps_its_last_turn_end_and_notes_new_messages() {
+        let temp = TempDir::new().unwrap();
+        let session = temp.path().join("session-claude.jsonl");
+        fs::write(
+            &session,
+            "{\"type\":\"mode\",\"sessionId\":\"session-claude\"}\n",
+        )
+        .unwrap();
+        let path = temp.path().join("events.sqlite3");
+        let store = AgentEventStore::new(path.clone());
+        let mut metadata = metadata("claude");
+        let mut runtime = runtime(
+            &metadata,
+            AgentHarness::Claude,
+            session.to_string_lossy().into(),
+        );
+        let mut writer = store.writer().unwrap();
+        writer.observe_agent(&metadata, &runtime, None).unwrap();
+        let at = |second: u32| format!("2026-11-24T10:00:{second:02}Z");
+        let time = |second| Some(at(second).parse::<DateTime<Utc>>().unwrap());
+        let mut step = |mut record: serde_json::Value, second| {
+            record["timestamp"] = at(second).into();
+            append(&session, &format!("{record}\n"));
+            let observed = writer.observe_agent(&metadata, &runtime, None).unwrap();
+            // The transcript's latest text, as its reader takes it.
+            runtime.turn_state = AgentTurnState::WaitingOnAgent;
+            runtime.last_turn_completed_at = time(second);
+            crate::apply_agent_event_observation(&mut runtime, observed);
+            (runtime.last_message_at, runtime.last_turn_completed_at)
+        };
+        let note = serde_json::json!([{"type": "text", "text": "looking"}]);
+
+        assert_eq!(step(claude_user("u1", "one".into()), 1), (time(1), None));
+        assert_eq!(step(claude_answer("a1"), 5), (time(1), time(5)));
+        assert_eq!(
+            step(claude_user("u2", "two".into()), 10),
+            (time(10), time(5))
+        );
+        // Text, tool calls and their results during the turn are neither.
+        for (record, second) in [
+            (claude_reply("n2", "tool_use", note), 12),
+            (claude_tool_call("t2"), 13),
+            (claude_tool_result("r2", "t2"), 14),
+        ] {
+            assert_eq!(step(record, second), (time(10), time(5)));
+        }
+        let steer = serde_json::json!({"type": "queue-operation", "operation": "enqueue",
+            "sessionId": "session-claude", "content": "also this"});
+        assert_eq!(step(steer, 20), (time(20), time(5)));
+        assert_eq!(step(claude_answer("a2"), 30), (time(20), time(30)));
+
+        // Both outlive the process and the server.
+        drop(writer);
+        metadata.adopted_pid = Some(43);
+        let mut writer = AgentEventStore::new(path).writer().unwrap();
+        let observed = writer.observe_agent(&metadata, &runtime, None).unwrap();
+        assert_eq!(
+            (observed.last_message_at, observed.last_turn_ended_at),
+            (time(20), time(30))
+        );
     }
 
     #[test]

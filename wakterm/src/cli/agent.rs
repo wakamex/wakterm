@@ -3290,6 +3290,7 @@ mod test {
                 last_output_at: None,
                 last_progress_at: None,
                 last_turn_completed_at: None,
+                last_message_at: None,
                 observed_turn: None,
                 observed_at: Utc.with_ymd_and_hms(2026, 3, 17, 12, 0, 0).unwrap(),
                 session_path: None,

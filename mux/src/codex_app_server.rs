@@ -1599,6 +1599,9 @@ pub(crate) fn apply_notification_to_runtime(mux: &Mux, message: &Value) {
                     apply_thread_status(runtime, params.get("status").unwrap_or(&Value::Null));
                 }
                 "item/started" => {
+                    if params.pointer("/item/type").and_then(Value::as_str) == Some("userMessage") {
+                        runtime.last_message_at = Some(Utc::now());
+                    }
                     runtime.turn_state = AgentTurnState::WaitingOnAgent;
                     runtime.attention_reason = None;
                     runtime.last_progress_at = Some(Utc::now());
@@ -2363,6 +2366,19 @@ mod test {
             let runtimes = mux.agent_runtime_by_pane.read();
             assert_eq!(runtimes[&1].turn_state, AgentTurnState::WaitingOnAgent);
             assert_eq!(runtimes[&1].attention_reason, None);
+            let before = runtimes[&1].last_message_at;
+            drop(runtimes);
+            // Work in the turn is no message; input that joins it is.
+            let item = |kind: &str| {
+                apply_notification_to_runtime(
+                    &mux,
+                    &json!({"method": "item/started", "params": {"threadId": "thread-parent",
+                        "turnId": "turn-next", "item": {"id": "item", "type": kind}}}),
+                );
+                mux.agent_runtime_by_pane.read()[&1].last_message_at
+            };
+            assert_eq!(item("commandExecution"), before);
+            assert!(item("userMessage") > before);
         }
     }
 
