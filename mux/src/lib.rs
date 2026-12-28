@@ -3338,13 +3338,16 @@ impl Mux {
             return Some(url.to_string());
         }
 
-        process_info.and_then(|process| {
-            if process.cwd.as_os_str().is_empty() {
-                None
-            } else {
-                Some(process.cwd.to_string_lossy().to_string())
-            }
-        })
+        let process = process_info?;
+        if !process.cwd.as_os_str().is_empty() {
+            return Some(process.cwd.to_string_lossy().to_string());
+        }
+        // Codex hides its folder from other processes. It was started in the
+        // folder of its shell, which waits for it there.
+        (process.ppid != std::process::id())
+            .then(|| procinfo::LocalProcessInfo::current_working_dir(process.ppid))
+            .flatten()
+            .map(|cwd| cwd.to_string_lossy().into_owned())
     }
 
     fn clear_detected_agent_info(&self, pane_id: PaneId) {

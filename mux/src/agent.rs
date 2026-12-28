@@ -4341,13 +4341,15 @@ fn codex_session_owned_by_process(
     let mut expected_match = None;
 
     for pid in pids {
-        let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
-            continue;
+        let paths = match fs::read_dir(format!("/proc/{pid}/fd")) {
+            Ok(entries) => entries
+                .flatten()
+                .filter_map(|entry| fs::read_link(entry.path()).ok())
+                .collect(),
+            // Codex marks itself as not dumpable, which hides its open files.
+            Err(_) => codex_rollouts_locked_by(pid, canonical_preferred.as_deref())?,
         };
-        for entry in entries.flatten() {
-            let Ok(path) = fs::read_link(entry.path()) else {
-                continue;
-            };
+        for path in paths {
             let canonical_path = path.canonicalize().unwrap_or(path);
             if !canonical_path
                 .file_name()
@@ -4381,6 +4383,69 @@ fn codex_session_owned_by_process(
     Ok(expected_match
         .or_else(|| selected.map(|(path, _)| path))
         .or(preferred_match))
+}
+
+/// The rollouts of the threads the Codex process `pid` writes. Codex locks
+/// `thread-writer-locks/THREAD.lock` in its home for each of them for as long
+/// as it writes the thread, and the kernel lists who holds a lock to everyone.
+#[cfg(target_os = "linux")]
+fn codex_rollouts_locked_by(pid: u32, preferred: Option<&Path>) -> anyhow::Result<Vec<PathBuf>> {
+    use std::os::unix::fs::MetadataExt;
+    let Some(sessions) = codex_sessions_root_for(Some(pid)) else {
+        return Ok(Vec::new());
+    };
+    let Some(Ok(locks)) = sessions
+        .parent()
+        .map(|home| fs::read_dir(home.join("thread-writer-locks")))
+    else {
+        return Ok(Vec::new());
+    };
+    let held = write_locked_inodes(&fs::read_to_string("/proc/locks")?, pid);
+    let mut rollouts = Vec::new();
+    for lock in locks.flatten() {
+        let name = lock.file_name();
+        let Some(thread_id) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".lock"))
+            .filter(|name| is_uuid(name))
+        else {
+            continue;
+        };
+        if !lock.metadata().is_ok_and(|lock| held.contains(&lock.ino())) {
+            continue;
+        }
+        let suffix = format!("-{thread_id}.jsonl");
+        let known = preferred.filter(|path| {
+            path.is_file() && path.to_str().is_some_and(|path| path.ends_with(&suffix))
+        });
+        rollouts.extend(match known {
+            Some(path) => Some(path.to_path_buf()),
+            None => codex_rollout_for_thread(Some(pid), thread_id)?,
+        });
+    }
+    Ok(rollouts)
+}
+
+/// The inodes `pid` holds an exclusive `flock` on, from the text of
+/// `/proc/locks`, whose lines read
+/// `98: FLOCK  ADVISORY  WRITE 3394810 103:04:53780692 0 EOF`. A line for a
+/// waiting process has `->` after its number. The device is not compared,
+/// since Btrfs shows another one here than for the file.
+#[cfg(target_os = "linux")]
+fn write_locked_inodes(locks: &str, pid: u32) -> std::collections::HashSet<u64> {
+    let pid = pid.to_string();
+    locks
+        .lines()
+        .filter_map(|line| {
+            let fields = line.split_whitespace().skip(1).collect::<Vec<_>>();
+            match fields.as_slice() {
+                ["FLOCK", _, "WRITE", holder, file, ..] if *holder == pid => {
+                    file.rsplit(':').next()?.parse().ok()
+                }
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// A remote Codex TUI's rollout is held open by its app-server, not by the
@@ -10599,6 +10664,112 @@ mod test {
                 .map(|turn| turn.provider_turn_id.as_str()),
             Some("turn-primary")
         );
+    }
+
+    /// A process that locks a file as Codex locks a thread's writer lock and
+    /// hides its open files as Codex does.
+    #[cfg(target_os = "linux")]
+    fn hidden_lock_holder(lock: &Path) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        let file = fs::File::create(lock).unwrap();
+        let mut command = std::process::Command::new("python3");
+        command
+            .args([
+                "-c",
+                "import ctypes, fcntl, sys, time\n\
+                 fcntl.flock(0, fcntl.LOCK_EX)\n\
+                 assert ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0\n\
+                 print('ready', flush=True)\n\
+                 time.sleep(60)",
+            ])
+            .stdin(file)
+            .stdout(std::process::Stdio::piped())
+            .process_group(0);
+        let mut child = command.spawn().unwrap();
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready, "ready\n");
+        child
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn observe_codex_finds_the_session_of_a_process_that_hides_its_open_files() {
+        let _env_lock = env_lock();
+        let temp = TempDir::new().unwrap();
+        let sessions = temp.path().join("sessions");
+        let day = sessions.join("2026/12/28");
+        let locks = temp.path().join("thread-writer-locks");
+        fs::create_dir_all(&day).unwrap();
+        fs::create_dir_all(&locks).unwrap();
+        let rollout = |id: &str, text: &str| {
+            let path = day.join(format!("rollout-2026-12-28T13-34-51-{id}.jsonl"));
+            fs::write(
+                &path,
+                format!(
+                    "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":\"/tmp/hidden\"}}}}\n\
+                     {{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text}\"}}]}}}}\n"
+                ),
+            )
+            .unwrap();
+            path
+        };
+        let own = "01a2bdef-1364-7150-af25-80c14930f667";
+        let other = "01a2be12-7911-7723-9c45-c241d3467ec7";
+        let own_rollout = rollout(own, "own");
+        // A newer session of another Codex in the same folder, whose lock
+        // file is there but held by another process.
+        rollout(other, "other");
+        let mut holder = hidden_lock_holder(&locks.join(format!("{own}.lock")));
+        let mut other_holder = hidden_lock_holder(&locks.join(format!("{other}.lock")));
+        set_env_path("WAKTERM_AGENT_CODEX_DIR", &sessions);
+        let start_time = LocalProcessInfo::with_root_pid(holder.id())
+            .unwrap()
+            .start_time;
+        let hidden = fs::read_dir(format!("/proc/{}/fd", holder.id())).is_err();
+        let observe = |preferred: Option<&Path>, cwd: &str| {
+            observe_codex(
+                cwd,
+                preferred.and_then(Path::to_str),
+                None,
+                Some(holder.id()),
+                Some(start_time),
+                None,
+            )
+            .unwrap()
+            .and_then(|observed| observed.session_path)
+        };
+        let own_path = Some(own_rollout.to_string_lossy().into_owned());
+        let found = observe(None, "/tmp/hidden");
+        let kept = observe(Some(&own_rollout), "/tmp/hidden");
+        let elsewhere = observe(None, "/tmp/elsewhere");
+        remove_env_var("WAKTERM_AGENT_CODEX_DIR");
+        for child in [&mut holder, &mut other_holder] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+
+        // Root may list any process's files, so nothing is hidden from it.
+        if !hidden {
+            return;
+        }
+        assert_eq!(found, own_path);
+        assert_eq!(kept, own_path);
+        assert_eq!(elsewhere, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_locks_a_process_holds_for_writing_count() {
+        let locks = "95: POSIX  ADVISORY  READ 3394810 103:04:53488906 128 128\n\
+                     97: FLOCK  ADVISORY  WRITE 3394810 103:04:76818502 0 EOF\n\
+                     98: FLOCK  ADVISORY  READ 3394810 103:04:11 0 EOF\n\
+                     326: FLOCK  ADVISORY  WRITE 339481 103:04:12 0 EOF\n\
+                     326: -> FLOCK  ADVISORY  WRITE 3394810 103:04:12 0 EOF\n";
+        let held = write_locked_inodes(locks, 3394810);
+        assert_eq!(held.into_iter().collect::<Vec<_>>(), [76818502]);
     }
 
     #[cfg(target_os = "linux")]
