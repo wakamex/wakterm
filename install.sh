@@ -105,7 +105,10 @@ for bin in wakterm wakterm-gui wakterm-mux-server; do
         echo "Missing executable: $source_dir/$bin"
         exit 1
     fi
-    install -Dm755 "$source_dir/$bin" "$prefix/$bin"
+    # Renamed into place, so that a program that runs it meanwhile gets the
+    # old one or the new one.
+    install -Dm755 "$source_dir/$bin" "$prefix/.$bin.new"
+    mv -f "$prefix/.$bin.new" "$prefix/$bin"
     echo "  $bin -> $prefix/$bin"
 done
 

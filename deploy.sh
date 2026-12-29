@@ -241,8 +241,10 @@ if should_skip_build; then
     echo "  Skipping copy; deployed binaries already match HEAD ($CURRENT_HEAD)"
 else
     for bin in wakterm wakterm-gui wakterm-mux-server; do
-        rm -f "$DEST/$bin"
-        cp "$SRC/$bin" "$DEST/$bin"
+        # Renamed into place, so that a program that runs it meanwhile gets
+        # the old one or the new one.
+        cp "$SRC/$bin" "$DEST/.$bin.new"
+        mv -f "$DEST/.$bin.new" "$DEST/$bin"
         echo "  $bin → $DEST/$bin"
     done
 fi
