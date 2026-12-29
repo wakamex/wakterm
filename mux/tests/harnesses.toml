@@ -90,6 +90,20 @@ sessions = [
 format = "JSON Lines without timestamps; summary.json has the session's created_at and events.jsonl has ts per turn event. User lines with synthetic_reason are injected reminders. Reasoning lines carry a readable summary next to encrypted_content. Cursor renamed its products Grok Build on 2026-11-30: from 2.0, grok, agent and cursor-agent can all start one program, agent-host, whose --version ends in [unified]. agent-host writes each session to agent-host/sessions/<id>/session.sqlite. ItemTable's key agentHost:sessionManifest is JSON whose latestRootBlobIdHex names the root, and cursorDiskKV holds protobuf blobs under agentKv:blob:<hash>: the root lists the turns by hash (field 8), and a turn names its user message and steps and, once settled, how and when it ended. agent-host/projects/<folder>/agent-transcripts/<id>/<id>.jsonl is a plain transcript, rewritten whole on each save, that does not say when a turn ended. active_sessions.json lists each running process with its pid, start time, session and directory."
 readers = ["sch", "wakterm"]
 
+[qwen]
+name = "Qwen Code"
+home = "${QWEN_HOME:-~/.qwen}"
+sessions = ["projects/<cwd with every character but ASCII letters and digits ->->/chats/<id>.jsonl"]
+format = "JSON Lines, one record per line with uuid, parentUuid, timestamp and message.parts. QWEN_RUNTIME_DIR, or advanced.runtimeOutputDir in settings.json, moves projects/ out of the home. type is user, assistant, tool_result or system; a user record with a subtype is input sent during a turn (mid_turn_user_message) or not the user's (cron, notification, goal_runtime), and systemPayload.displayText is what the user typed. A paste over 1000 characters or 10 lines shows there as [Pasted Content N chars], with the text itself between <clipboard-paste> markers in the message, backslashes doubled. Parts with thought true are reasoning. isSidechain marks a subagent's records. A turn the user cancels or whose request fails gets no record saying so. sessions/<pid>.json in the home names each running process's session, and holds a secret; <id>.runtime.json beside a session names the last process that had it. From Qwen Code 0.34.0."
+readers = ["wakterm"]
+
+[pi]
+name = "Pi"
+home = "${PI_CODING_AGENT_DIR:-~/.pi/agent}"
+sessions = ["sessions/--<cwd without its leading slash, with / ->->--/<time>_<id>.jsonl"]
+format = "JSON Lines. The first line is a session header with id and cwd, and the others are entries of a tree, each with id, parentId and timestamp. type message holds a user, assistant, toolResult or system message; an assistant message's stopReason says whether the turn goes on (toolUse), ended (stop, length), failed (error, with errorMessage) or was stopped (aborted). A failed request that Pi retries is followed by a context_edit entry that takes it out of the conversation. custom_message is text an extension added. PI_CODING_AGENT_SESSION_DIR or --session-dir puts the session files directly in another folder. The file appears with a session's first message. From Pi 1.12.0."
+readers = ["wakterm"]
+
 [dsh]
 name = "DeepSeek Harness"
 home = "${DSH_HOME:-~/.dsh}"

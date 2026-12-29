@@ -1,5 +1,5 @@
 {
-  "codec_version": 81,
+  "codec_version": 82,
   "shapes": {
     "AcknowledgeAgentAttention": {
       "STRUCT": [
@@ -550,6 +550,12 @@
         },
         "10": {
           "Grok": "UNIT"
+        },
+        "11": {
+          "Qwen": "UNIT"
+        },
+        "12": {
+          "Pi": "UNIT"
         },
         "2": {
           "Claude": "UNIT"

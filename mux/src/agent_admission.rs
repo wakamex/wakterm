@@ -303,6 +303,8 @@ impl AgentAdmissionCandidate {
             return self;
         }
         let previous = self.runtime.observed_turn.clone();
+        self.runtime.pane_reports =
+            crate::Mux::get().pane_reports(self.pane_id, self.metadata.adopted_pid);
         refresh_runtime_from_harness(&mut self.runtime, &self.metadata);
         let screen = crate::Mux::get().agent_screen(self.pane_id, &self.runtime);
         if screen != crate::agent::AgentScreen::default() {
@@ -688,6 +690,19 @@ impl Mux {
                 "Devin opened a prompt before the message was submitted, so Enter was not pressed"
             );
         }
+        if matches!(
+            candidate.runtime.harness,
+            AgentHarness::Qwen | AgentHarness::Pi
+        ) && self
+            .get_pane(candidate.pane_id)
+            .and_then(|pane| pane.program_status())
+            .is_some_and(|status| status.blocked())
+        {
+            anyhow::bail!(
+                "the agent opened a prompt before the message was submitted, so Enter was not \
+                 pressed"
+            );
+        }
         self.note_codex_steer(candidate.pane_id);
         self.note_opencode_send(candidate.pane_id, &candidate.request.prompt);
         self.note_typed_prompt_drawn(candidate.pane_id);
@@ -776,7 +791,8 @@ fn working(runtime: &AgentRuntimeSnapshot) -> bool {
 }
 
 /// Whether a message submitted during a turn of this harness is read by that
-/// turn after its current step, as each of these did when tested live. agy
+/// turn after its current step, as each of these did when tested live, or for
+/// Qwen Code and Pi, as their sources say. agy
 /// does once its send-now key is pressed for the message it holds. Gemini
 /// CLI holds the message until the turn ends, Grok does unless its user set it
 /// to steer, and the others are untested.
@@ -789,6 +805,8 @@ pub fn steers_running_turn(harness: &AgentHarness) -> bool {
             | AgentHarness::Devin
             | AgentHarness::Muse
             | AgentHarness::Opencode
+            | AgentHarness::Qwen
+            | AgentHarness::Pi
     )
 }
 
@@ -1406,6 +1424,8 @@ mod tests {
             AgentHarness::Opencode,
             AgentHarness::Gemini,
             AgentHarness::Grok,
+            AgentHarness::Qwen,
+            AgentHarness::Pi,
             AgentHarness::Zcode,
         ] {
             for mode in [Steer, Idle, Now] {

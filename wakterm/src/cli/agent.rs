@@ -213,6 +213,8 @@ enum AgentStartHarness {
     Devin,
     Muse,
     Grok,
+    Qwen,
+    Pi,
 }
 
 impl AgentStartHarness {
@@ -227,6 +229,8 @@ impl AgentStartHarness {
             Self::Devin => AgentHarness::Devin,
             Self::Muse => AgentHarness::Muse,
             Self::Grok => AgentHarness::Grok,
+            Self::Qwen => AgentHarness::Qwen,
+            Self::Pi => AgentHarness::Pi,
         }
     }
 
@@ -3303,6 +3307,7 @@ mod test {
                 background_job: None,
                 observer_started_at: None,
                 last_harness_refresh_at: None,
+                pane_reports: Default::default(),
             },
             pane_id,
             tab_id: 20,

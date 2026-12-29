@@ -1,6 +1,6 @@
 # Harness adapter contract
 
-Wakterm runs coding agents such as Claude Code, Codex, agy, Gemini CLI, OpenCode, ZCode, Devin, Grok, Muse and endchat as terminal programs in panes it owns. This page describes the end state for how Wakterm observes and drives them: one adapter per harness, fed by the channels each harness offers in a fixed order of authority, with the pane's screen read only for facts no other channel records. [consolidation-roadmap.md](consolidation-roadmap.md) items 1, 2 and 7 are the steps toward it.
+Wakterm runs coding agents such as Claude Code, Codex, agy, Gemini CLI, OpenCode, ZCode, Devin, Grok, Muse, Qwen Code, Pi and endchat as terminal programs in panes it owns. This page describes the end state for how Wakterm observes and drives them: one adapter per harness, fed by the channels each harness offers in a fixed order of authority, with the pane's screen read only for facts no other channel records. [consolidation-roadmap.md](consolidation-roadmap.md) items 1, 2 and 7 are the steps toward it.
 
 ## What an adapter provides
 
@@ -51,4 +51,5 @@ Delivering a prompt, steering and answering a dialog are one operation on the se
 - Codex: its app-server for the session is the authority for turns, input, approvals and driving.
 - Claude Code: the transcript for turns and input membership; the hook journal Wakterm passes with `--settings` for live ends, replies, background tasks, waits on the user and file changes; the screen for question choices and the input box. [claude-turn-records.md](claude-turn-records.md) lists the records.
 - agy: OSC 7501 for live state, enabled by answering agy's query and by `AGY_CLI_OSC7501=on` at launch; its CLI log for which prompt is open and for confirming input; its transcript for turns; the screen for a prompt's choices and the input box. Its local API may later replace keys for agy that Wakterm launches, once a live test shows agy's terminal UI stays in step with it.
+- Qwen Code and Pi: the session's transcript for turns, input and replies; OSC 7501 for whether the latest turn is over, since a cancelled Qwen Code turn and a request Pi will retry look the same in the transcript as others, and for waits on the user; Pi's signed OSC 7577 report and Qwen Code's list of running processes for which session the pane shows; the screen for the input box alone.
 - Gemini CLI, OpenCode, ZCode, Devin, Grok, Muse and endchat move to the contract one at a time, each after its channels are inventoried and captured.

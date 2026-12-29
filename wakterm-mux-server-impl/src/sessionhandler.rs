@@ -2812,7 +2812,11 @@ async fn taken_into_running_turn(
     let pane_id = candidate.pane_id;
     match candidate.runtime.harness {
         mux::agent::AgentHarness::Agy => {}
-        mux::agent::AgentHarness::Opencode if candidate.working() => {
+        mux::agent::AgentHarness::Opencode
+        | mux::agent::AgentHarness::Qwen
+        | mux::agent::AgentHarness::Pi
+            if candidate.working() =>
+        {
             wait_for_redraw(pane_id).await;
             return (Mux::get().agent_input_box(pane_id) == mux::AgentInputBox::Ready)
                 .then_some(AdmittedInput::Recorded);

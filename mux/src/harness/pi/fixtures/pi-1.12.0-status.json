@@ -1,0 +1,59 @@
+[
+ {
+  "at": "2026-12-29T15:39:17.068Z",
+  "state": "idle",
+  "app": "pi"
+ },
+ {
+  "at": "2026-12-29T15:39:17.080Z",
+  "state": "working",
+  "app": "pi"
+ },
+ {
+  "at": "2026-12-29T15:39:17.140Z",
+  "state": "done",
+  "app": "pi"
+ },
+ {
+  "at": "2026-12-29T15:39:17.171Z",
+  "state": "working",
+  "app": "pi"
+ },
+ {
+  "at": "2026-12-29T15:39:17.208Z",
+  "state": "done",
+  "app": "pi"
+ },
+ {
+  "at": "2026-12-29T15:39:17.242Z",
+  "state": "working",
+  "app": "pi"
+ },
+ {
+  "at": "2026-12-29T15:39:17.276Z",
+  "state": "idle",
+  "app": "pi"
+ },
+ {
+  "at": "2026-12-29T15:39:17.308Z",
+  "state": "working",
+  "app": "pi"
+ },
+ {
+  "at": "2026-12-29T15:39:17.309Z",
+  "state": "error",
+  "message": "invalid x-api-key",
+  "app": "pi"
+ },
+ {
+  "at": "2026-12-29T15:39:17.343Z",
+  "state": "working",
+  "app": "pi"
+ },
+ {
+  "at": "2026-12-29T15:39:17.344Z",
+  "state": "error",
+  "message": "No more faux responses queued",
+  "app": "pi"
+ }
+]

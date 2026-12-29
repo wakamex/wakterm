@@ -23,6 +23,9 @@ pub struct ProgramStatus {
     pub kind: Option<String>,
     pub title: Option<String>,
     pub message: Option<String>,
+    /// When the program entered this state, as opposed to repeating it with
+    /// another message.
+    pub since: Option<std::time::SystemTime>,
 }
 
 impl ProgramStatus {
@@ -101,6 +104,7 @@ mod tests {
                 kind: Some("permission".into()),
                 title: Some("Approve".into()),
                 message: Some("ls -la /tmp".into()),
+                since: None,
             }))
         );
         assert_eq!(
@@ -116,6 +120,7 @@ mod tests {
                 kind: None,
                 title: None,
                 message: Some("Smart Contract Bug Audit".into()),
+                since: None,
             }))
         );
         let blocked = format!(

@@ -491,8 +491,14 @@ fn collect_agent_restore_intents(
 /// turn and no transcript for it, as with a harness that starts its session
 /// only with its first input, or after `/clear`, when its latest completed
 /// turn is from the session before. Starting it again loses nothing. A launch
-/// supervisor, such as a sandbox, needs its own recipe to start again.
+/// supervisor, such as a sandbox, needs its own recipe to start again. So
+/// does Pi: its process does not show its options, which it reports only for
+/// a session that can be resumed, and without them, such as `--tools`, it
+/// could come back with more access than the user gave it.
 fn started_no_session(mux: &Mux, pane_id: PaneId, metadata: &AgentMetadata) -> bool {
+    if crate::agent::infer_harness(&metadata.launch_cmd, None) == AgentHarness::Pi {
+        return false;
+    }
     if metadata
         .launch_supervisor
         .as_ref()

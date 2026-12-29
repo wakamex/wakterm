@@ -44,10 +44,13 @@ fn shows_text(shown: &str, prompt: &str) -> bool {
     squeezed(shown) == squeezed(prompt)
 }
 
-/// Whether a box's text is the harness's placeholder for a paste with as many
-/// lines as `prompt`.
+/// Whether a box's text is the harness's placeholder for a paste as long as
+/// `prompt`.
 fn shows_paste_of(shown: &str, prompt: &str) -> bool {
-    shows_claude_paste_of(shown, prompt) || shows_grok_paste_of(shown, prompt)
+    shows_claude_paste_of(shown, prompt)
+        || shows_grok_paste_of(shown, prompt)
+        || crate::harness::qwen::shows_paste_of(shown, prompt)
+        || crate::harness::pi::shows_paste_of(shown, prompt)
 }
 
 /// Grok's placeholder: `[Pasted: 11 lines]`, or `[Pasted: 11 KB]` for a large
@@ -114,6 +117,8 @@ impl Mux {
             AgentHarness::Opencode => crate::harness::opencode::input_box(&lines),
             AgentHarness::Muse => crate::harness::muse::input_box(&lines),
             AgentHarness::Grok => crate::harness::grok::input_box(&lines).map(|state| state.text),
+            AgentHarness::Qwen => crate::harness::qwen::input_box(&lines),
+            AgentHarness::Pi => crate::harness::pi::input_box(&lines),
             AgentHarness::Endchat => crate::endchat::input_box(&lines),
             _ => None,
         }
@@ -195,6 +200,8 @@ impl Mux {
                 | AgentHarness::Opencode
                 | AgentHarness::Muse
                 | AgentHarness::Grok
+                | AgentHarness::Qwen
+                | AgentHarness::Pi
                 | AgentHarness::Endchat,
             ) => self.input_box_text(pane_id).is_some(),
             _ => true,

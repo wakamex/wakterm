@@ -16,6 +16,8 @@ Initial targets:
 - Devin
 - Muse
 - Grok
+- Qwen Code
+- Pi
 - endchat
 
 This is a tab bar feature, not a tab title string feature.
@@ -196,6 +198,8 @@ not the final asset.
 The endchat icon, a line standing on a wall, comes from endchat itself: its `assets/icon/make_icon.py` writes the polygon on the same 120-unit grid, with the SVG it is drawn from.
 
 The Grok icon is the mark in docs.x.ai's `icon.svg`, two paths whose curves are drawn as short lines on the 120-unit grid.
+
+The Qwen Code icon is the mark in its repository's `packages/desktop/bootstrap/qwen-code-logo.svg`, three paths drawn the same way. The Pi icon is the mark in its repository's `apps/roam-mac/App/AppIcon.icon/Assets/pi-logo.svg`, blocks on a grid of four by four squares, in one color instead of three; the square inside the P is a hole.
 
 The Agy, ZCode, Devin and Muse icons were traced from the official monochrome mark with [vtracer](https://github.com/visioncortex/vtracer) (`cargo install vtracer`):
 
@@ -420,7 +424,7 @@ Use the existing GUI image/sprite atlas infrastructure.
 
 ## Done When
 
-- Tabs with active Agy/Claude/Codex/Gemini/OpenCode/ZCode/Devin/Grok/Muse/endchat panes show a small icon beside
+- Tabs with active Agy/Claude/Codex/Gemini/OpenCode/ZCode/Devin/Grok/Muse/Qwen Code/Pi/endchat panes show a small icon beside
   the title in the fancy tab bar.
 - Switching panes in a split tab updates the icon correctly.
 - Reconnect/attach restores icons correctly.

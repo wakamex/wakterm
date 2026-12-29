@@ -157,6 +157,8 @@ enum ProviderCursor {
     Devin(crate::harness::devin::Cursor),
     Muse(JsonlCursor),
     Grok(crate::harness::grok::Cursor),
+    Qwen(crate::harness::qwen::Cursor),
+    Pi(crate::harness::pi::Cursor),
 }
 
 impl ProviderCursor {
@@ -169,7 +171,7 @@ impl ProviderCursor {
             Self::Gemini(cursor) => &cursor.source_id,
             Self::Opencode(cursor) => &cursor.source_id,
             Self::Devin(cursor) => &cursor.source_id,
-            Self::Grok(cursor) => &cursor.source_id,
+            Self::Grok(cursor) | Self::Qwen(cursor) | Self::Pi(cursor) => &cursor.source_id,
         }
     }
 
@@ -179,7 +181,9 @@ impl ProviderCursor {
         let (turn, open) = match self {
             Self::Agy(cursor) => (&cursor.current_turn_id, cursor.turn_open),
             Self::Devin(cursor) => (&cursor.current_turn_id, cursor.turn_open),
-            Self::Grok(cursor) => (&cursor.current_turn_id, cursor.turn_open),
+            Self::Grok(cursor) | Self::Qwen(cursor) | Self::Pi(cursor) => {
+                (&cursor.current_turn_id, cursor.turn_open)
+            }
             _ => return None,
         };
         turn.as_deref().filter(|_| open)
@@ -652,6 +656,7 @@ impl AgentEventStore {
                     state.cursor.clone(),
                     metadata,
                     entered_session_at,
+                    &runtime.pane_reports,
                 ) {
                     Ok(mut projected) => {
                         // A session followed for the first time is read from
@@ -2167,6 +2172,7 @@ fn project_provider_events(
     cursor: Option<ProviderCursor>,
     metadata: &AgentMetadata,
     entered_session_at: Option<DateTime<Utc>>,
+    reports: &crate::agent::PaneReports,
 ) -> anyhow::Result<ProjectedEvents> {
     match harness {
         AgentHarness::Agy => {
@@ -2209,6 +2215,44 @@ fn project_provider_events(
                 crate::harness::grok::project(session_path, cursor, entered_session_at, started)?;
             Ok(ProjectedEvents {
                 cursor: ProviderCursor::Grok(cursor),
+                events,
+            })
+        }
+        AgentHarness::Qwen => {
+            let cursor = match cursor {
+                Some(ProviderCursor::Qwen(cursor)) => Some(cursor),
+                _ => None,
+            };
+            let started =
+                crate::agent::process_started_at(metadata.adopted_pid, metadata.adopted_start_time);
+            let (cursor, events) = crate::harness::qwen::project(
+                session_path,
+                cursor,
+                entered_session_at,
+                started,
+                reports,
+            )?;
+            Ok(ProjectedEvents {
+                cursor: ProviderCursor::Qwen(cursor),
+                events,
+            })
+        }
+        AgentHarness::Pi => {
+            let cursor = match cursor {
+                Some(ProviderCursor::Pi(cursor)) => Some(cursor),
+                _ => None,
+            };
+            let started =
+                crate::agent::process_started_at(metadata.adopted_pid, metadata.adopted_start_time);
+            let (cursor, events) = crate::harness::pi::project(
+                session_path,
+                cursor,
+                entered_session_at,
+                started,
+                reports,
+            )?;
+            Ok(ProjectedEvents {
+                cursor: ProviderCursor::Pi(cursor),
                 events,
             })
         }

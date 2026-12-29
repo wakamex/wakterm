@@ -785,7 +785,14 @@ impl<'a> Performer<'a> {
                         self.writer.write_all(QUERY_ANSWER).ok();
                         self.writer.flush().ok();
                     }
-                    Some(ProgramStatusSequence::Report(status)) => {
+                    Some(ProgramStatusSequence::Report(mut status)) => {
+                        status.since = self
+                            .program_status
+                            .as_ref()
+                            .filter(|current| {
+                                current.state == status.state && current.kind == status.kind
+                            })
+                            .map_or(Some(std::time::SystemTime::now()), |current| current.since);
                         self.program_status = Some(status);
                     }
                     Some(ProgramStatusSequence::Cleared) => self.program_status = None,

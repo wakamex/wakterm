@@ -253,12 +253,14 @@ pub const HARNESS_ICON_AGY: char = '\u{e004}';
 pub const TAB_HIDDEN_ICON: char = '\u{e005}';
 pub const HARNESS_ICON_ZCODE: char = '\u{e006}';
 pub const HARNESS_ICON_DEVIN: char = '\u{e007}';
-/// The stacked icons and Muse's, endchat's and Grok's icons sit in U+E3E4 to U+E5F9,
-/// which no Nerd Fonts icon uses, so they cannot replace an icon in
-/// terminal text.
+/// The stacked icons and Muse's, endchat's, Grok's, Qwen Code's and Pi's icons
+/// sit in U+E3E4 to U+E5F9, which no Nerd Fonts icon uses, so they cannot
+/// replace an icon in terminal text.
 pub const HARNESS_ICON_MUSE: char = '\u{e5e4}';
 pub const HARNESS_ICON_ENDCHAT: char = '\u{e5e5}';
 pub const HARNESS_ICON_GROK: char = '\u{e5e6}';
+pub const HARNESS_ICON_QWEN: char = '\u{e5e7}';
+pub const HARNESS_ICON_PI: char = '\u{e5e8}';
 /// A tab's harness icons are drawn overlapping in one glyph, three cells
 /// wide. Each set of icons gets a code point in U+E3E5 to U+E5E3 the first
 /// time this process shows it, so the range holds the sets in use rather
@@ -939,6 +941,376 @@ pub const HARNESS_ICON_GROK_POLY: &[Poly] = &[Poly {
         PolyCommand::LineTo(
             BlockCoord::SquareFrac(4, 120),
             BlockCoord::SquareFrac(116, 120),
+        ),
+        PolyCommand::Close,
+    ],
+    intensity: BlockAlpha::Full,
+    style: PolyStyle::Fill,
+}];
+
+/// Qwen Code's mark, from `packages/desktop/bootstrap/qwen-code-logo.svg` in
+/// its repository, whose curves are drawn here as short lines on the 120-unit
+/// grid (docs/tab-bar-agent-icons.md).
+pub const HARNESS_ICON_QWEN_POLY: &[Poly] = &[Poly {
+    path: &[
+        PolyCommand::MoveTo(
+            BlockCoord::SquareFrac(69, 120),
+            BlockCoord::SquareFrac(19, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(69, 120),
+            BlockCoord::SquareFrac(16, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(68, 120),
+            BlockCoord::SquareFrac(15, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(65, 120),
+            BlockCoord::SquareFrac(9, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(63, 120),
+            BlockCoord::SquareFrac(8, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(61, 120),
+            BlockCoord::SquareFrac(6, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(50, 120),
+            BlockCoord::SquareFrac(6, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(48, 120),
+            BlockCoord::SquareFrac(8, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(46, 120),
+            BlockCoord::SquareFrac(9, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(35, 120),
+            BlockCoord::SquareFrac(28, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(35, 120),
+            BlockCoord::SquareFrac(35, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(39, 120),
+            BlockCoord::SquareFrac(41, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(40, 120),
+            BlockCoord::SquareFrac(43, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(42, 120),
+            BlockCoord::SquareFrac(44, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(98, 120),
+            BlockCoord::SquareFrac(44, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(100, 120),
+            BlockCoord::SquareFrac(43, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(101, 120),
+            BlockCoord::SquareFrac(41, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(105, 120),
+            BlockCoord::SquareFrac(35, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(106, 120),
+            BlockCoord::SquareFrac(33, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(106, 120),
+            BlockCoord::SquareFrac(30, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(105, 120),
+            BlockCoord::SquareFrac(28, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(101, 120),
+            BlockCoord::SquareFrac(22, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(100, 120),
+            BlockCoord::SquareFrac(20, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(98, 120),
+            BlockCoord::SquareFrac(19, 120),
+        ),
+        PolyCommand::Close,
+        PolyCommand::MoveTo(
+            BlockCoord::SquareFrac(8, 120),
+            BlockCoord::SquareFrac(51, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(21, 120),
+            BlockCoord::SquareFrac(74, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(19, 120),
+            BlockCoord::SquareFrac(76, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(15, 120),
+            BlockCoord::SquareFrac(82, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(14, 120),
+            BlockCoord::SquareFrac(84, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(14, 120),
+            BlockCoord::SquareFrac(87, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(15, 120),
+            BlockCoord::SquareFrac(89, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(19, 120),
+            BlockCoord::SquareFrac(95, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(20, 120),
+            BlockCoord::SquareFrac(97, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(22, 120),
+            BlockCoord::SquareFrac(98, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(48, 120),
+            BlockCoord::SquareFrac(98, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(50, 120),
+            BlockCoord::SquareFrac(97, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(52, 120),
+            BlockCoord::SquareFrac(95, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(56, 120),
+            BlockCoord::SquareFrac(87, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(56, 120),
+            BlockCoord::SquareFrac(84, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(55, 120),
+            BlockCoord::SquareFrac(82, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(30, 120),
+            BlockCoord::SquareFrac(38, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(28, 120),
+            BlockCoord::SquareFrac(36, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(26, 120),
+            BlockCoord::SquareFrac(35, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(15, 120),
+            BlockCoord::SquareFrac(35, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(13, 120),
+            BlockCoord::SquareFrac(36, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(11, 120),
+            BlockCoord::SquareFrac(38, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(7, 120),
+            BlockCoord::SquareFrac(46, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(7, 120),
+            BlockCoord::SquareFrac(48, 120),
+        ),
+        PolyCommand::Close,
+        PolyCommand::MoveTo(
+            BlockCoord::SquareFrac(79, 120),
+            BlockCoord::SquareFrac(111, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(93, 120),
+            BlockCoord::SquareFrac(88, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(95, 120),
+            BlockCoord::SquareFrac(88, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(96, 120),
+            BlockCoord::SquareFrac(89, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(103, 120),
+            BlockCoord::SquareFrac(89, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(107, 120),
+            BlockCoord::SquareFrac(87, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(109, 120),
+            BlockCoord::SquareFrac(85, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(113, 120),
+            BlockCoord::SquareFrac(77, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(113, 120),
+            BlockCoord::SquareFrac(75, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(112, 120),
+            BlockCoord::SquareFrac(73, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(101, 120),
+            BlockCoord::SquareFrac(54, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(100, 120),
+            BlockCoord::SquareFrac(52, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(96, 120),
+            BlockCoord::SquareFrac(50, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(89, 120),
+            BlockCoord::SquareFrac(50, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(86, 120),
+            BlockCoord::SquareFrac(51, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(84, 120),
+            BlockCoord::SquareFrac(52, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(83, 120),
+            BlockCoord::SquareFrac(54, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(57, 120),
+            BlockCoord::SquareFrac(98, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(57, 120),
+            BlockCoord::SquareFrac(105, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(61, 120),
+            BlockCoord::SquareFrac(111, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(64, 120),
+            BlockCoord::SquareFrac(114, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(76, 120),
+            BlockCoord::SquareFrac(114, 120),
+        ),
+        PolyCommand::Close,
+    ],
+    intensity: BlockAlpha::Full,
+    style: PolyStyle::Fill,
+}];
+
+/// Pi's mark, from `apps/roam-mac/App/AppIcon.icon/Assets/pi-logo.svg` in its
+/// repository, in one color. The square in the P is a hole, so it winds the
+/// other way.
+pub const HARNESS_ICON_PI_POLY: &[Poly] = &[Poly {
+    path: &[
+        PolyCommand::MoveTo(
+            BlockCoord::SquareFrac(10, 120),
+            BlockCoord::SquareFrac(10, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(85, 120),
+            BlockCoord::SquareFrac(10, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(85, 120),
+            BlockCoord::SquareFrac(60, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(60, 120),
+            BlockCoord::SquareFrac(60, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(60, 120),
+            BlockCoord::SquareFrac(85, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(35, 120),
+            BlockCoord::SquareFrac(85, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(35, 120),
+            BlockCoord::SquareFrac(110, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(10, 120),
+            BlockCoord::SquareFrac(110, 120),
+        ),
+        PolyCommand::Close,
+        PolyCommand::MoveTo(
+            BlockCoord::SquareFrac(35, 120),
+            BlockCoord::SquareFrac(35, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(35, 120),
+            BlockCoord::SquareFrac(60, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(60, 120),
+            BlockCoord::SquareFrac(60, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(60, 120),
+            BlockCoord::SquareFrac(35, 120),
+        ),
+        PolyCommand::Close,
+        PolyCommand::MoveTo(
+            BlockCoord::SquareFrac(85, 120),
+            BlockCoord::SquareFrac(60, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(110, 120),
+            BlockCoord::SquareFrac(60, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(110, 120),
+            BlockCoord::SquareFrac(110, 120),
+        ),
+        PolyCommand::LineTo(
+            BlockCoord::SquareFrac(85, 120),
+            BlockCoord::SquareFrac(110, 120),
         ),
         PolyCommand::Close,
     ],
@@ -3139,6 +3511,8 @@ impl BlockKey {
             x if x == HARNESS_ICON_MUSE as u32 => Self::Poly(HARNESS_ICON_MUSE_POLY),
             x if x == HARNESS_ICON_ENDCHAT as u32 => Self::Poly(HARNESS_ICON_ENDCHAT_POLY),
             x if x == HARNESS_ICON_GROK as u32 => Self::Poly(HARNESS_ICON_GROK_POLY),
+            x if x == HARNESS_ICON_QWEN as u32 => Self::Poly(HARNESS_ICON_QWEN_POLY),
+            x if x == HARNESS_ICON_PI as u32 => Self::Poly(HARNESS_ICON_PI_POLY),
             x if x == TAB_HIDDEN_ICON as u32 => Self::Poly(TAB_HIDDEN_ICON_POLY),
             // [─] BOX DRAWINGS LIGHT HORIZONTAL
             0x2500 => Self::Poly(&[Poly {
@@ -8583,6 +8957,14 @@ mod test {
         assert_eq!(
             BlockKey::from_char(HARNESS_ICON_GROK),
             Some(BlockKey::Poly(HARNESS_ICON_GROK_POLY))
+        );
+        assert_eq!(
+            BlockKey::from_char(HARNESS_ICON_QWEN),
+            Some(BlockKey::Poly(HARNESS_ICON_QWEN_POLY))
+        );
+        assert_eq!(
+            BlockKey::from_char(HARNESS_ICON_PI),
+            Some(BlockKey::Poly(HARNESS_ICON_PI_POLY))
         );
         // Each set of icons keeps its glyph, in the range no Nerd Fonts icon
         // uses, and a glyph draws the set it was given.

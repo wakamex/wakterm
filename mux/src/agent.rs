@@ -76,6 +76,10 @@ pub enum AgentHarness {
     Endchat,
     /// xAI's Grok Build CLI, from version 2.0.
     Grok,
+    /// Alibaba's Qwen Code CLI.
+    Qwen,
+    /// Earendil's Pi coding agent.
+    Pi,
 }
 
 /// How an agent of a harness is restored after a mux restart.
@@ -104,9 +108,9 @@ pub struct HarnessSpec {
     /// Whether any word of a command naming one of its programs makes the
     /// command this harness's, rather than only the program it runs.
     pub any_command_word: bool,
-    /// Programs it runs under, whose name a foreground process may show
-    /// instead of its own.
-    pub wrapper_programs: &'static [&'static str],
+    /// Whether it is a script, whose foreground process may show the name of
+    /// the runtime it runs under, such as Node.js, instead of its own.
+    pub is_script: bool,
     /// Prefixes of the pane titles it sets.
     pub title_prefixes: &'static [&'static str],
     pub restore: HarnessRestore,
@@ -122,7 +126,7 @@ impl HarnessSpec {
             launch_cmd: name,
             programs,
             any_command_word: false,
-            wrapper_programs: &[],
+            is_script: false,
             title_prefixes: &[],
             restore: HarnessRestore::NativeResume,
             turns_survive_mux_restart: false,
@@ -152,7 +156,7 @@ const CODEX: HarnessSpec = HarnessSpec {
     )
 };
 const GEMINI: HarnessSpec = HarnessSpec {
-    wrapper_programs: &["node", "node.exe", "bun", "bun.exe"],
+    is_script: true,
     title_prefixes: &["\u{25c7} ", "\u{25c6} "],
     ..HarnessSpec::new("gemini", &["gemini", "gemini.exe", "gemini.js"])
 };
@@ -164,6 +168,16 @@ const ZCODE: HarnessSpec = HarnessSpec::new("zcode", &["zcode", "zcode.cjs"]);
 const DEVIN: HarnessSpec = HarnessSpec::new("devin", &["devin"]);
 const MUSE: HarnessSpec = HarnessSpec::new("muse", &["muse"]);
 const GROK: HarnessSpec = HarnessSpec::new("grok", &["grok", "grok.exe"]);
+const QWEN: HarnessSpec = HarnessSpec {
+    is_script: true,
+    title_prefixes: &["qwen - "],
+    ..HarnessSpec::new("qwen", &["qwen", "qwen.exe", "qwen.cmd"])
+};
+const PI: HarnessSpec = HarnessSpec {
+    is_script: true,
+    title_prefixes: &["\u{3c0} - "],
+    ..HarnessSpec::new("pi", &["pi", "pi.exe", "pi.cmd"])
+};
 const ENDCHAT: HarnessSpec = HarnessSpec {
     turns_survive_mux_restart: true,
     ..HarnessSpec::new("endchat", &["endchat"])
@@ -171,7 +185,7 @@ const ENDCHAT: HarnessSpec = HarnessSpec {
 
 impl AgentHarness {
     /// Every harness Wakterm supports.
-    pub const KNOWN: [AgentHarness; 10] = [
+    pub const KNOWN: [AgentHarness; 12] = [
         AgentHarness::Agy,
         AgentHarness::Claude,
         AgentHarness::Codex,
@@ -182,6 +196,8 @@ impl AgentHarness {
         AgentHarness::Muse,
         AgentHarness::Endchat,
         AgentHarness::Grok,
+        AgentHarness::Qwen,
+        AgentHarness::Pi,
     ];
 
     /// This harness's facts, or None for an unknown program.
@@ -198,6 +214,8 @@ impl AgentHarness {
             AgentHarness::Muse => &MUSE,
             AgentHarness::Endchat => &ENDCHAT,
             AgentHarness::Grok => &GROK,
+            AgentHarness::Qwen => &QWEN,
+            AgentHarness::Pi => &PI,
         })
     }
 
@@ -329,6 +347,28 @@ pub struct AgentRuntimeSnapshot {
     pub observer_started_at: Option<DateTime<Utc>>,
     #[serde(skip, default)]
     pub last_harness_refresh_at: Option<DateTime<Utc>>,
+    /// What the pane's program reported of itself, as of this snapshot.
+    #[serde(skip, default)]
+    pub pane_reports: PaneReports,
+}
+
+/// What a pane's program reports of itself with escape sequences.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PaneReports {
+    /// Its state, reported with OSC 7501.
+    pub status: Option<wakterm_term::program_status::ProgramStatus>,
+    /// The session it shows, from the agent's own process, reported with
+    /// OSC 7577.
+    pub resume: Option<crate::terminal_resume::ResumeReport>,
+}
+
+impl PaneReports {
+    /// Whether the program says it runs no turn.
+    pub(crate) fn shows_idle(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|status| matches!(status.state.as_str(), "idle" | "done" | "error"))
+    }
 }
 
 /// A Claude conversation that a pane shows while Claude's daemon runs it.
@@ -369,6 +409,7 @@ impl AgentRuntimeSnapshot {
             background_job: None,
             observer_started_at: None,
             last_harness_refresh_at: None,
+            pane_reports: PaneReports::default(),
         }
     }
 }
@@ -499,7 +540,7 @@ fn launched_program(command: &str) -> Option<&str> {
         .split_whitespace()
         .skip_while(|word| file_name(word) == "env" || word.contains('='));
     let program = file_name(words.next()?);
-    if matches!(program, "node" | "node.exe" | "bun" | "bun.exe" | "deno") {
+    if is_script_runtime(program) {
         return words.find(|word| !word.starts_with('-')).map(file_name);
     }
     Some(program)
@@ -518,6 +559,12 @@ fn infer_harness_from_process_info(process: &LocalProcessInfo) -> AgentHarness {
 }
 
 fn format_process_command(process: &LocalProcessInfo) -> Option<String> {
+    // A program that renames its process, as Pi does, leaves empty words
+    // where its arguments were.
+    let renamed = process.argv.len() > 1 && process.argv[1..].iter().all(String::is_empty);
+    if renamed && !process.argv[0].is_empty() {
+        return Some(shell_words::quote(&process.argv[0]).to_string());
+    }
     if !process.argv.is_empty() {
         return Some(
             process
@@ -641,7 +688,16 @@ pub fn detect_harness_process<'a>(
     })
 }
 
-fn is_harness_tui_program(harness: &AgentHarness, value: &str) -> bool {
+/// Whether a program runs the script its first argument names. Some systems,
+/// such as Fedora, name Node.js with its version, as in `node-22`.
+fn is_script_runtime(program: &str) -> bool {
+    matches!(program, "node" | "node.exe" | "bun" | "bun.exe" | "deno")
+        || program
+            .strip_prefix("node-")
+            .is_some_and(|version| version.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+pub(crate) fn is_harness_tui_program(harness: &AgentHarness, value: &str) -> bool {
     let Some(spec) = harness.spec() else {
         return false;
     };
@@ -662,7 +718,7 @@ pub(crate) fn is_harness_tui_process(harness: &AgentHarness, process: &LocalProc
             .executable
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| matches!(name, "node" | "node.exe" | "bun" | "bun.exe" | "deno"))
+            .is_some_and(is_script_runtime)
             && process
                 .argv
                 .get(1)
@@ -1375,6 +1431,8 @@ pub(crate) fn remove_native_resume_selector(
         AgentHarness::Devin => normalize_devin_argv(argv),
         AgentHarness::Muse => normalize_muse_argv(argv),
         AgentHarness::Grok => normalize_grok_argv(argv),
+        AgentHarness::Qwen => crate::harness::qwen::normalize_argv(argv),
+        AgentHarness::Pi => crate::harness::pi::normalize_argv(argv),
         AgentHarness::Gemini => normalize_gemini_argv(argv),
         AgentHarness::Endchat | AgentHarness::Unknown => return false,
     }
@@ -1454,14 +1512,10 @@ fn harness_process_is_compatible(
         return true;
     }
 
-    // A harness that runs under a wrapper, such as Gemini under node, can
-    // show the wrapper's name as its foreground process.
-    let wrappers = configured_harness
-        .spec()
-        .map_or(&[][..], |spec| spec.wrapper_programs);
-    foreground_process_name
-        .and_then(|name| Path::new(name).file_name().and_then(|name| name.to_str()))
-        .is_some_and(|name| wrappers.contains(&name.to_ascii_lowercase().as_str()))
+    configured_harness.spec().is_some_and(|spec| spec.is_script)
+        && foreground_process_name
+            .and_then(|name| Path::new(name).file_name().and_then(|name| name.to_str()))
+            .is_some_and(|name| is_script_runtime(&name.to_ascii_lowercase()))
 }
 
 pub(crate) fn registered_harness_process<'a>(
@@ -1655,8 +1709,11 @@ pub(crate) fn stop_hint(harness: &AgentHarness) -> Option<&'static str> {
         | AgentHarness::Codex
         | AgentHarness::Devin
         | AgentHarness::Muse
-        | AgentHarness::Opencode => Some("interrupt"),
-        AgentHarness::Agy | AgentHarness::Gemini | AgentHarness::Grok => Some("cancel"),
+        | AgentHarness::Opencode
+        | AgentHarness::Pi => Some("interrupt"),
+        AgentHarness::Agy | AgentHarness::Gemini | AgentHarness::Grok | AgentHarness::Qwen => {
+            Some("cancel")
+        }
         _ => None,
     }
 }
@@ -1803,6 +1860,16 @@ pub fn input_box_blocked(
         // Muse queues a message sent during a turn and hands it to the turn.
         AgentHarness::Muse => match crate::harness::muse::input_box(lines) {
             None => Some("Muse's input box is not on screen"),
+            Some(text) if !text.is_empty() => Some("the input box holds text the user is typing"),
+            Some(_) => None,
+        },
+        AgentHarness::Qwen => match crate::harness::qwen::input_box(lines) {
+            None => Some("Qwen Code's input box is not on screen or not in its usual mode"),
+            Some(text) if !text.is_empty() => Some("the input box holds text the user is typing"),
+            Some(_) => None,
+        },
+        AgentHarness::Pi => match crate::harness::pi::input_box(lines) {
+            None => Some("Pi's input box is not on screen"),
             Some(text) if !text.is_empty() => Some("the input box holds text the user is typing"),
             Some(_) => None,
         },
@@ -2166,6 +2233,23 @@ pub(crate) fn refresh_runtime_from_harness_with_expected_session(
                 .or_else(|| crate::harness::grok::named_session(&metadata.launch_cmd))
                 .as_deref(),
         ),
+        AgentHarness::Qwen | AgentHarness::Pi => {
+            let observe = match observing_harness {
+                AgentHarness::Qwen => crate::harness::qwen::observe,
+                _ => crate::harness::pi::observe,
+            };
+            observe(
+                cwd,
+                metadata.adopted_pid,
+                metadata.adopted_start_time,
+                &metadata.launch_cmd,
+                runtime.session_path.as_deref(),
+                expected_session
+                    .filter(|expected| expected.harness == observing_harness)
+                    .map(|expected| expected.session_id.as_str()),
+                &runtime.pane_reports,
+            )
+        }
         AgentHarness::Devin => crate::harness::devin::observe(
             cwd,
             runtime.session_path.as_deref(),
@@ -2338,6 +2422,8 @@ pub fn pending_observer_detail(
         AgentHarness::Muse => Some("muse session has not appeared yet".to_string()),
         AgentHarness::Endchat => Some("the endchat profile has no state yet".to_string()),
         AgentHarness::Grok => Some("grok session has not appeared yet".to_string()),
+        AgentHarness::Qwen => Some("qwen session has not appeared yet".to_string()),
+        AgentHarness::Pi => Some("pi session has not appeared yet".to_string()),
         AgentHarness::Unknown => None,
     }
 }
@@ -2357,6 +2443,20 @@ pub(crate) struct HarnessObservation {
 }
 
 impl HarnessObservation {
+    /// An agent that has no turn yet and waits for its first input.
+    pub(crate) fn waiting_for_input() -> Self {
+        Self {
+            session_path: None,
+            progress_summary: None,
+            harness_mode: None,
+            turn_phase: Some("idle".to_string()),
+            updated_at: None,
+            turn_state: AgentTurnState::WaitingOnUser,
+            last_turn_completed_at: None,
+            observed_turn: None,
+        }
+    }
+
     /// Falls back to the session file's modification time when the reader
     /// found no more specific progress time.
     pub(crate) fn from_details(
@@ -2698,6 +2798,8 @@ pub fn records_input_events(harness: &AgentHarness) -> bool {
             | AgentHarness::Devin
             | AgentHarness::Muse
             | AgentHarness::Grok
+            | AgentHarness::Qwen
+            | AgentHarness::Pi
     )
 }
 
@@ -3963,6 +4065,7 @@ pub fn native_resume_command(
             | AgentHarness::Gemini
             | AgentHarness::Muse
             | AgentHarness::Grok
+            | AgentHarness::Qwen
     ) {
         anyhow::ensure!(
             is_uuid(session_id.trim()),
@@ -3988,6 +4091,12 @@ pub fn native_resume_command(
             "devin restore requires an exact session ID"
         );
     }
+    if harness == &AgentHarness::Pi {
+        anyhow::ensure!(
+            crate::harness::pi::is_session_id(session_id.trim()),
+            "pi restore requires an exact session ID"
+        );
+    }
     let mut argv = shell_words::split(launch_cmd).context("parsing agent launch command")?;
     anyhow::ensure!(!argv.is_empty(), "agent launch command must not be empty");
     anyhow::ensure!(
@@ -4003,12 +4112,13 @@ pub fn native_resume_command(
     argv.push(
         match harness {
             AgentHarness::Agy => "--conversation",
-            AgentHarness::Opencode => "--session",
+            AgentHarness::Opencode | AgentHarness::Pi => "--session",
             AgentHarness::Claude
             | AgentHarness::Gemini
             | AgentHarness::Zcode
             | AgentHarness::Devin
-            | AgentHarness::Grok => "--resume",
+            | AgentHarness::Grok
+            | AgentHarness::Qwen => "--resume",
             AgentHarness::Codex | AgentHarness::Muse => "resume",
             _ => unreachable!(),
         }
@@ -4074,6 +4184,11 @@ pub(crate) fn agent_observer_watch_roots(harness: &AgentHarness, cwd: &str) -> V
         }
         AgentHarness::Grok => crate::harness::grok::home_for(None)
             .map(|home| vec![crate::harness::grok::sessions_dir(&home)]),
+        AgentHarness::Qwen => crate::harness::qwen::home_for(None)
+            .map(|home| vec![home.join("projects"), home.join("sessions")]),
+        AgentHarness::Pi => {
+            crate::harness::pi::agent_dir_for(None).map(|dir| vec![dir.join("sessions")])
+        }
         // Profiles named with a `/` live elsewhere and are read when the
         // observer polls.
         AgentHarness::Endchat => home_dir().map(|home| vec![home.join(".endchat")]),
@@ -4119,7 +4234,9 @@ pub(crate) fn agent_observer_artifact_paths(
         | AgentHarness::Claude
         | AgentHarness::Codex
         | AgentHarness::Gemini
-        | AgentHarness::Muse => vec![PathBuf::from(session_path)],
+        | AgentHarness::Muse
+        | AgentHarness::Qwen
+        | AgentHarness::Pi => vec![PathBuf::from(session_path)],
         AgentHarness::Unknown => vec![],
     }
 }
@@ -4244,6 +4361,8 @@ pub fn restorable_session_id(
             .filter(|session_id| is_opencode_session_id(session_id))),
         AgentHarness::Muse => Ok(crate::harness::muse::session_id_of(path)),
         AgentHarness::Grok => Ok(crate::harness::grok::session_id_of(path)),
+        AgentHarness::Qwen => Ok(crate::harness::qwen::session_id_of(path)),
+        AgentHarness::Pi => Ok(crate::harness::pi::session_id_of(path)),
         AgentHarness::Gemini => {
             Ok(crate::harness::gemini::session_id_of(path).filter(|id| is_uuid(id)))
         }
@@ -6100,6 +6219,8 @@ mod test {
             AgentHarness::Muse => 7,
             AgentHarness::Endchat => 8,
             AgentHarness::Grok => 9,
+            AgentHarness::Qwen => 10,
+            AgentHarness::Pi => 11,
             AgentHarness::Unknown => unreachable!(),
         };
         let mut names = std::collections::HashSet::new();
@@ -8160,7 +8281,7 @@ mod test {
     }
 
     /// `harnesses.toml` from [agent-spec-sheet](https://github.com/wakamex/agent-spec-sheet)
-    /// at commit d72c554, byte for byte. Replace it with a newer commit's copy when the
+    /// at commit 78d4ff3, byte for byte. Replace it with a newer commit's copy when the
     /// spec changes; this test then fails until Wakterm's path resolvers agree.
     #[cfg(target_os = "linux")]
     const HARNESS_SPEC: &str = include_str!("../tests/harnesses.toml");
@@ -8174,7 +8295,7 @@ mod test {
         let spec: toml::Table = HARNESS_SPEC.parse().unwrap();
         // Each harness Wakterm reads, under its key in the spec, and the
         // location Wakterm reads for a harness process.
-        let resolvers: [(&str, fn(Option<u32>) -> Option<PathBuf>); 10] = [
+        let resolvers: [(&str, fn(Option<u32>) -> Option<PathBuf>); 12] = [
             ("agy", |_| crate::harness::agy::root()),
             ("claude", claude_sessions_root_for),
             ("codex", codex_sessions_root_for),
@@ -8187,6 +8308,8 @@ mod test {
             ("grok", crate::harness::grok::home_for),
             ("muse", crate::harness::muse::data_dir_for),
             ("opencode", crate::harness::opencode::db_path),
+            ("pi", crate::harness::pi::agent_dir_for),
+            ("qwen", crate::harness::qwen::home_for),
             ("zcode", |_| zcode_db_path()),
         ];
         let read_by_wakterm: std::collections::BTreeSet<&str> = spec
@@ -11981,6 +12104,57 @@ mod test {
             restorable_session_id(&AgentHarness::Opencode, Path::new(&url)).unwrap(),
             Some(session.to_string())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn qwen_and_pi_are_detected_as_they_run() {
+        let node = |argv: &[&str], name: &str| LocalProcessInfo {
+            pid: 7,
+            ppid: 1,
+            name: name.to_string(),
+            executable: PathBuf::from("/usr/bin/node-22"),
+            argv: argv.iter().map(|arg| arg.to_string()).collect(),
+            cwd: PathBuf::from("/tmp"),
+            status: procinfo::LocalProcessStatus::Run,
+            start_time: 1,
+            process_group: 7,
+            controlling_tty: Some(1),
+            children: Default::default(),
+        };
+        let detected = |process: &LocalProcessInfo| {
+            let matched = detect_harness_process(Some(process), Some("node")).unwrap();
+            (matched.harness, matched.launch_cmd)
+        };
+        let qwen = node(
+            &["node", "/home/me/.local/bin/qwen", "--yolo"],
+            "node-MainThread",
+        );
+        assert_eq!(
+            detected(&qwen),
+            (
+                AgentHarness::Qwen,
+                "node /home/me/.local/bin/qwen --yolo".to_string()
+            )
+        );
+        // Under the shell that starts a restored agent.
+        let shell = LocalProcessInfo {
+            pid: 1,
+            name: "wsh".to_string(),
+            executable: PathBuf::from("/usr/bin/wsh"),
+            argv: vec!["wsh".to_string()],
+            children: [(7, qwen.clone())].into(),
+            ..qwen.clone()
+        };
+        assert_eq!(detected(&shell).0, AgentHarness::Qwen);
+        // Pi names its process, which blanks the rest of its command line.
+        assert_eq!(
+            detected(&node(&["pi", "", "", ""], "pi")),
+            (AgentHarness::Pi, "pi".to_string())
+        );
+        assert_eq!(infer_harness("Qwen - wakterm", None), AgentHarness::Qwen);
+        assert_eq!(infer_harness("\u{3c0} - wakterm", None), AgentHarness::Pi);
+        assert_eq!(infer_harness("pip install pi", None), AgentHarness::Unknown);
     }
 
     #[test]

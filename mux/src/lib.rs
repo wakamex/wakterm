@@ -2050,11 +2050,34 @@ impl Mux {
     /// The thread the pane's program `pid` reports it shows with OSC 7577,
     /// when the report verifies with the pane's token and came from `pid`.
     pub fn reported_thread(&self, pane_id: PaneId, pid: u32) -> Option<String> {
+        self.reported_resume(pane_id, pid)?
+            .thread()
+            .map(str::to_string)
+    }
+
+    /// The pane's OSC 7577 report, when it verifies with the pane's token
+    /// and came from its program `pid`.
+    fn reported_resume(&self, pane_id: PaneId, pid: u32) -> Option<terminal_resume::ResumeReport> {
         let token = self.resume_tokens.read().get(&pane_id).cloned()?;
         let payload = self.get_pane(pane_id)?.resume_report()?;
-        terminal_resume::verify(&payload, &token)
-            .filter(|report| report.pid == pid)
-            .and_then(|report| report.thread().map(str::to_string))
+        terminal_resume::verify(&payload, &token).filter(|report| report.pid == pid)
+    }
+
+    /// What the pane's program reports of itself, with the session its
+    /// process `pid` shows.
+    pub(crate) fn pane_reports(&self, pane_id: PaneId, pid: Option<u32>) -> agent::PaneReports {
+        agent::PaneReports {
+            status: self
+                .get_pane(pane_id)
+                .and_then(|pane| pane.program_status()),
+            resume: pid.and_then(|pid| self.reported_resume(pane_id, pid)),
+        }
+    }
+
+    /// The command that starts the Pi in the pane again. Pi's own report has
+    /// it, since its process does not show its arguments.
+    fn reported_pi_command(&self, pane_id: PaneId, pid: Option<u32>) -> Option<String> {
+        harness::pi::launch_command(&self.reported_resume(pane_id, pid?)?)
     }
 
     pub fn prepare_codex_app_server_launch(
@@ -2527,7 +2550,21 @@ impl Mux {
             .ok()
             .flatten()?;
         let mut restored_metadata = (*metadata).clone();
-        if let Some(launch_cmd) = self
+        if harness == AgentHarness::Pi {
+            // Pi resumes a session only in the folder it belongs to, which
+            // is another than the pane's for one opened by its path.
+            if let Some(report) = metadata
+                .adopted_pid
+                .and_then(|pid| self.reported_resume(pane_id, pid))
+            {
+                if let Some(launch_cmd) = harness::pi::launch_command(&report) {
+                    restored_metadata.launch_cmd = launch_cmd;
+                }
+                if let Some(cwd) = report.cwd {
+                    restored_metadata.declared_cwd = cwd;
+                }
+            }
+        } else if let Some(launch_cmd) = self
             .get_pane(pane_id)
             .and_then(|pane| pane.get_foreground_process_info(CachePolicy::AllowStale))
             .as_ref()
@@ -3512,9 +3549,15 @@ impl Mux {
             return None;
         };
 
-        let Some(launch_cmd) = process_match
-            .as_ref()
-            .map(|matched| matched.launch_cmd.clone())
+        let reported_command = (harness == AgentHarness::Pi)
+            .then(|| self.reported_pi_command(pane_id, selected_process.map(|p| p.pid)))
+            .flatten();
+        let Some(launch_cmd) = reported_command
+            .or_else(|| {
+                process_match
+                    .as_ref()
+                    .map(|matched| matched.launch_cmd.clone())
+            })
             .or_else(|| default_launch_cmd_for_harness(&harness).map(str::to_string))
         else {
             self.clear_detected_agent_info(pane_id);
@@ -3885,7 +3928,7 @@ impl Mux {
     /// is a pane with an observation already running, queued or scheduled,
     /// which will read its files anyway; asking again would only add work,
     /// as for every agent at once while a restart's observations are still
-    /// queued.
+    /// queued. A pane without stamps is read again whatever its files are.
     fn followed_agent_artifacts(
         &self,
     ) -> Vec<(PaneId, Vec<PathBuf>, Option<Vec<(PathBuf, ArtifactStamp)>>)> {
@@ -3899,13 +3942,19 @@ impl Mux {
                 Some((
                     *pane_id,
                     agent_observer_artifact_paths(&runtime.harness, session),
+                    matches!(runtime.harness, AgentHarness::Qwen | AgentHarness::Pi)
+                        && agent::turn_running(runtime),
                 ))
             })
-            .filter(|(_, paths)| !paths.is_empty())
+            .filter(|(_, paths, _)| !paths.is_empty())
             .collect::<Vec<_>>();
         let sessions = sessions
             .into_iter()
-            .filter(|(pane_id, _)| {
+            .map(|(pane_id, paths, running)| {
+                let ended = running && self.program_just_stopped(pane_id);
+                (pane_id, paths, ended)
+            })
+            .filter(|(pane_id, _, _)| {
                 !self
                     .get_agent_metadata_for_pane(*pane_id)
                     .is_some_and(|metadata| metadata.codex_app_server.is_some())
@@ -3914,7 +3963,7 @@ impl Mux {
         let states = self.agent_observer_state_by_pane.read();
         sessions
             .into_iter()
-            .filter_map(|(pane_id, paths)| {
+            .filter_map(|(pane_id, paths, ended)| {
                 let state = states.get(&pane_id);
                 if state.is_some_and(|state| {
                     state.inflight_generation.is_some()
@@ -3923,10 +3972,24 @@ impl Mux {
                 }) {
                     return None;
                 }
-                let observed = state.and_then(|state| state.observed_stamps.clone());
+                let observed = state
+                    .filter(|_| !ended)
+                    .and_then(|state| state.observed_stamps.clone());
                 Some((pane_id, paths, observed))
             })
             .collect()
+    }
+
+    /// Whether the pane's program reported within the last seconds that it
+    /// stopped working. A turn observed as running then has ended without
+    /// its session file changing, and its end is there to be observed.
+    fn program_just_stopped(&self, pane_id: PaneId) -> bool {
+        const RECENT: Duration = Duration::from_secs(10);
+        self.get_pane(pane_id)
+            .and_then(|pane| pane.program_status())
+            .filter(|status| matches!(status.state.as_str(), "idle" | "done" | "error"))
+            .and_then(|status| status.since?.elapsed().ok())
+            .is_some_and(|age| age < RECENT)
     }
 
     fn record_detected_agent_output(&self, pane_id: PaneId) {
@@ -4027,6 +4090,8 @@ impl Mux {
     /// - agy creates its conversation, and the lock that confirms it, only
     ///   with the first message, so an agy waiting for it, idle, has none
     ///   until then, and is confirmed once the conversation appears.
+    /// - Qwen Code and Pi likewise write a session's file with its first
+    ///   message, and report to the terminal that they are idle until then.
     /// - Claude records each process's session as it starts, so one with no
     ///   record by then, as when its disk was full, shows no session of its
     ///   own, and is followed as an agent without one.
@@ -4038,8 +4103,10 @@ impl Mux {
         start_time: Option<u64>,
     ) -> bool {
         const SESSION_WAIT: Duration = Duration::from_secs(10);
-        if !matches!(runtime.harness, AgentHarness::Agy | AgentHarness::Claude)
-            || runtime.session_path.is_some()
+        if !matches!(
+            runtime.harness,
+            AgentHarness::Agy | AgentHarness::Claude | AgentHarness::Qwen | AgentHarness::Pi
+        ) || runtime.session_path.is_some()
         {
             return false;
         }
@@ -4066,6 +4133,14 @@ impl Mux {
             AgentHarness::Claude => {
                 crate::agent::claude_prompt_row(&lines).is_some()
                     && crate::agent::claude_draft(&lines).is_none()
+            }
+            AgentHarness::Qwen | AgentHarness::Pi => {
+                let box_text = match runtime.harness {
+                    AgentHarness::Pi => harness::pi::input_box(&lines),
+                    _ => harness::qwen::input_box(&lines),
+                };
+                box_text.is_some_and(|text| text.is_empty())
+                    && self.pane_reports(pane_id, pid).shows_idle()
             }
             _ => crate::harness::agy::input_box(&lines)
                 .is_some_and(|state| state.idle && !state.working && state.text.is_empty()),
@@ -4286,6 +4361,7 @@ impl Mux {
         let opencode_view = (runtime.harness == AgentHarness::Opencode)
             .then(|| self.opencode_view(pane_id))
             .flatten();
+        let pane_reports = self.pane_reports(pane_id, metadata.adopted_pid);
         let mut schedule_rate_limited_trailing_refresh = false;
         let request = {
             let mut observer_state_by_pane = self.agent_observer_state_by_pane.write();
@@ -4308,7 +4384,10 @@ impl Mux {
                     generation: observer_state.latest_generation,
                     requested_at: Instant::now(),
                     metadata: metadata.clone(),
-                    runtime: runtime.clone(),
+                    runtime: AgentRuntimeSnapshot {
+                        pane_reports: pane_reports.clone(),
+                        ..runtime.clone()
+                    },
                     expected_session: self
                         .pending_agent_restores
                         .read()
@@ -5131,14 +5210,21 @@ impl Mux {
                 return AgentInputBox::AgyQuotaMenu;
             }
         }
-        // agy reports a dialog that has the keyboard, such as a permission
-        // prompt, which its screen draws where the input box was.
-        if harness == AgentHarness::Agy {
+        // These report a dialog that has the keyboard, such as a permission
+        // prompt, which their screen draws where the input box was.
+        let reports_dialogs = match harness {
+            AgentHarness::Agy => Some("agy"),
+            AgentHarness::Qwen => Some("Qwen Code"),
+            AgentHarness::Pi => Some("Pi"),
+            _ => None,
+        };
+        if let Some(name) = reports_dialogs {
             if let Some(status) = pane.program_status().filter(|status| status.blocked()) {
                 return AgentInputBox::Blocked(format!(
-                    "agy is waiting for the user: {}",
+                    "{name} is waiting for the user: {}",
                     status
                         .title
+                        .or(status.message)
                         .or(status.kind)
                         .unwrap_or_else(|| "a dialog".to_string())
                 ));
@@ -5289,17 +5375,21 @@ impl Mux {
             turn_stopped,
             waiting_for_first_input: self.waiting_for_first_input(pane_id, runtime),
             claude_input_box,
-            // Grok records a tool call it waits for the user to allow like
+            // These record a tool call they wait for the user to allow like
             // one that runs.
-            waiting_for: (runtime.harness == AgentHarness::Grok)
-                .then(|| self.get_pane(pane_id))
-                .flatten()
-                .and_then(|pane| {
+            waiting_for: match runtime.harness {
+                AgentHarness::Grok => self.get_pane(pane_id).and_then(|pane| {
                     crate::harness::grok::waiting_for(
                         pane.program_status().as_ref(),
                         &pane.get_title(),
                     )
                 }),
+                AgentHarness::Qwen | AgentHarness::Pi => self
+                    .get_pane(pane_id)
+                    .and_then(|pane| pane.program_status())
+                    .and_then(|status| crate::harness::turns::waiting_for(&status)),
+                _ => None,
+            },
         }
     }
 
@@ -5389,7 +5479,8 @@ impl Mux {
     }
 
     /// The key that stops the turn running in the agent's pane, as its
-    /// screen names it.
+    /// screen names it, or for Pi, which does not name it there, as its
+    /// settings do.
     pub fn agent_stop_key(&self, pane_id: PaneId) -> Option<agent::StopKey> {
         let harness = self
             .agent_runtime_by_pane
@@ -5397,7 +5488,23 @@ impl Mux {
             .get(&pane_id)?
             .harness
             .clone();
-        agent::stop_key(&harness, &Self::visible_lines(&self.get_pane(pane_id)?))
+        let pane = self.get_pane(pane_id)?;
+        let working = || {
+            pane.program_status()
+                .is_some_and(|status| status.state == "working")
+        };
+        if harness == AgentHarness::Pi {
+            let pid = self.agent_pid(pane_id);
+            return working()
+                .then(|| harness::pi::stop_key(pid, &self.pane_reports(pane_id, pid)))
+                .flatten()
+                .map(|bytes| agent::StopKey {
+                    bytes,
+                    twice: false,
+                    again: false,
+                });
+        }
+        agent::stop_key(&harness, &Self::visible_lines(&pane))
     }
 
     /// agy's input box as its pane shows it, or None for another harness.
@@ -11577,6 +11684,7 @@ mod test {
                 background_job: None,
                 observer_started_at: None,
                 last_harness_refresh_at: None,
+                pane_reports: Default::default(),
             },
         );
 
@@ -13367,6 +13475,7 @@ mod test {
                     background_job: None,
                     observer_started_at: None,
                     last_harness_refresh_at: None,
+                    pane_reports: Default::default(),
                 },
                 queue_delay: Duration::ZERO,
                 refresh_elapsed: Duration::ZERO,
@@ -13468,6 +13577,7 @@ mod test {
                 background_job: None,
                 observer_started_at: None,
                 last_harness_refresh_at: None,
+                pane_reports: Default::default(),
             },
             queue_delay: Duration::ZERO,
             refresh_elapsed: Duration::ZERO,
@@ -17189,6 +17299,7 @@ mod test {
                 background_job: None,
                 observer_started_at: None,
                 last_harness_refresh_at: None,
+                pane_reports: Default::default(),
             },
         );
 
@@ -17280,6 +17391,7 @@ mod test {
                 background_job: None,
                 observer_started_at: None,
                 last_harness_refresh_at: None,
+                pane_reports: Default::default(),
             },
         );
 

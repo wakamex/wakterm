@@ -15,16 +15,14 @@
 //! While a turn runs, Grok replaces the root with each step, so a reader
 //! goes by the turns' own times and IDs and not by their place in the store.
 
-use crate::agent::{
-    AgentObservedTurn, AgentObservedTurnOutcome, AgentTurnState, HarnessObservation,
-};
-use crate::agent_event::{
-    input_accepted, observer_failure, AgentEventKind, AgentInputRole, PendingEvent,
-};
+use crate::agent::HarnessObservation;
+use crate::agent_event::PendingEvent;
+pub(crate) use crate::harness::turns::Cursor;
+use crate::harness::turns::{observation, End, Reply, Turn};
 use anyhow::Context;
 use chrono::{DateTime, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use std::convert::TryFrom;
 use std::path::{Path, PathBuf};
@@ -209,54 +207,6 @@ impl<'a> Message<'a> {
             .number(micros)
             .or_else(|| self.number(millis)?.checked_mul(1000))?;
         Utc.timestamp_micros(i64::try_from(micros).ok()?).single()
-    }
-}
-
-/// How a turn ended.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum End {
-    Completed,
-    Interrupted,
-    /// Ended by an error, with what Grok said about it.
-    Failed(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Reply {
-    pub at: DateTime<Utc>,
-    pub text: String,
-}
-
-/// A turn of a session.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Turn {
-    /// The ID of the message that started it.
-    pub id: String,
-    pub started_at: DateTime<Utc>,
-    /// What the user sent, or None for a turn Grok started itself, such as
-    /// one that handles a finished background task. A message by which a
-    /// Stop hook kept Grok working continues its turn and is no input.
-    pub input: Option<String>,
-    /// Input that joined the turn while it ran, with its time.
-    pub steers: Vec<(DateTime<Utc>, String)>,
-    pub replies: Vec<Reply>,
-    pub ended: Option<(DateTime<Utc>, End)>,
-}
-
-impl Turn {
-    /// The reply the turn ended with.
-    fn final_message(&self) -> Option<String> {
-        matches!(self.ended, Some((_, End::Completed)))
-            .then(|| self.replies.last().map(|reply| reply.text.clone()))
-            .flatten()
-    }
-
-    fn latest_activity(&self) -> DateTime<Utc> {
-        self.steers
-            .iter()
-            .map(|(at, _)| *at)
-            .chain(self.replies.iter().map(|reply| reply.at))
-            .fold(self.started_at, DateTime::max)
     }
 }
 
@@ -560,101 +510,10 @@ pub(crate) fn observe(
     let process_started = crate::agent::process_started_at(pid, start_time);
     let now = Utc::now();
     let turns = read_turns(&database, now, process_started, now)?;
-    let mut observation = HarnessObservation {
-        session_path: Some(database.to_string_lossy().into_owned()),
-        progress_summary: None,
-        harness_mode: None,
-        turn_phase: Some("idle".to_string()),
-        updated_at: None,
-        turn_state: AgentTurnState::WaitingOnUser,
-        last_turn_completed_at: None,
-        observed_turn: None,
-    };
-    let Some((turn, earlier)) = turns.split_last() else {
-        return Ok(Some(observation));
-    };
-    let final_message = turn.final_message();
-    let (outcome, phase) = match &turn.ended {
-        Some((_, End::Completed)) => (AgentObservedTurnOutcome::Completed, "final_answer"),
-        Some((_, End::Interrupted)) => (AgentObservedTurnOutcome::Aborted, "aborted"),
-        Some((_, End::Failed(_))) => (AgentObservedTurnOutcome::Aborted, "failed"),
-        None => {
-            observation.turn_state = AgentTurnState::WaitingOnAgent;
-            (AgentObservedTurnOutcome::Running, "working")
-        }
-    };
-    let ended_at = turn.ended.as_ref().map(|(at, _)| *at);
-    observation.progress_summary = final_message.as_deref().map(crate::agent::truncate_summary);
-    observation.turn_phase = Some(phase.to_string());
-    observation.updated_at = Some(ended_at.unwrap_or_else(|| turn.latest_activity()));
-    observation.last_turn_completed_at =
-        ended_at.or_else(|| earlier.last()?.ended.as_ref().map(|(at, _)| *at));
-    observation.observed_turn = Some(AgentObservedTurn {
-        provider_turn_id: turn.id.clone(),
-        outcome,
-        started_at: Some(turn.started_at),
-        completed_at: ended_at,
-        started_cursor: None,
-        latest_cursor: None,
-        primary_user_message_sha256: turn.input.as_deref().map(crate::agent::message_sha256),
-        user_message_count: turn.input.iter().count() as u32 + turn.steers.len() as u32,
-        final_message,
-    });
-    Ok(Some(observation))
+    Ok(Some(observation(&database, &turns)))
 }
 
-/// Where the projection of a session's events stopped: the latest turn
-/// reported, and what of it was. Stored with the agent's events, so its
-/// fields keep their names.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct Cursor {
-    pub source_id: String,
-    pub current_turn_id: Option<String>,
-    pub turn_open: bool,
-    /// When that turn started, in microseconds.
-    pub turn_started_at: i64,
-    /// The time of the latest input to it and of its latest reply reported.
-    pub last_input_at: i64,
-    pub last_reply_at: i64,
-}
-
-impl Cursor {
-    /// A cursor past everything the session's turns hold before `before`.
-    fn past(source_id: String, turns: &[Turn], before: DateTime<Utc>) -> Self {
-        let mut cursor = Self {
-            source_id,
-            current_turn_id: None,
-            turn_open: false,
-            turn_started_at: i64::MIN,
-            last_input_at: i64::MIN,
-            last_reply_at: i64::MIN,
-        };
-        if let Some(turn) = turns.iter().rfind(|turn| turn.started_at < before) {
-            cursor.enter(turn);
-            cursor.turn_open = turn.ended.is_none();
-            for (at, _) in &turn.steers {
-                cursor.last_input_at = cursor.last_input_at.max(at.timestamp_micros());
-            }
-            for reply in &turn.replies {
-                cursor.last_reply_at = cursor.last_reply_at.max(reply.at.timestamp_micros());
-            }
-        }
-        cursor
-    }
-
-    fn enter(&mut self, turn: &Turn) {
-        self.current_turn_id = Some(turn.id.clone());
-        self.turn_open = true;
-        self.turn_started_at = turn.started_at.timestamp_micros();
-        self.last_input_at = self.turn_started_at;
-        self.last_reply_at = i64::MIN;
-    }
-}
-
-/// The events in a session since `cursor`, and where they end. A session
-/// read for the first time starts from what it holds now, so its history is
-/// not reported again. One the agent switched to, as with `/new`, is
-/// reported from `entered_at`, when it did.
+/// The events in a session since `cursor`, and where they end.
 pub(crate) fn project(
     session_path: &str,
     cursor: Option<Cursor>,
@@ -664,122 +523,9 @@ pub(crate) fn project(
     let database = Path::new(session_path);
     let source_id =
         session_id_of(database).context("Grok session database is outside a session directory")?;
-    let same = cursor
-        .as_ref()
-        .is_some_and(|cursor| cursor.source_id == source_id);
-    let since = match (&cursor, entered_at) {
-        (Some(cursor), _) if same => Utc
-            .timestamp_micros(cursor.turn_started_at)
-            .single()
-            .unwrap_or(DateTime::<Utc>::MIN_UTC),
-        (Some(_), Some(entered_at)) => entered_at,
-        _ => Utc::now(),
-    };
-    let turns = read_turns(database, since, process_started, Utc::now())?;
-    let mut events = Vec::new();
-    let mut cursor = match cursor {
-        Some(cursor) if same => cursor,
-        Some(_) => {
-            let before = entered_at.unwrap_or(DateTime::<Utc>::MAX_UTC);
-            events.push(observer_failure(
-                format!("grok:{source_id}:baseline-reset"),
-                Utc::now(),
-                None,
-                "confirmed Grok provider session changed; the new session is reported from when \
-                 the pane entered it",
-            ));
-            Cursor::past(source_id, &turns, before)
-        }
-        None => {
-            return Ok((
-                Cursor::past(source_id, &turns, DateTime::<Utc>::MAX_UTC),
-                events,
-            ))
-        }
-    };
-    for turn in &turns {
-        project_turn(turn, &mut cursor, &mut events);
-    }
-    Ok((cursor, events))
-}
-
-fn project_turn(turn: &Turn, cursor: &mut Cursor, events: &mut Vec<PendingEvent>) {
-    let key = format!("grok:{}:{}", cursor.source_id, turn.id);
-    let event = |suffix: &str, kind, at| {
-        let mut event = PendingEvent::new(format!("{key}:{suffix}"), kind, at);
-        event.turn_id = Some(turn.id.clone());
-        event
-    };
-    if cursor.current_turn_id.as_ref() != Some(&turn.id) {
-        if turn.started_at.timestamp_micros() <= cursor.turn_started_at {
-            return;
-        }
-        cursor.enter(turn);
-        let mut started = event("started", AgentEventKind::TurnStarted, turn.started_at);
-        started.input_sha256 = turn.input.as_deref().map(crate::agent::message_sha256);
-        events.push(started);
-        if let Some(input) = &turn.input {
-            events.push(input_accepted(
-                format!("{key}:input"),
-                turn.started_at,
-                Some(turn.id.clone()),
-                input,
-                AgentInputRole::Start,
-            ));
-        }
-        let mut state = event("state", AgentEventKind::TurnStateChanged, turn.started_at);
-        state.turn_state = Some("waiting_on_agent".to_string());
-        events.push(state);
-    }
-    if !cursor.turn_open {
-        return;
-    }
-    for (at, text) in &turn.steers {
-        let micros = at.timestamp_micros();
-        if micros > cursor.last_input_at {
-            cursor.last_input_at = micros;
-            events.push(input_accepted(
-                format!("{key}:input:{micros}"),
-                *at,
-                Some(turn.id.clone()),
-                text,
-                AgentInputRole::Steer,
-            ));
-        }
-    }
-    for reply in &turn.replies {
-        let micros = reply.at.timestamp_micros();
-        if micros > cursor.last_reply_at {
-            cursor.last_reply_at = micros;
-            let mut message = event(
-                &format!("message:{micros}"),
-                AgentEventKind::AssistantMessage,
-                reply.at,
-            );
-            message.text = Some(reply.text.clone());
-            events.push(message);
-        }
-    }
-    if let Some((at, end)) = &turn.ended {
-        cursor.turn_open = false;
-        let mut ended = event("final", AgentEventKind::TurnFinal, *at);
-        ended.outcome = Some(
-            match end {
-                End::Completed => "completed",
-                End::Interrupted | End::Failed(_) => "aborted",
-            }
-            .to_string(),
-        );
-        ended.text = turn.final_message();
-        if let End::Failed(detail) = end {
-            ended.reason = Some("provider_error".to_string());
-            ended.detail = Some(detail.clone());
-        }
-        events.push(ended);
-        let mut state = event("final-state", AgentEventKind::TurnStateChanged, *at);
-        state.turn_state = Some("waiting_on_user".to_string());
-        events.push(state);
-    }
+    crate::harness::turns::project("grok", "Grok", source_id, cursor, entered_at, |since| {
+        read_turns(database, since, process_started, Utc::now())
+    })
 }
 
 /// What Grok waits on the user for, from the status it reports with OSC
@@ -790,12 +536,7 @@ pub(crate) fn waiting_for(
     title: &str,
 ) -> Option<&'static str> {
     match status {
-        Some(status) if status.blocked() => Some(match status.kind.as_deref() {
-            Some("question") => "an answer to its question",
-            Some("auth") => "a sign-in",
-            _ => "a permission decision",
-        }),
-        Some(_) => None,
+        Some(status) => crate::harness::turns::waiting_for(status),
         None => title
             .starts_with("\u{26a0} Action required")
             .then_some("a decision"),

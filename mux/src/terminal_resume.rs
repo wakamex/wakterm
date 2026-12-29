@@ -3,13 +3,15 @@
 //! program writes `ESC ] 7577 ; <body> :mac=<hex> ESC \`, where the hex is
 //! the SHA-256 of `<body>:<token>`. Codex writes one whenever the chat it
 //! shows changes, and keeps the token from the tools it runs, so a report
-//! that verifies came from Codex itself.
+//! that verifies came from Codex itself. Pi writes one too, whenever the
+//! command that starts it again with its session changes.
 //!
 //! The body is `pid=<pid>:time=<unix seconds>:`, then either
 //! `argv=<base64 args, comma separated>[:cwd=<base64 path>]`, the command
-//! that resumes the chat (the executable, `resume`, the thread ID, and
-//! perhaps `--no-daemon`), or `clear=1` when no chat can be resumed. A body
-//! may end with `:thread=<uuid>`, the thread shown, even one that cannot be
+//! that resumes the chat (for Codex the executable, `resume`, the thread ID,
+//! and perhaps `--no-daemon`; for Pi `pi`, the options that restrict or
+//! extend it and `--session` with the session's ID or file), or `clear=1`
+//! when no chat can be resumed. A body may end with `:thread=<uuid>`, the thread shown, even one that cannot be
 //! resumed yet, such as a new chat before it is saved.
 
 use base64::Engine;
@@ -27,6 +29,10 @@ pub struct ResumeReport {
     pub resumable_thread: Option<String>,
     /// The thread shown, when the program reports it.
     pub shown_thread: Option<String>,
+    /// The command that resumes what the program shows, empty when nothing
+    /// can be resumed, and the folder to run it in.
+    pub argv: Vec<String>,
+    pub cwd: Option<String>,
 }
 
 impl ResumeReport {
@@ -74,6 +80,14 @@ pub fn verify(payload: &str, token: &str) -> Option<ResumeReport> {
         pid: 0,
         resumable_thread: None,
         shown_thread: None,
+        argv: Vec::new(),
+        cwd: None,
+    };
+    let decode = |arg: &str| {
+        base64::engine::general_purpose::STANDARD
+            .decode(arg)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
     };
     let mut pid = None;
     for field in body.split(':') {
@@ -81,17 +95,13 @@ pub fn verify(payload: &str, token: &str) -> Option<ResumeReport> {
         match key {
             "pid" => pid = value.parse().ok(),
             "argv" => {
-                let decode = |arg: &str| {
-                    base64::engine::general_purpose::STANDARD
-                        .decode(arg)
-                        .ok()
-                        .and_then(|bytes| String::from_utf8(bytes).ok())
-                };
                 let args = value.split(',').map(decode).collect::<Option<Vec<_>>>()?;
                 if args.get(1).map(String::as_str) == Some("resume") {
                     report.resumable_thread = args.get(2).cloned();
                 }
+                report.argv = args;
             }
+            "cwd" => report.cwd = decode(value),
             "thread" => report.shown_thread = Some(value.to_string()),
             _ => {}
         }
@@ -132,6 +142,8 @@ mod tests {
         let report = verify(&signed(&resumable), TOKEN).unwrap();
         assert_eq!(report.pid, 2552570);
         assert_eq!(report.thread(), Some(thread));
+        assert_eq!(report.argv, ["/usr/local/sbin/codex", "resume", thread]);
+        assert_eq!(report.cwd.as_deref(), Some("/code/qmath"));
 
         // A side view inside a resumable chat names the thread shown.
         let side = "01a27244-0000-7000-8000-000000000001";
@@ -148,6 +160,7 @@ mod tests {
         assert_eq!(report.thread(), Some(side));
         let blank = verify(&signed("pid=7:time=1:clear=1"), TOKEN).unwrap();
         assert_eq!(blank.thread(), None);
+        assert!(blank.argv.is_empty());
     }
 
     #[test]
