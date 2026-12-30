@@ -1,6 +1,6 @@
 //! Counts what spawning pane processes costs the thread that spawns them,
-//! so the restore at startup can report it: a process is forked from the
-//! mux, whose size and threads make each fork dearer.
+//! so the restore at startup can report it. Where a process is forked from the
+//! mux, its size and threads make each fork dearer.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};

@@ -196,6 +196,16 @@ fn get_base_env() -> BTreeMap<OsString, EnvEntry> {
     env
 }
 
+/// What a `CommandBuilder` resolves to.
+#[cfg(unix)]
+pub(crate) struct ExecParts {
+    pub program: OsString,
+    /// Its arguments, starting with the name it is run as.
+    pub argv: Vec<OsString>,
+    pub dir: OsString,
+    pub env: BTreeMap<OsString, OsString>,
+}
+
 /// `CommandBuilder` is used to prepare a command to be spawned into a pty.
 /// The interface is intentionally similar to that of `std::process::Command`.
 #[derive(Clone, Debug, PartialEq)]
@@ -541,10 +551,9 @@ impl CommandBuilder {
         }
     }
 
-    /// Convert the CommandBuilder to a `std::process::Command` instance.
-    pub(crate) fn as_command(&self) -> anyhow::Result<std::process::Command> {
-        use std::os::unix::process::CommandExt;
-
+    /// Resolves what to run, and with which arguments, folder and
+    /// environment.
+    pub(crate) fn exec_parts(&self) -> anyhow::Result<ExecParts> {
         let home = self.get_home_dir()?;
         let dir: &OsStr = self
             .cwd
@@ -554,34 +563,43 @@ impl CommandBuilder {
             .unwrap_or(home.as_ref());
         let shell = self.get_shell();
 
-        let mut cmd = if self.is_default_prog() {
-            let mut cmd = std::process::Command::new(&shell);
-
+        let (program, argv) = if self.is_default_prog() {
             // Run the shell as a login shell by prefixing the shell's
             // basename with `-` and setting that as argv0
             let basename = shell.rsplit('/').next().unwrap_or(&shell);
-            cmd.arg0(&format!("-{}", basename));
-            cmd
+            let argv0 = format!("-{basename}").into();
+            (self.search_path(shell.as_ref(), dir)?, vec![argv0])
         } else {
-            let resolved = self.search_path(&self.args[0], dir)?;
-            let mut cmd = std::process::Command::new(&resolved);
-            cmd.arg0(&self.args[0]);
-            cmd.args(&self.args[1..]);
-            cmd
+            (self.search_path(&self.args[0], dir)?, self.args.clone())
         };
 
-        cmd.current_dir(dir);
+        // The builder's own SHELL, if it has one, wins.
+        let mut env = BTreeMap::from([(OsString::from("SHELL"), OsString::from(shell))]);
+        env.extend(
+            self.envs
+                .values()
+                .map(|entry| (entry.preferred_key.clone(), entry.value.clone())),
+        );
 
-        cmd.env_clear();
-        cmd.env("SHELL", shell);
-        cmd.envs(self.envs.values().map(
-            |EnvEntry {
-                 is_from_base_env: _,
-                 preferred_key,
-                 value,
-             }| (preferred_key.as_os_str(), value.as_os_str()),
-        ));
+        Ok(ExecParts {
+            program,
+            argv,
+            dir: dir.to_os_string(),
+            env,
+        })
+    }
 
+    /// Convert the CommandBuilder to a `std::process::Command` instance.
+    pub(crate) fn as_command(&self) -> anyhow::Result<std::process::Command> {
+        use std::os::unix::process::CommandExt;
+
+        let parts = self.exec_parts()?;
+        let mut cmd = std::process::Command::new(&parts.program);
+        cmd.arg0(&parts.argv[0])
+            .args(&parts.argv[1..])
+            .current_dir(&parts.dir)
+            .env_clear()
+            .envs(&parts.env);
         Ok(cmd)
     }
 
