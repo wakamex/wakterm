@@ -230,7 +230,10 @@ fn the_session_pi_reports_is_the_one_observed() {
     assert_eq!(blank.session_path, None);
     assert_eq!(blank.turn_state, AgentTurnState::WaitingOnUser);
     // A restored Pi is looked for by its ID until it reports.
-    let launch = format!("pi --agent-dir {agent_dir} --model opus");
+    let launch = format!(
+        "pi --agent-dir {} --model opus",
+        shell_words::quote(agent_dir)
+    );
     let restored = observe(
         "/work/demo",
         None,
