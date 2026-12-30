@@ -101,6 +101,27 @@ impl Resume {
 /// to ask again, retrying while the agent is not ready. The messages it had
 /// queued and not read go with either prompt.
 pub fn start(agents: Vec<RestoredAgent>) {
+    let since = Mux::get().agent_service().event_store().latest_sequence();
+    // Every restored agent's transcript is gone through, which takes seconds
+    // for many agents, and the main thread serves clients meanwhile.
+    let resumes = promise::spawn::spawn_into_new_thread(move || Ok(interrupted_work(agents)));
+    spawn_into_main_thread(async move {
+        let resumes = match resumes.await {
+            Ok(resumes) => resumes,
+            Err(err) => return log::error!("could not look for interrupted turns: {err:#}"),
+        };
+        for (agent, resume_with) in resumes {
+            spawn_into_main_thread(async move {
+                resume(agent.agent_id, agent.name, since, resume_with).await
+            })
+            .detach();
+        }
+    })
+    .detach();
+}
+
+/// What each agent whose work the restart interrupted is asked to resume.
+fn interrupted_work(agents: Vec<RestoredAgent>) -> Vec<(RestoredAgent, Resume)> {
     let mut resumes = Vec::new();
     for agent in agents {
         // A question open at the restart is named whether or not the agent
@@ -129,24 +150,17 @@ pub fn start(agents: Vec<RestoredAgent>) {
         }
         resumes.push((agent, Resume { task, unread }));
     }
-    if resumes.is_empty() {
-        return;
+    if !resumes.is_empty() {
+        log::info!(
+            "resuming {}",
+            resumes
+                .iter()
+                .map(|(agent, resume)| format!("{} of {}", resume.what(), agent.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
-    log::info!(
-        "resuming {}",
-        resumes
-            .iter()
-            .map(|(agent, resume)| format!("{} of {}", resume.what(), agent.name))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    let since = Mux::get().agent_service().event_store().latest_sequence();
-    for (agent, resume_with) in resumes {
-        spawn_into_main_thread(async move {
-            resume(agent.agent_id, agent.name, since, resume_with).await
-        })
-        .detach();
-    }
+    resumes
 }
 
 /// The questions a restored Claude or agy agent's stopped process had
