@@ -3174,18 +3174,23 @@ async fn confirm_admitted_input(
         } else {
             remaining.min(CLAUDE_RESUBMIT_LATER)
         };
-        match event_store
-            .wait_for_input(
-                &request.request_id,
-                &request.agent_id,
-                &request.incarnation_id,
-                input_sha256.as_deref(),
-                command,
-                after_sequence,
-                window,
-            )
-            .await?
-        {
+        let recorded = event_store.wait_for_input(
+            &request.request_id,
+            &request.agent_id,
+            &request.incarnation_id,
+            input_sha256.as_deref(),
+            command,
+            after_sequence,
+            window,
+        );
+        let started_over = async {
+            if !command || !matches!(harness, mux::agent::AgentHarness::Agy) {
+                return smol::future::pending().await;
+            }
+            agy_starts_new_conversation(&candidate.metadata, written_at).await;
+            Ok(InputWait::Recorded)
+        };
+        match smol::future::or(recorded, started_over).await? {
             InputWait::Recorded => return Ok(AdmittedInput::Recorded),
             InputWait::RecordedWithMore => return Ok(AdmittedInput::RecordedWithMore),
             InputWait::Unobservable => return Ok(AdmittedInput::NotRecorded { other_input }),
@@ -3281,6 +3286,27 @@ async fn confirm_admitted_input(
         .agent_service()
         .admitted_prompt_taken_back(candidate);
     Ok(AdmittedInput::TakenBack)
+}
+
+/// Returns once an agy agent's process has moved to a conversation created
+/// since `written_at`, which is all agy shows for a command such as `/new`.
+async fn agy_starts_new_conversation(
+    metadata: &mux::agent::AgentMetadata,
+    written_at: std::time::SystemTime,
+) {
+    loop {
+        let metadata = metadata.clone();
+        let moved = promise::spawn::spawn_into_new_thread(move || {
+            Ok(mux::harness::agy::moved_to_new_conversation(
+                &metadata, written_at,
+            ))
+        })
+        .await;
+        if matches!(moved, Ok(true)) {
+            return;
+        }
+        smol::Timer::after(std::time::Duration::from_millis(200)).await;
+    }
 }
 
 async fn release_unwritten_claim(

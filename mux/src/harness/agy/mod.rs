@@ -509,6 +509,56 @@ pub(crate) fn session_owned_by_process(
     ))
 }
 
+/// Whether the agy process of an agent has moved to a conversation created
+/// since `since`, as `/clear` and its alias `/new` make it. agy writes no
+/// record of the command, and no transcript of the conversation before its
+/// first message, but takes the new conversation's presence lock at once.
+pub fn moved_to_new_conversation(
+    metadata: &crate::agent::AgentMetadata,
+    since: std::time::SystemTime,
+) -> bool {
+    #[cfg(target_os = "linux")]
+    if let (Some(root), Some(pid), Some(started)) =
+        (root(), metadata.adopted_pid, metadata.adopted_start_time)
+    {
+        return holds_lock_created_since(&root, pid, since)
+            && crate::agent::linux_process_started_at(Some(pid), Some(started)).is_some();
+    }
+    let _ = (metadata, since);
+    false
+}
+
+/// Whether the one conversation whose presence lock file the process `pid`
+/// has open was created since `since`.
+#[cfg(target_os = "linux")]
+fn holds_lock_created_since(root: &Path, pid: u32, since: std::time::SystemTime) -> bool {
+    let presence = root.join("presence");
+    let presence = presence.canonicalize().unwrap_or(presence);
+    let mut locks = fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|fd| fs::read_link(fd.path()).ok())
+        .filter(|path| {
+            path.parent() == Some(presence.as_path())
+                && path.extension().is_some_and(|ext| ext == "lock")
+                && path
+                    .file_stem()
+                    .and_then(|id| id.to_str())
+                    .is_some_and(is_uuid)
+        })
+        .collect::<Vec<_>>();
+    locks.sort_unstable();
+    locks.dedup();
+    // agy never writes to a lock file, so its time is when it was created.
+    let [lock] = locks.as_slice() else {
+        return false;
+    };
+    fs::metadata(lock)
+        .and_then(|lock| lock.modified())
+        .is_ok_and(|created| created >= since)
+}
+
 /// The conversation an agy process has open by its own CLI log, for a
 /// process that holds no presence lock: agy does not take a conversation's
 /// lock when it opens one another agy holds, nor once that agy exits. The
@@ -1208,6 +1258,55 @@ pub(crate) fn expire_background_wait(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_conversation_shows_by_the_lock_its_own_process_takes() {
+        let temp = tempfile::tempdir().unwrap();
+        let presence = temp.path().join("presence");
+        fs::create_dir(&presence).unwrap();
+        let lock = |n: u32| presence.join(format!("a52ff94f-cebe-46b8-84ff-d978d133333{n}.lock"));
+        let before = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        for n in [1, 2] {
+            let file = fs::File::create(lock(n)).unwrap();
+            file.set_modified(before - std::time::Duration::from_secs(60))
+                .unwrap();
+        }
+        // Holds the lock files it is given open, as an agy process does.
+        let holding = |locks: &[PathBuf]| {
+            let mut script = String::new();
+            for (n, lock) in locks.iter().enumerate() {
+                script += &format!("exec {}<>'{}'; ", n + 7, lock.display());
+            }
+            let mut holder = std::process::Command::new("sh")
+                .args(["-c", &(script + "echo ready; read -r _")])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut ready = [0; 6];
+            std::io::Read::read_exact(holder.stdout.as_mut().unwrap(), &mut ready).unwrap();
+            holder
+        };
+        fs::File::create(lock(3)).unwrap();
+        let mut asked = holding(&[lock(3)]);
+        let mut same_folder = holding(&[lock(1)]);
+        // One that opened a second conversation, as for a subagent, says
+        // nothing.
+        let mut both = holding(&[lock(2), lock(3)]);
+        let moved = |holder: &std::process::Child| {
+            holds_lock_created_since(temp.path(), holder.id(), before)
+        };
+        let found = [moved(&asked), moved(&same_folder), moved(&both)];
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(1);
+        let too_early = holds_lock_created_since(temp.path(), asked.id(), later);
+        for holder in [&mut asked, &mut same_folder, &mut both] {
+            holder.kill().unwrap();
+            holder.wait().unwrap();
+        }
+        assert_eq!(found, [true, false, false]);
+        assert!(!too_early);
+    }
 
     #[test]
     fn a_blocked_report_counts_unless_the_input_box_is_there_to_type_in() {

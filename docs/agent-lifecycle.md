@@ -112,7 +112,7 @@ When Agy runs out of quota it ends the turn with a warning in its pane, such as 
 
 Claude answers a local slash command, such as `/model` or `/effort`, with output instead of a reply. The command is a turn of its own, whose `turn_final` comes when Claude records the output, with outcome `completed`, reason `command` and the output in `text` as plain text; a command that printed nothing, such as `/clear`, has no `text`. A command run while Claude works on a turn ends the same way and leaves that turn open. A command Claude works on, such as a skill, ends with Claude's reply like any other turn.
 
-A command that switches Agy to another conversation, such as `/new`, records no input of its own, so the switch is recorded instead: an `input_accepted` with reason `command` and no `input_sha256`, which confirms a slash command sent to the agent as a recorded Claude command does.
+A command that switches Agy to another conversation, such as `/new`, records no input of its own, so the switch is recorded instead: an `input_accepted` with reason `command` and no `input_sha256`, which confirms a slash command sent to the agent as a recorded Claude command does. agy writes the new conversation's transcript only with its first message, so on Linux a sent `/new` or `/clear` is confirmed earlier, once the agent's own process holds the presence lock of a conversation created after the command was written.
 
 A restorable Agy pane persists the conversation UUID confirmed by its lock or its log.
 Restoration invokes the current Agy launcher with `--conversation <uuid>` and
