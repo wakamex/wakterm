@@ -1798,7 +1798,8 @@ pub fn claude_queued_prompt(
 ) -> anyhow::Result<ClaudeQueuedPrompt> {
     let end = fs::metadata(transcript)?.len();
     let queue = read_claude_queue(transcript, from, end, since)?;
-    let named = |queued: &String| unwrap_claude_paste(queued).trim() == prompt.trim();
+    let prompt = comparable_message(prompt);
+    let named = |queued: &String| comparable_message(unwrap_claude_paste(queued)) == prompt;
     Ok(if queue.unread.iter().any(named) {
         ClaudeQueuedPrompt::Held
     } else if queue.queued.iter().any(named) {
@@ -5702,15 +5703,22 @@ pub(crate) fn read_codex_output_messages_from_file(
 
 /// The hash that identifies input in Agent API events, such as
 /// `input_accepted` and `turn_started`: the SHA-256 of the trimmed text with
-/// each tab as four spaces. Claude records a pasted tab as four spaces, so
-/// the text sent and the text recorded hash alike.
+/// each tab as four spaces. Claude records a pasted tab as four spaces, and
+/// puts a backslash into a `<pasted_content` or `</pasted_content` tag inside
+/// a paste, which is left out, so the text sent and the text recorded hash
+/// alike.
 pub fn message_sha256(message: &str) -> String {
     format!("{:x}", Sha256::digest(comparable_message(message)))
 }
 
 /// A message without the differences agents record it with.
 pub(crate) fn comparable_message(message: &str) -> String {
-    message.trim().replace('\t', "    ")
+    lazy_static::lazy_static! {
+        static ref ESCAPED_TAG: regex::Regex =
+            regex::Regex::new(r"<\\+(/?pasted_content)").expect("a valid pattern");
+    }
+    let message = message.trim().replace('\t', "    ");
+    ESCAPED_TAG.replace_all(&message, "<$1").into_owned()
 }
 
 fn read_last_codex_observation(path: &Path) -> anyhow::Result<HarnessObservationDetails> {
@@ -11007,6 +11015,25 @@ mod test {
             assert_eq!(kept, Some(home));
         }
         assert_eq!(elsewhere, None);
+    }
+
+    #[test]
+    fn a_message_holding_pastes_compares_equal_as_claude_records_it() {
+        // As Claude Code 2.1.358 recorded a paste that held another.
+        let sent = "Wakterm's mux server restarted.\n\n<pasted_content id=\"28f4\">\n\
+                    [Panetone]\thi\n</pasted_content id=\"28f4\">";
+        let recorded = "<pasted_content id=\"28f4\">\nWakterm's mux server restarted.\n\n\
+                        <\\pasted_content id=\"28f4\">\n[Panetone]    hi\n\
+                        <\\/pasted_content id=\"28f4\">\n</pasted_content id=\"28f4\">";
+        assert_eq!(
+            message_sha256(unwrap_claude_paste(recorded)),
+            message_sha256(sent)
+        );
+        assert_ne!(
+            message_sha256("<pasted_content"),
+            message_sha256("pasted_content")
+        );
+        assert_eq!(comparable_message(r"<\b> C:\dir"), r"<\b> C:\dir");
     }
 
     #[test]
