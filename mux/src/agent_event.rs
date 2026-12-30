@@ -190,6 +190,19 @@ impl ProviderCursor {
     }
 }
 
+/// The state of an open Claude turn while a slash command run in it is the
+/// current one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct ClaudeOpenTurn {
+    turn_id: String,
+    prompt_id: Option<String>,
+    last_assistant_text: Option<String>,
+    error: Option<String>,
+    refused: bool,
+    asked_questions: Vec<String>,
+    owes_reply: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct JsonlCursor {
     pub source_id: String,
@@ -200,10 +213,18 @@ pub(crate) struct JsonlCursor {
     /// Whether the current Claude turn has started without a final reply.
     #[serde(default)]
     pub turn_open: bool,
-    /// Whether the current Claude turn ran a local command, such as
-    /// `/model`, which Claude answers without a reply.
+    /// Whether the current Claude turn is a slash command that has had no
+    /// reply so far. A local one, such as `/model`, ends with its output.
     #[serde(default)]
-    turn_local_command: bool,
+    turn_command: bool,
+    /// The turn a slash command was run in, which goes on once the command
+    /// has printed its output.
+    #[serde(default)]
+    turn_around_command: Option<ClaudeOpenTurn>,
+    /// The record with the last local command's output, which a note about
+    /// the command can follow.
+    #[serde(default)]
+    command_output_id: Option<String>,
     /// Whether Claude's safety classifier stopped a response in the current
     /// turn, which Claude continues on another model or leaves to the user.
     #[serde(default)]
@@ -592,7 +613,8 @@ impl AgentEventStore {
                 Some(ProviderCursor::Claude(cursor)) => {
                     cursor.turn_open = false;
                     cursor.turn_error = None;
-                    cursor.turn_local_command = false;
+                    cursor.turn_command = false;
+                    cursor.turn_around_command = None;
                     cursor.turn_refused = false;
                 }
                 Some(ProviderCursor::Devin(cursor)) => cursor.turn_open = false,
@@ -2344,7 +2366,9 @@ fn start_of_jsonl_cursor(path: &Path, source_id: String) -> anyhow::Result<Jsonl
         current_prompt_id: None,
         turn_before_gap: None,
         turn_error: None,
-        turn_local_command: false,
+        turn_command: false,
+        turn_around_command: None,
+        command_output_id: None,
         turn_refused: false,
         armed_at: None,
         last_record_at: None,
@@ -2376,7 +2400,9 @@ fn initial_jsonl_cursor(
         current_prompt_id,
         turn_before_gap: None,
         turn_error: None,
-        turn_local_command: false,
+        turn_command: false,
+        turn_around_command: None,
+        command_output_id: None,
         turn_refused: false,
         armed_at: None,
         last_record_at: None,
@@ -2832,16 +2858,61 @@ enum ClaudeUserRecord {
     Continues,
 }
 
-/// Whether a Claude record is a local command's output, which Claude
-/// records instead of replying.
-fn claude_local_command_output(record: &Value) -> bool {
-    match record.get("type").and_then(Value::as_str) {
-        Some("system") => record.get("subtype").and_then(Value::as_str) == Some("local_command"),
-        Some("user") => crate::agent::claude_user_text(record).is_some_and(|text| {
-            text.starts_with("<local-command-stdout>") || text.starts_with("<local-command-stderr>")
-        }),
-        _ => false,
+/// The text of a record that holds a slash command or its output, which
+/// Claude writes as a user record or as a `local_command` one.
+fn claude_command_record_text(record: &Value) -> Option<String> {
+    match record.get("type").and_then(Value::as_str)? {
+        "system" if is_claude_local_command(record) => {
+            Some(record.get("content")?.as_str()?.to_string())
+        }
+        "user" => crate::agent::claude_user_text(record),
+        _ => None,
     }
+}
+
+/// Whether a record is one of those Claude keeps out of the conversation for
+/// a local command, some of which can run during a turn.
+fn is_claude_local_command(record: &Value) -> bool {
+    record.get("type").and_then(Value::as_str) == Some("system")
+        && record.get("subtype").and_then(Value::as_str) == Some("local_command")
+}
+
+/// The output a record holds of a local command, which Claude records
+/// instead of replying: without its tags and terminal escape sequences, and
+/// empty for a command that printed nothing.
+fn claude_local_command_output(record: &Value) -> Option<String> {
+    let text = claude_command_record_text(record)?;
+    let mut rest = text.as_str();
+    let mut output = Vec::new();
+    while let Some((tag, after)) = ["local-command-stdout", "local-command-stderr"]
+        .iter()
+        .find_map(|tag| Some((tag, rest.strip_prefix(&format!("<{tag}>"))?)))
+    {
+        let (printed, after) = after
+            .split_once(&format!("</{tag}>"))
+            .unwrap_or((after, ""));
+        output.push(without_escape_sequences(printed).trim().to_string());
+        rest = after.trim_start();
+    }
+    if output.is_empty() {
+        return None;
+    }
+    output.retain(|printed| !printed.is_empty());
+    Some(output.join("\n"))
+}
+
+/// Terminal output as plain text.
+fn without_escape_sequences(output: &str) -> String {
+    use termwiz::escape::{Action, ControlCode};
+    let mut text = String::new();
+    termwiz::escape::parser::Parser::new().parse(output.as_bytes(), |action| match action {
+        Action::Print(c) => text.push(c),
+        Action::PrintString(printed) => text.push_str(&printed),
+        Action::Control(ControlCode::LineFeed) => text.push('\n'),
+        Action::Control(ControlCode::HorizontalTab) => text.push('\t'),
+        _ => {}
+    });
+    text
 }
 
 /// The turn rule for a Claude user record, given whether a turn is open.
@@ -2851,7 +2922,16 @@ fn claude_local_command_output(record: &Value) -> bool {
 /// as another session's message or a scheduled task, starts one, except the
 /// caveat Claude records with a local command, which the command follows.
 fn claude_user_record(record: &Value, turn_open: bool) -> ClaudeUserRecord {
-    if !claude_human_user(record) || claude_local_command_output(record) {
+    if is_claude_local_command(record) {
+        let command = claude_command_record_text(record)
+            .is_some_and(|text| crate::agent::claude_command_text(&text).is_some());
+        return if command {
+            ClaudeUserRecord::StartsTurn
+        } else {
+            ClaudeUserRecord::Continues
+        };
+    }
+    if !claude_human_user(record) || claude_local_command_output(record).is_some() {
         return ClaudeUserRecord::Continues;
     }
     let text = crate::agent::claude_user_text(record).unwrap_or_default();
@@ -2879,7 +2959,7 @@ fn claude_input_accepted(
     turn_id: &str,
     role: AgentInputRole,
 ) -> Option<PendingEvent> {
-    let text = crate::agent::claude_user_text(record)
+    let text = claude_command_record_text(record)
         .filter(|_| record.get("isMeta").and_then(Value::as_bool) != Some(true))?;
     let command = crate::agent::claude_command_text(&text);
     let mut accepted = input_accepted(
@@ -2946,7 +3026,8 @@ fn end_claude_turn(
         return Vec::new();
     };
     cursor.turn_open = false;
-    cursor.turn_local_command = false;
+    cursor.turn_command = false;
+    cursor.turn_around_command = None;
     let refused = std::mem::take(&mut cursor.turn_refused);
     let mut final_event = PendingEvent::new(format!("{key}:final"), AgentEventKind::TurnFinal, at);
     final_event.turn_id = Some(turn_id.clone());
@@ -2973,6 +3054,40 @@ fn end_claude_turn(
     let mut state = PendingEvent::new(format!("{key}:state"), AgentEventKind::TurnStateChanged, at);
     state.turn_id = Some(turn_id);
     state.turn_state = Some("waiting_on_user".to_string());
+    vec![final_event, state]
+}
+
+/// Ends the current Claude turn, a local command, with the output it
+/// printed, and goes back to the turn it was run in, if there is one.
+fn end_claude_command(
+    cursor: &mut JsonlCursor,
+    key: &str,
+    at: DateTime<Utc>,
+    output: String,
+) -> Vec<PendingEvent> {
+    let turn_id = cursor.current_turn_id.clone();
+    cursor.turn_command = false;
+    let mut final_event = PendingEvent::new(format!("{key}:final"), AgentEventKind::TurnFinal, at);
+    final_event.turn_id = turn_id.clone();
+    final_event.outcome = Some("completed".to_string());
+    final_event.reason = Some("command".to_string());
+    final_event.text = Some(output).filter(|output| !output.is_empty());
+    let mut state = PendingEvent::new(format!("{key}:state"), AgentEventKind::TurnStateChanged, at);
+    if let Some(turn) = cursor.turn_around_command.take() {
+        state.turn_id = Some(turn.turn_id.clone());
+        state.turn_state = Some("waiting_on_agent".to_string());
+        cursor.current_turn_id = Some(turn.turn_id);
+        cursor.current_prompt_id = turn.prompt_id;
+        cursor.last_assistant_text = turn.last_assistant_text;
+        cursor.turn_error = turn.error;
+        cursor.turn_refused = turn.refused;
+        cursor.asked_questions = turn.asked_questions;
+        cursor.owes_reply = turn.owes_reply;
+    } else {
+        cursor.turn_open = false;
+        state.turn_id = turn_id;
+        state.turn_state = Some("waiting_on_user".to_string());
+    }
     vec![final_event, state]
 }
 
@@ -3012,8 +3127,24 @@ fn project_claude(
             .map(str::to_string)
             .unwrap_or_else(|| format!("offset-{offset}"));
         let record_key = format!("claude:{}:{uuid}", cursor.source_id);
-        if claude_local_command_output(record) {
-            cursor.turn_local_command = true;
+        if let Some(output) = claude_local_command_output(record) {
+            cursor.command_output_id = Some(uuid);
+            // Without its command, as at the start of a cursor, the output
+            // says nothing about the open turn.
+            return Ok(if cursor.turn_open && cursor.turn_command {
+                end_claude_command(cursor, &record_key, timestamp, output)
+            } else {
+                Vec::new()
+            });
+        }
+        // A note to Claude about a local command, such as the name `/rename`
+        // gave the session, wakes nothing.
+        if record.get("isMeta").and_then(Value::as_bool) == Some(true)
+            && cursor.command_output_id.is_some()
+            && record.get("parentUuid").and_then(Value::as_str)
+                == cursor.command_output_id.as_deref()
+        {
+            return Ok(Vec::new());
         }
         let user_record = claude_user_record(record, cursor.turn_open);
         if user_record == ClaudeUserRecord::Interrupts {
@@ -3021,12 +3152,13 @@ fn project_claude(
         }
         if user_record == ClaudeUserRecord::StartsTurn {
             // An open turn that stopped without a reply, after a provider
-            // error such as an expired login, a local command or a refusal,
-            // ends here. Input while a turn runs otherwise starts a turn of
+            // error such as an expired login or a refusal, ends here, unless
+            // the input is a local command, after which Claude can go on
+            // with it, as it does after `/login`. Input while a turn runs otherwise starts a turn of
             // its own, since the transcript records no boundary that tells a
             // steer into the running turn from the next turn's input.
-            let stopped =
-                cursor.turn_error.is_some() || cursor.turn_local_command || cursor.turn_refused;
+            let stopped = !is_claude_local_command(record)
+                && (cursor.turn_error.is_some() || cursor.turn_refused);
             let ended = if stopped {
                 end_claude_turn(
                     cursor,
@@ -3050,6 +3182,24 @@ fn project_claude(
                     "Claude user message lacks an exact provider turn id",
                 )]);
             };
+            let is_command = claude_command_record_text(record)
+                .is_some_and(|text| crate::agent::claude_command_text(&text).is_some());
+            cursor.turn_around_command = match cursor.current_turn_id.take() {
+                _ if !is_command || !cursor.turn_open => None,
+                // A command that printed nothing yet is not gone back to.
+                _ if cursor.turn_command => cursor.turn_around_command.take(),
+                Some(open) => Some(ClaudeOpenTurn {
+                    turn_id: open,
+                    prompt_id: cursor.current_prompt_id.take(),
+                    last_assistant_text: cursor.last_assistant_text.take(),
+                    error: cursor.turn_error.take(),
+                    refused: cursor.turn_refused,
+                    asked_questions: std::mem::take(&mut cursor.asked_questions),
+                    owes_reply: cursor.owes_reply,
+                }),
+                None => None,
+            };
+            cursor.turn_command = is_command;
             cursor.current_turn_id = Some(turn_id.clone());
             cursor.current_prompt_id = record
                 .get("promptId")
@@ -3057,7 +3207,6 @@ fn project_claude(
                 .map(str::to_string);
             cursor.turn_before_gap = None;
             cursor.turn_error = None;
-            cursor.turn_local_command = false;
             cursor.turn_refused = false;
             cursor.last_assistant_text = None;
             cursor.asked_questions.clear();
@@ -3180,6 +3329,9 @@ fn project_claude(
         if record.get("type").and_then(Value::as_str) != Some("assistant") {
             return Ok(Vec::new());
         }
+        // A command Claude works on, such as a skill, ends with the reply.
+        cursor.turn_command = false;
+        cursor.turn_around_command = None;
         if record
             .pointer("/message/stop_reason")
             .and_then(Value::as_str)
@@ -7859,6 +8011,28 @@ mod tests {
     /// Projects Claude transcript records, returning each turn's start and
     /// end as `(turn, "started")` or `(turn, outcome:reason)`.
     fn claude_turns(records: &[serde_json::Value]) -> Vec<(String, String)> {
+        claude_events(records)
+            .into_iter()
+            .filter_map(|event| {
+                let turn = event.turn_id.clone()?;
+                match event.kind {
+                    AgentEventKind::TurnStarted => Some((turn, "started".to_string())),
+                    AgentEventKind::TurnFinal => Some((
+                        turn,
+                        format!(
+                            "{}:{}",
+                            event.outcome.unwrap(),
+                            event.reason.unwrap_or_default()
+                        ),
+                    )),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// The events Claude transcript records project to, observed one by one.
+    fn claude_events(records: &[serde_json::Value]) -> Vec<AgentEvent> {
         let temp = TempDir::new().unwrap();
         let session = temp.path().join("claude.jsonl");
         fs::write(
@@ -7878,27 +8052,7 @@ mod tests {
             append(&session, &format!("{record}\n"));
             store.observe_agent(&metadata, &runtime).unwrap();
         }
-        store
-            .read_page(0, 1000)
-            .unwrap()
-            .events
-            .into_iter()
-            .filter_map(|event| {
-                let turn = event.turn_id.clone()?;
-                match event.kind {
-                    AgentEventKind::TurnStarted => Some((turn, "started".to_string())),
-                    AgentEventKind::TurnFinal => Some((
-                        turn,
-                        format!(
-                            "{}:{}",
-                            event.outcome.unwrap(),
-                            event.reason.unwrap_or_default()
-                        ),
-                    )),
-                    _ => None,
-                }
-            })
-            .collect()
+        store.read_page(0, 1000).unwrap().events
     }
 
     fn claude_user(uuid: &str, content: serde_json::Value) -> serde_json::Value {
@@ -8226,25 +8380,122 @@ mod tests {
     }
 
     #[test]
-    fn input_after_a_local_command_ends_the_command_turn() {
-        let turns = claude_turns(&[
+    fn a_local_command_completes_with_the_output_claude_records() {
+        let command = |uuid: &str, name: &str| {
             claude_user(
-                "model",
-                serde_json::json!("<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args>opus</command-args>"),
-            ),
-            claude_user(
-                "output",
-                serde_json::json!("<local-command-stdout>Set model to Opus</local-command-stdout>"),
-            ),
-            claude_user("ask", serde_json::json!("what model are you")),
-        ]);
+                uuid,
+                serde_json::json!(format!(
+                    "<command-name>/{name}</command-name>\n<command-message>{name}</command-message>\n<command-args></command-args>"
+                )),
+            )
+        };
+        let printed = |uuid: &str, text: &str| claude_user(uuid, serde_json::json!(text));
+        // Commands Claude keeps out of the conversation, as `/rename` and,
+        // while a turn runs, `/login`.
+        let system = |mut record: serde_json::Value| {
+            record["type"] = "system".into();
+            record["subtype"] = "local_command".into();
+            record["content"] = record["message"]["content"].take();
+            record
+        };
+        let note_after = |parent: &str, mut note: serde_json::Value| {
+            note["parentUuid"] = parent.into();
+            note
+        };
+        let finals = |records: &[serde_json::Value]| {
+            claude_events(records)
+                .into_iter()
+                .filter(|event| event.kind == AgentEventKind::TurnFinal)
+                .map(|event| {
+                    format!(
+                        "{} {} {}: {}",
+                        event.turn_id.unwrap(),
+                        event.outcome.unwrap(),
+                        event.reason.unwrap_or_default(),
+                        event.text.unwrap_or_default()
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let effort = "<local-command-stdout>Set effort level to high</local-command-stdout>";
         assert_eq!(
-            turns,
-            vec![
-                turn("model", "started"),
-                turn("model", "aborted:no_reply"),
-                turn("ask", "started"),
+            finals(&[
+                command("effort", "effort"),
+                printed("e", effort),
+                command("clear", "clear"),
+                system(printed("c", "<local-command-stdout></local-command-stdout>")),
+                command("compact", "compact"),
+                printed(
+                    "o",
+                    "<local-command-stdout>\u{1b}[2mCompacted (ctrl+o)\u{1b}[22m</local-command-stdout>"
+                ),
+                command("bad", "model"),
+                printed("b", "<local-command-stderr>No such\nmodel</local-command-stderr>"),
+                system(command("rename", "rename")),
+                system(printed("r", "<local-command-stdout>Renamed</local-command-stdout>")),
+                note_after("r", claude_note("named", "The user named this session")),
+                claude_user("ask", serde_json::json!("hello")),
+                claude_answer("answer"),
+            ]),
+            [
+                "effort completed command: Set effort level to high",
+                "clear completed command: ",
+                "compact completed command: Compacted (ctrl+o)",
+                "bad completed command: No such\nmodel",
+                "rename completed command: Renamed",
+                "ask completed : done",
             ]
+        );
+        // The note Claude adds about `/rename` starts nothing.
+        assert_eq!(
+            claude_turns(&[
+                system(command("rename", "rename")),
+                system(printed(
+                    "r",
+                    "<local-command-stdout>Renamed</local-command-stdout>"
+                )),
+                note_after("r", claude_note("named", "The user named this session")),
+            ]),
+            [
+                turn("rename", "started"),
+                turn("rename", "completed:command")
+            ]
+        );
+        // One run while Claude works leaves the running turn to its reply.
+        for (login, output) in [
+            (command("login", "login"), printed("l", effort)),
+            (
+                system(command("login", "login")),
+                system(printed("l", effort)),
+            ),
+        ] {
+            assert_eq!(
+                finals(&[
+                    claude_user("ask", serde_json::json!("look at the logs")),
+                    claude_tool_call("call"),
+                    login,
+                    output,
+                    claude_tool_result("result", "call"),
+                    claude_answer("answer"),
+                ]),
+                [
+                    "login completed command: Set effort level to high",
+                    "ask completed : done",
+                ]
+            );
+        }
+        // A skill ends with Claude's reply, and output without its command
+        // ends nothing.
+        assert_eq!(
+            finals(&[
+                command("skill", "review"),
+                claude_note("body", "Review the change."),
+                claude_tool_call("call"),
+                system(printed("s", effort)),
+                claude_tool_result("result", "call"),
+                claude_answer("answer"),
+            ]),
+            ["skill completed : done"]
         );
     }
 
