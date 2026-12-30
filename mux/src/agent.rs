@@ -4591,16 +4591,21 @@ fn codex_homes(cwd: &str) -> impl Iterator<Item = PathBuf> {
 }
 
 /// The home that holds the Codex thread `thread_id` of an agent in `cwd`,
-/// when it is another than the default one.
+/// when it is another than the default one. A copy of a home, such as a
+/// backup, holds the thread too, as it was then, so the home whose rollout of
+/// it was written last is the one in use.
 pub(crate) fn other_codex_home_of_thread(cwd: &str, thread_id: &str) -> Option<PathBuf> {
     let default = codex_sessions_root()?;
     codex_homes(cwd)
-        .find(|home| {
-            matches!(
-                codex_rollout_in(&home.join("sessions"), thread_id),
-                Ok(Some(_))
-            )
+        .filter_map(|home| {
+            let rollout = codex_rollout_in(&home.join("sessions"), thread_id).ok()??;
+            let written = fs::metadata(rollout)
+                .and_then(|meta| meta.modified())
+                .ok()?;
+            Some((written, home))
         })
+        .max_by_key(|(written, _)| *written)
+        .map(|(_, home)| home)
         .filter(|home| home.join("sessions") != default)
 }
 
@@ -11002,6 +11007,48 @@ mod test {
             assert_eq!(kept, Some(home));
         }
         assert_eq!(elsewhere, None);
+    }
+
+    #[test]
+    fn a_backup_of_a_codex_home_is_not_resumed() {
+        let _env_lock = env_lock();
+        let temp = TempDir::new().unwrap();
+        let default = temp.path().join("default/sessions");
+        set_env_path("WAKTERM_AGENT_CODEX_DIR", &default);
+        let thread = "01a2be67-0b71-7180-b5ba-64637b91588a";
+        let now = std::time::SystemTime::now();
+        let mut kept = vec![];
+        // Whichever of them the folder lists first.
+        for (cwd, used, backup) in [
+            ("one", ".codex-home", ".codex-home.backup"),
+            ("two", ".codex-home.backup", ".codex-home"),
+        ] {
+            let cwd = temp.path().join(cwd);
+            for (home, age) in [(backup, 7200), (used, 0)] {
+                let day = cwd.join(home).join("sessions/2026/12/28");
+                fs::create_dir_all(&day).unwrap();
+                let rollout = day.join(format!("rollout-2026-12-28T15-45-53-{thread}.jsonl"));
+                fs::write(
+                    &rollout,
+                    format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{thread}\"}}}}\n"),
+                )
+                .unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&rollout)
+                    .unwrap()
+                    .set_modified(now - std::time::Duration::from_secs(age))
+                    .unwrap();
+            }
+            kept.push((
+                other_codex_home_of_thread(cwd.to_str().unwrap(), thread),
+                cwd.join(used),
+            ));
+        }
+        remove_env_var("WAKTERM_AGENT_CODEX_DIR");
+        for (found, used) in kept {
+            assert_eq!(found, Some(used));
+        }
     }
 
     #[cfg(target_os = "linux")]
