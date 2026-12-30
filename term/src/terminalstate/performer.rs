@@ -786,13 +786,16 @@ impl<'a> Performer<'a> {
                         self.writer.flush().ok();
                     }
                     Some(ProgramStatusSequence::Report(mut status)) => {
-                        status.since = self
-                            .program_status
-                            .as_ref()
+                        let now = Some(std::time::SystemTime::now());
+                        let current = self.program_status.as_ref().filter(|current| {
+                            current.state == status.state && current.kind == status.kind
+                        });
+                        status.since = current.map_or(now, |current| current.since);
+                        status.changed_at = current
                             .filter(|current| {
-                                current.state == status.state && current.kind == status.kind
+                                current.title == status.title && current.message == status.message
                             })
-                            .map_or(Some(std::time::SystemTime::now()), |current| current.since);
+                            .map_or(now, |current| current.changed_at);
                         self.program_status = Some(status);
                     }
                     Some(ProgramStatusSequence::Cleared) => self.program_status = None,

@@ -354,6 +354,28 @@ pub fn input_box(lines: &[wakterm_term::Line]) -> Option<InputBox> {
     })
 }
 
+/// How long agy may take to draw the dialog it reports.
+const DIALOG_DRAWN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a dialog can have the keyboard by agy's report and its screen,
+/// `lines`. agy can report itself blocked while its input box takes text, so
+/// the report alone does not say. It sends the report before it draws the
+/// dialog, so a report counts until it is `DIALOG_DRAWN` old. After that it
+/// counts unless the screen shows the box waiting for input, with the hint
+/// agy shows only while no turn runs, or the box holding `own_text`, text
+/// Wakterm typed.
+pub(crate) fn dialog_may_be_open(
+    status: &wakterm_term::program_status::ProgramStatus,
+    lines: &[wakterm_term::Line],
+    own_text: bool,
+) -> bool {
+    let drawn = status
+        .changed_at
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|age| age >= DIALOG_DRAWN);
+    status.blocked() && !(drawn && input_box(lines).is_some_and(|state| state.idle || own_text))
+}
+
 pub(crate) fn observe(
     _cwd: &str,
     preferred_session: Option<&str>,
@@ -1186,6 +1208,47 @@ pub(crate) fn expire_background_wait(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn a_blocked_report_counts_unless_the_input_box_is_there_to_type_in() {
+        use wakterm_term::program_status::ProgramStatus;
+        let reported = |seconds_ago: u64| ProgramStatus {
+            state: "blocked".to_string(),
+            kind: Some("permission".to_string()),
+            changed_at: std::time::SystemTime::now()
+                .checked_sub(std::time::Duration::from_secs(seconds_ago)),
+            ..Default::default()
+        };
+        let open = |screen: &str, seconds_ago, own_text| {
+            let lines = screen
+                .lines()
+                .map(|line| wakterm_term::Line::from_text(line, &Default::default(), 0, None))
+                .collect::<Vec<_>>();
+            dialog_may_be_open(&reported(seconds_ago), &lines, own_text)
+        };
+        let rule = "\u{2500}".repeat(40);
+        let boxed = |text: &str, hint: &str| {
+            format!("1 artifact \u{b7} /artifact to review\n{rule}\n> {text}\n{rule}\n{hint}")
+        };
+        // agy 1.6.6 with an artifact to review, blocked for over an hour.
+        let idle = boxed(
+            "",
+            "? for shortcuts      auto \u{b7} Gemini Neon \u{b7} high",
+        );
+        assert!(!open(&idle, 4000, false));
+        // A dialog it has just reported is not drawn yet.
+        assert!(open(&idle, 0, false));
+        // One that a running turn opened.
+        assert!(open(&boxed("", "esc to cancel"), 4000, false));
+        assert!(!open(&boxed("a message", "esc to cancel"), 4000, true));
+        // A permission prompt, however much of it is drawn.
+        let prompt = include_str!("fixtures/agy-1.5.20-run-command-prompt.txt");
+        let rows = prompt.lines().collect::<Vec<_>>();
+        for drawn in 0..=rows.len() {
+            assert!(open(&rows[..drawn].join("\n"), 4000, false), "{drawn} rows");
+            assert!(open(&rows[..drawn].join("\n"), 4000, true), "{drawn} rows");
+        }
+    }
 
     #[test]
     fn a_question_agy_asked_is_open_until_its_answer_is_recorded() {

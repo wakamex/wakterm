@@ -690,18 +690,8 @@ impl Mux {
                 "Devin opened a prompt before the message was submitted, so Enter was not pressed"
             );
         }
-        if matches!(
-            candidate.runtime.harness,
-            AgentHarness::Qwen | AgentHarness::Pi
-        ) && self
-            .get_pane(candidate.pane_id)
-            .and_then(|pane| pane.program_status())
-            .is_some_and(|status| status.blocked())
-        {
-            anyhow::bail!(
-                "the agent opened a prompt before the message was submitted, so Enter was not \
-                 pressed"
-            );
+        if let Some(dialog) = self.reported_dialog(candidate.pane_id) {
+            anyhow::bail!("Enter was not pressed, since {dialog}");
         }
         self.note_codex_steer(candidate.pane_id);
         self.note_opencode_send(candidate.pane_id, &candidate.request.prompt);

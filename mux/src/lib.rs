@@ -5210,25 +5210,8 @@ impl Mux {
                 return AgentInputBox::AgyQuotaMenu;
             }
         }
-        // These report a dialog that has the keyboard, such as a permission
-        // prompt, which their screen draws where the input box was.
-        let reports_dialogs = match harness {
-            AgentHarness::Agy => Some("agy"),
-            AgentHarness::Qwen => Some("Qwen Code"),
-            AgentHarness::Pi => Some("Pi"),
-            _ => None,
-        };
-        if let Some(name) = reports_dialogs {
-            if let Some(status) = pane.program_status().filter(|status| status.blocked()) {
-                return AgentInputBox::Blocked(format!(
-                    "{name} is waiting for the user: {}",
-                    status
-                        .title
-                        .or(status.message)
-                        .or(status.kind)
-                        .unwrap_or_else(|| "a dialog".to_string())
-                ));
-            }
+        if let Some(dialog) = self.reported_dialog(pane_id) {
+            return AgentInputBox::Blocked(dialog);
         }
         if self.typed_prompt_in_box(pane_id) {
             return AgentInputBox::UnsentPrompt;
@@ -5276,6 +5259,41 @@ impl Mux {
             Ok(_) => AgentInputBox::IdleClaudeDraft,
             Err(why) => AgentInputBox::Blocked(format!("the input box holds a draft, and {why}")),
         }
+    }
+
+    /// What the agent in the pane waits on the user for, when it reports a
+    /// dialog that has the keyboard, such as a permission prompt, which its
+    /// screen draws where the input box was.
+    pub(crate) fn reported_dialog(&self, pane_id: PaneId) -> Option<String> {
+        let harness = self
+            .agent_runtime_by_pane
+            .read()
+            .get(&pane_id)?
+            .harness
+            .clone();
+        let name = match harness {
+            AgentHarness::Agy => "agy",
+            AgentHarness::Qwen => "Qwen Code",
+            AgentHarness::Pi => "Pi",
+            _ => return None,
+        };
+        let pane = self.get_pane(pane_id)?;
+        let status = pane.program_status().filter(|status| status.blocked())?;
+        if harness == AgentHarness::Agy {
+            let own_text = self.typed_prompt_in_box(pane_id);
+            let lines = Self::visible_lines(&pane);
+            if !harness::agy::dialog_may_be_open(&status, &lines, own_text) {
+                return None;
+            }
+        }
+        Some(format!(
+            "{name} is waiting for the user: {}",
+            status
+                .title
+                .or(status.message)
+                .or(status.kind)
+                .unwrap_or_else(|| "a dialog".to_string())
+        ))
     }
 
     /// Whether a permission prompt or another menu has the keyboard in the
@@ -9912,6 +9930,9 @@ mod test {
     /// What fake panes were written, in order, for tests that hold the mux
     /// test lock.
     static FAKE_PANE_WRITES: Mutex<Vec<u8>> = parking_lot::const_mutex(Vec::new());
+    /// What a fake pane's program reports of itself with OSC 7501.
+    static FAKE_PANE_STATUS: Mutex<Option<(PaneId, wakterm_term::program_status::ProgramStatus)>> =
+        Mutex::new(None);
 
     struct FakePane {
         id: PaneId,
@@ -10180,6 +10201,14 @@ mod test {
     impl Pane for FakePane {
         fn pane_id(&self) -> PaneId {
             self.id
+        }
+
+        fn program_status(&self) -> Option<wakterm_term::program_status::ProgramStatus> {
+            FAKE_PANE_STATUS
+                .lock()
+                .as_ref()
+                .filter(|(pane_id, _)| *pane_id == self.id)
+                .map(|(_, status)| status.clone())
         }
 
         fn get_cursor_position(&self) -> StableCursorPosition {
@@ -12172,6 +12201,54 @@ mod test {
         assert!(!mux.agy_screen_shows_turn(idle));
         assert!(!mux.withdraw_typed_input_if_agent_working(idle).unwrap());
         assert!(mux.withdraw_typed_input_if_agent_working(working).unwrap());
+    }
+
+    #[test]
+    fn a_dialog_agy_reports_blocks_messages_until_its_box_shows_otherwise() {
+        let _test_lock = TEST_MUX_LOCK.lock();
+        let _executor = promise::spawn::SimpleExecutor::new();
+        let domain = Arc::new(FakeDomain::new());
+        let mux = Arc::new(Mux::new(Some(Arc::clone(&domain) as Arc<dyn Domain>)));
+        Mux::set_mux(&mux);
+        let _guard = TestMuxGuard;
+        let size = TerminalSize::default();
+        let window_id = *mux.new_empty_window(Some(DEFAULT_WORKSPACE.to_string()), None);
+        let idle = 171;
+        let pane = FakePane::new_detected(
+            idle,
+            size,
+            domain.id,
+            AGY_IDLE_TITLE,
+            "/tmp/agy",
+            "agy",
+            &["agy"],
+        );
+        let tab = Arc::new(Tab::new(&size));
+        tab.assign_pane(&pane);
+        mux.add_tab_and_active_pane(&tab).unwrap();
+        mux.add_tab_to_window(&tab, window_id).unwrap();
+        let mut metadata = sample_agent_metadata("agy");
+        metadata.launch_cmd = "agy".to_string();
+        mux.set_agent_metadata(idle, metadata).unwrap();
+        // agy reports a dialog. It has the keyboard until agy had the time
+        // to draw it and still shows its box waiting for input.
+        for (seconds_ago, open) in [(0, true), (60, false)] {
+            let at = std::time::SystemTime::now().checked_sub(Duration::from_secs(seconds_ago));
+            let status = wakterm_term::program_status::ProgramStatus {
+                state: "blocked".to_string(),
+                kind: Some("permission".to_string()),
+                changed_at: at,
+                ..Default::default()
+            };
+            *FAKE_PANE_STATUS.lock() = Some((idle, status));
+            let expected = if open {
+                AgentInputBox::Blocked("agy is waiting for the user: permission".to_string())
+            } else {
+                AgentInputBox::Ready
+            };
+            assert_eq!(mux.agent_input_box(idle), expected);
+        }
+        *FAKE_PANE_STATUS.lock() = None;
     }
 
     #[test]

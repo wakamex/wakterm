@@ -26,6 +26,9 @@ pub struct ProgramStatus {
     /// When the program entered this state, as opposed to repeating it with
     /// another message.
     pub since: Option<std::time::SystemTime>,
+    /// When the program first sent this report, as opposed to repeating it
+    /// unchanged.
+    pub changed_at: Option<std::time::SystemTime>,
 }
 
 impl ProgramStatus {
@@ -105,6 +108,7 @@ mod tests {
                 title: Some("Approve".into()),
                 message: Some("ls -la /tmp".into()),
                 since: None,
+                changed_at: None,
             }))
         );
         assert_eq!(
@@ -121,6 +125,7 @@ mod tests {
                 title: None,
                 message: Some("Smart Contract Bug Audit".into()),
                 since: None,
+                changed_at: None,
             }))
         );
         let blocked = format!(

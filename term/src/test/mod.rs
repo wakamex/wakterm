@@ -1429,6 +1429,17 @@ fn a_program_status_query_is_answered_and_reports_are_kept() {
     assert!(status.blocked());
     assert_eq!(status.kind.as_deref(), Some("permission"));
     assert_eq!(status.message.as_deref(), Some("rm -rf build"));
+    // The same report again changes nothing, and another prompt does.
+    let first = status.clone();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    term.advance_bytes(format!(
+        "\x1b]7501;state=blocked:kind=permission:app=antigravity:msg={message}\x1b\\"
+    ));
+    assert_eq!(term.program_status(), Some(&first));
+    term.advance_bytes(b"\x1b]7501;state=blocked:kind=permission:app=antigravity\x1b\\");
+    let status = term.program_status().unwrap();
+    assert_eq!(status.since, first.since);
+    assert!(status.changed_at > first.changed_at);
     term.advance_bytes(b"\x1b]7501;state=clear\x07");
     assert!(term.program_status().is_none());
 }
