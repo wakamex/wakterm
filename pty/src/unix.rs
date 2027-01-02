@@ -507,10 +507,18 @@ mod test {
         );
     }
 
-    /// What `script` prints when `sh` runs it in a pty, as `setup` has it.
-    fn output_of(script: &str, setup: impl FnOnce(&mut CommandBuilder)) -> String {
+    /// Runs `script` in `sh`, in a folder that exists: a build sandbox can
+    /// have no home folder, where a command starts by default.
+    fn sh(script: &str) -> CommandBuilder {
         let mut command = CommandBuilder::new("sh");
         command.args(["-c", script]);
+        command.cwd("/");
+        command
+    }
+
+    /// What `script` prints when `sh` runs it in a pty, as `setup` has it.
+    fn output_of(script: &str, setup: impl FnOnce(&mut CommandBuilder)) -> String {
+        let mut command = sh(script);
         setup(&mut command);
         let pair = native_pty_system().openpty(PtySize::default()).unwrap();
         let mut reader = pair.master.try_clone_reader().unwrap();
@@ -528,12 +536,12 @@ mod test {
         let output = output_of(
             "pwd; echo \"$MARK\"; umask; echo hi > /dev/tty; test -t 0 && test -t 2 && echo tty",
             |command| {
-                command.cwd("/usr");
+                command.cwd("/dev");
                 command.env("MARK", "a b=c");
                 command.umask(Some(0o027));
             },
         );
-        assert_eq!(output, "/usr\na b=c\n0027\nhi\ntty\n");
+        assert_eq!(output, "/dev\na b=c\n0027\nhi\ntty\n");
     }
 
     #[test]
@@ -553,8 +561,7 @@ mod test {
     #[test]
     fn a_program_that_ignores_hangup_is_killed() {
         let pair = native_pty_system().openpty(PtySize::default()).unwrap();
-        let mut command = CommandBuilder::new("sh");
-        command.args(["-c", "trap '' HUP; echo ready; while :; do sleep 1; done"]);
+        let command = sh("trap '' HUP; echo ready; while :; do sleep 1; done");
         let mut reader = pair.master.try_clone_reader().unwrap();
         let mut child = pair.slave.spawn_command(command).unwrap();
         std::io::Read::read_exact(&mut reader, &mut [0; 5]).unwrap();
@@ -627,10 +634,30 @@ mod test {
             libc::close(leak);
         }
         let zeros = "0000000000000000";
+        // A signal this process was started with ignored stays ignored, as
+        // some build containers leave signal 32, except for the ones a
+        // program gets with their default action.
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let ignored = status
+            .lines()
+            .find_map(|line| line.strip_prefix("SigIgn:\t"))
+            .unwrap();
+        let reset = [
+            libc::SIGCHLD,
+            libc::SIGHUP,
+            libc::SIGINT,
+            libc::SIGQUIT,
+            libc::SIGTERM,
+            libc::SIGALRM,
+            libc::SIGPIPE,
+        ]
+        .iter()
+        .fold(0u64, |mask, signo| mask | 1 << (signo - 1));
+        let ignored = u64::from_str_radix(ignored, 16).unwrap() & !reset;
         // `ls` itself has the folder it lists open as its fourth.
         assert_eq!(
             output,
-            format!("SigBlk:\t{zeros}\nSigIgn:\t{zeros}\nSigCgt:\t{zeros}\n0 1 2 3 ")
+            format!("SigBlk:\t{zeros}\nSigIgn:\t{ignored:016x}\nSigCgt:\t{zeros}\n0 1 2 3 ")
         );
     }
 }
