@@ -564,7 +564,11 @@ mod test {
         let command = sh("trap '' HUP; echo ready; while :; do sleep 1; done");
         let mut reader = pair.master.try_clone_reader().unwrap();
         let mut child = pair.slave.spawn_command(command).unwrap();
+        drop(pair.slave);
         std::io::Read::read_exact(&mut reader, &mut [0; 5]).unwrap();
+        // macOS does not finish ending a program while its terminal holds
+        // output nobody has read.
+        std::thread::spawn(move || std::io::copy(&mut reader, &mut std::io::sink()));
         assert!(child.try_wait().unwrap().is_none());
         child.kill().unwrap();
         assert!(!child.wait().unwrap().success());
