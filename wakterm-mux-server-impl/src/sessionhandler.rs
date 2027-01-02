@@ -102,16 +102,13 @@ pub struct QueuedPdu {
     pub queued_at: Instant,
 }
 
+/// One pane refresh on its way to the client. It must not hold its
+/// connection's `RenderScheduler`: that owns the sender of the channel the
+/// batch waits in, so a batch still queued when the client disconnects
+/// would keep the channel, and itself, in memory for good.
 pub struct RenderBatch {
     pub pdus: Vec<DecodedPdu>,
     pub queued_at: Instant,
-    scheduler: RenderScheduler,
-}
-
-impl RenderBatch {
-    pub fn complete(&self) {
-        self.scheduler.complete_one();
-    }
 }
 
 #[derive(Clone)]
@@ -221,7 +218,6 @@ impl RenderScheduler {
                     let batch = RenderBatch {
                         pdus,
                         queued_at: Instant::now(),
-                        scheduler: scheduler.clone(),
                     };
                     if let Err(err) = sender.send(batch) {
                         log::debug!("render connection closed while queueing refresh: {err:#}");
@@ -1936,6 +1932,11 @@ impl SessionHandler {
                 send_response(Err(anyhow!("expected a request, got {:?}", decoded.pdu)))
             }
         }
+    }
+
+    /// Lets the next pane refresh be computed, once the queued one is written.
+    pub fn render_batch_written(&self) {
+        self.render_scheduler.complete_one();
     }
 
     pub fn wants_mux_notifications(&self) -> bool {
@@ -3940,6 +3941,37 @@ mod test {
     }
 
     #[test]
+    fn a_closed_connection_frees_the_render_batch_still_queued() {
+        let _test_lock = TEST_MUX_LOCK.lock();
+        let executor = SimpleExecutor::new();
+        let mux = test_mux();
+        Mux::set_mux(&mux);
+        let _guard = MuxGuard;
+        let layout = build_test_layout(&mux);
+
+        let (render_tx, render_rx) = smol::channel::bounded(1);
+        let connection = Arc::new(());
+        let freed = Arc::downgrade(&connection);
+        let mut handler = SessionHandler::new_with_authority(
+            PduSender::new(|_| Ok(())),
+            RenderBatchSender::new(move |batch| {
+                let _held_by_the_sender = &connection;
+                render_tx.try_send(batch).unwrap();
+                Ok(())
+            }),
+            ConnectionAuthority::Host,
+        );
+        handler.schedule_pane_push(layout.left_pane_id);
+        while render_rx.is_empty() {
+            executor.tick().unwrap();
+        }
+
+        drop(handler);
+        drop(render_rx);
+        assert!(freed.upgrade().is_none());
+    }
+
+    #[test]
     fn restricted_local_connection_is_metadata_only() {
         let _test_lock = TEST_MUX_LOCK.lock();
         let executor = SimpleExecutor::new();
@@ -4812,7 +4844,8 @@ mod test {
         assert_eq!(harness.render_batches.len(), 1);
 
         let first = harness.render_batches.try_recv().unwrap();
-        first.complete();
+        drop(first);
+        harness.handler.render_batch_written();
         while harness.render_batches.is_empty() {
             executor.tick().unwrap();
         }
@@ -4823,7 +4856,7 @@ mod test {
             &decoded.pdu,
             Pdu::GetPaneRenderChangesResponse(response) if response.input_serial.is_some()
         )));
-        second.complete();
+        harness.handler.render_batch_written();
         let state = harness.handler.render_scheduler.state.lock().unwrap();
         assert!(!state.active);
         assert!(state.dirty.is_empty());

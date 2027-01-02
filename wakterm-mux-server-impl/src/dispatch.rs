@@ -348,7 +348,6 @@ where
     .await;
     metrics::histogram!("mux_server.render_batch.write_latency").record(start.elapsed());
     metrics::histogram!("mux_server.render_batch.pdu_count").record(batch.pdus.len() as f64);
-    batch.complete();
     result
 }
 
@@ -663,7 +662,10 @@ where
                     inflight_control_requests = inflight_control_requests.saturating_sub(1);
                 }
             }
-            ReadyItem::WriteRender(batch) => write_render_batch(&mut stream, batch).await?,
+            ReadyItem::WriteRender(batch) => {
+                write_render_batch(&mut stream, batch).await?;
+                handler.render_batch_written();
+            }
             ReadyItem::Notif(notification) => {
                 handle_notification(&mut stream, &mut handler, notification).await?
             }
